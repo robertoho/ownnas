@@ -22,6 +22,7 @@
 		5070C8488EC0955B5B70CBCD /* ownnas_ffi.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04AA69F933C6090E0AE462DC /* ownnas_ffi.swift */; };
 		5AAE3048D51CEFF6795D0A57 /* KeepActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4CEC9B48F0B4BEA503B3E10B /* KeepActions.swift */; };
 		7652729B4BE7E66B468EBBF2 /* Tools.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C7F3D0ABC010D6CDA1A815A /* Tools.swift */; };
+		8453EE1F1CFA46541429EAA2 /* ScanOutbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = 38C57D838DB01822C0EEEB57 /* ScanOutbox.swift */; };
 		908F00D15D2DA029B5697E05 /* FileProviderExtension.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7411204C4EF3C9D33BE13749 /* FileProviderExtension.swift */; };
 		929A0A361696EBDFA225A6FE /* Selection.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED414A398AA6A65B7359DA31 /* Selection.swift */; };
 		942BFB2D2DFAEED938032004 /* PhotoViewer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A8416C60AC061B7AEC9D9DA /* PhotoViewer.swift */; };
@@ -82,6 +83,7 @@
 		2D6DDB83F02A6DAC193CBE3D /* BackupView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackupView.swift; sourceTree = "<group>"; };
 		325060305FF2FCA1E785F8DA /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		332778DE06875D48DCAE3B4A /* PhotoBackup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhotoBackup.swift; sourceTree = "<group>"; };
+		38C57D838DB01822C0EEEB57 /* ScanOutbox.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanOutbox.swift; sourceTree = "<group>"; };
 		3F9FF7BB56701D7487243AA7 /* OwnNASFiles.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = OwnNASFiles.entitlements; sourceTree = "<group>"; };
 		4CEC9B48F0B4BEA503B3E10B /* KeepActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeepActions.swift; sourceTree = "<group>"; };
 		5508D5AC36EC35D02EDB36A2 /* ServerStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerStore.swift; sourceTree = "<group>"; };
@@ -172,6 +174,7 @@
 				B78C6CABDFDE4B44556FD3FF /* FilesDomains.swift */,
 				10A3FF3E4BC82241BD60AC38 /* Hub.swift */,
 				332778DE06875D48DCAE3B4A /* PhotoBackup.swift */,
+				38C57D838DB01822C0EEEB57 /* ScanOutbox.swift */,
 				5508D5AC36EC35D02EDB36A2 /* ServerStore.swift */,
 				CFB1417D2601BB3E7132C727 /* Thumbnails.swift */,
 			);
@@ -445,6 +448,7 @@
 				1C6ADCBA7CE70C94B1FA9822 /* PhotoBackup.swift in Sources */,
 				0C4CD0A871629C639FBED2E7 /* PhotoGrid.swift in Sources */,
 				942BFB2D2DFAEED938032004 /* PhotoViewer.swift in Sources */,
+				8453EE1F1CFA46541429EAA2 /* ScanOutbox.swift in Sources */,
 				9BC6BE40BD362731C1F71BF8 /* Scanner.swift in Sources */,
 				929A0A361696EBDFA225A6FE /* Selection.swift in Sources */,
 				09EF7119196095C2D4AB13FA /* ServerStore.swift in Sources */,

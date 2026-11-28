@@ -279,14 +279,24 @@ fun BrowserScreen(vm: AppViewModel, serverId: String, startPath: String) {
     var scan by remember { mutableStateOf<Scan?>(null) }
     val openScanner = rememberDocumentScanner(onScanned = { scan = it }, onError = ::report)
 
+    /** Keeps the scan on the phone until the server confirms it has it (ScanOutbox). */
     fun uploadScan(done: Scan, name: String, pdf: Boolean) {
-        val batch = System.nanoTime()
-        val files = done.files(name, pdf)
-        done.discard(keep = files.map { it.second })
-        vm.upload(files.map { (file, scanned) ->
-            val type = if (file.endsWith(".pdf")) "application/pdf" else "image/jpeg"
-            PendingUpload(batch, serverId, path, file, scanned.file.statSize.takeIf { it >= 0 }, done.taken, scanned.file, type)
-        })
+        val outbox = (context.applicationContext as app.ownnas.android.OwnNasApp).scanOutbox
+        scope.launch {
+            try {
+                outbox.add(done, name, pdf, serverId, path)
+            } catch (err: Exception) {
+                // No room to keep it (the phone is full): uploaded straight away, as before.
+                report("The scan could not be kept on this phone (${err.userMessage()}), so it is uploaded straight away")
+                val batch = System.nanoTime()
+                val files = done.files(name, pdf)
+                done.discard(keep = files.map { it.second })
+                vm.upload(files.map { (file, scanned) ->
+                    val type = if (file.endsWith(".pdf")) "application/pdf" else "image/jpeg"
+                    PendingUpload(batch, serverId, path, file, scanned.file.statSize.takeIf { it >= 0 }, done.taken, scanned.file, type)
+                })
+            }
+        }
     }
 
     fun fetch(entry: Entry, share: Boolean) {
@@ -762,6 +772,7 @@ fun BrowserScreen(vm: AppViewModel, serverId: String, startPath: String) {
         bottomBar = {
             Column {
                 uploads?.takeIf { it.active }?.let { UploadBar(it, onCancel = vm::cancelUploads) }
+                ScanOutboxBar()
                 if (selecting) SelectionActions(bulkActions(selectedEntries, writable), selectedEntries) { onBulk(it, selectedEntries) }
                 val waiting = clip
                 if (!selecting && writable && waiting != null && waiting.serverId == serverId) {

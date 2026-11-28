@@ -672,6 +672,40 @@ impl Server {
     /// modification time and is what [`Conflict::ArchiveOlder`] compares.
     #[cfg(unix)]
     #[allow(clippy::too_many_arguments)]
+    /// Sends a file that must not be lost, such as a scan: a name that is taken gets a new one
+    /// (nothing is replaced or skipped), and the server is asked afterwards how large the saved
+    /// file is, so the caller deletes its own copy only once all of it is there. Returns where it
+    /// was saved. Takes the descriptor over and closes it.
+    pub fn send_confirmed(
+        &self,
+        dir: String,
+        name: String,
+        fd: i32,
+        size: u64,
+        mtime_ms: Option<i64>,
+        transfer: Arc<dyn Transfer>,
+    ) -> Result<String, ClientError> {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        if fd < 0 {
+            return Err(failed("The file could not be opened".into()));
+        }
+        // SAFETY: the caller hands over an open descriptor it no longer uses.
+        let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        let (outcome, saved) = self.api.upload_file_at(&dir, &name, Some(manage::Conflict::KeepBoth), mtime_ms, Some(size), file, &|done| transfer.keep_going(done))?;
+        if !matches!(outcome, manage::Uploaded::Saved) {
+            return Err(failed("The server did not keep the file".into()));
+        }
+        // A server from before uploads said where they went: its answer has to do.
+        let Some(saved) = saved else {
+            return Ok(if dir.is_empty() { name } else { format!("{dir}/{name}") });
+        };
+        let there = self.api.file_size(&saved)?;
+        if there != size {
+            return Err(failed(format!("The server has only {there} of the file's {size} bytes; it will be sent again")));
+        }
+        Ok(saved)
+    }
+
     pub fn upload_fd(
         &self,
         dir: String,

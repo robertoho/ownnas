@@ -32,7 +32,13 @@ What works now:
   page is steady, straightens it, and offers crop and rotate, filters (colour, greyscale, black
   and white), removing stains and fingers, more pages, and importing photos from the gallery.
   The scan is then named ("Scan 2026-11-12 14.30" by default) and uploaded as one PDF or a JPEG
-  per page. Phones without Google Play services cannot scan.
+  per page. Phones without Google Play services cannot scan. A scan is never lost on the way:
+  Upload copies it into the app's own storage (an outbox, not the cache) and keeps it until the
+  server confirms it holds the whole file (its size is checked), and only then deletes it here.
+  A name already taken gets a new one rather than replacing anything. When it cannot go, a bar
+  says how many scans wait and why; a background job sends them as soon as there is a network,
+  even with the app closed, trying again later after each failure. Tap the bar to send now,
+  share a scan elsewhere meanwhile, or delete it.
 - New folder, rename, and move to the server's Trash (restorable from the web app).
 - Select several files and folders: long-press a row (or "Select" in its ⋮ menu), tap more,
   or select all. The bar below offers Share, Move to…, Copy to…, and Trash (Restore and

@@ -68,6 +68,13 @@ impl Api {
         response.into_json().map_err(io_err)
     }
 
+    /// How large a file on the server is, to confirm an upload arrived whole.
+    pub fn file_size(&self, path: &str) -> Result<u64, ApiError> {
+        let response = self.request("GET", "/api/meta").query("path", path).fetch()?;
+        let meta: serde_json::Value = response.into_json().map_err(io_err)?;
+        meta["size"].as_u64().ok_or_else(|| ApiError::Other("The server did not say how large the file is".into()))
+    }
+
     /// Lists one folder (`""` for the shared folder itself).
     pub fn list(&self, path: &str) -> Result<Folder, ApiError> {
         self.list_with(path, false)

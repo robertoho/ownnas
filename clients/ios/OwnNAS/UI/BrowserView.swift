@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 /// One folder on a server: open, share, upload, rename, and move to the Trash.
 struct BrowserView: View {
     @EnvironmentObject private var hub: Hub
+    @EnvironmentObject private var outbox: ScanOutbox
     let server: String
     /// The folder shown. Columns change it in place, as the web app does, instead of opening a
     /// new view per folder; `trail` is where Back goes, folder by folder.
@@ -127,7 +128,8 @@ struct BrowserView: View {
                 .ignoresSafeArea()
             }
             .sheet(item: $scanned) { scan in
-                ScanSheet(scan: scan) { files in uploader.upload(hub, server: server, dir: path, files: files) }
+                // Kept on the phone until the server confirms it has it (ScanOutbox).
+                ScanSheet(scan: scan) { files in try outbox.add(files, server: server, dir: path, taken: scan.taken) }
             }
             .confirmationDialog(trashTitle, isPresented: Binding(get: { trashing != nil }, set: { if !$0 { trashing = nil } }), titleVisibility: .visible) {
                 let items = trashing ?? []

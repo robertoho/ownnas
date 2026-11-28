@@ -36,6 +36,12 @@ What works now:
     uploaded as one PDF or a JPEG per page. PDFs carry the text Vision reads on each page as an
     invisible layer, so they can be searched (on the server too) and their text selected.
     Debug builds on the Simulator, which has no camera, scan two sample pages instead.
+    A scan is never lost on the way: Upload keeps it in the app's own storage (an outbox) until
+    the server confirms it holds the whole file (its size is checked), and only then deletes it
+    here. A name already taken gets a new one rather than replacing anything. When it cannot go
+    (no network, the server off or signed out), a bar says how many scans wait and why; they go
+    by themselves when the app or the network comes back, after signing in again, and every few
+    minutes. Tap the bar to send now, share a scan elsewhere meanwhile, or delete it.
 - **Changing files:** new folder, rename, and move to the Trash. Servers started with
   `--readonly` show no write actions.
 - **Selecting several:** "Select" in the ⋯ menu (or in a row's long-press menu), then tap rows

@@ -4,10 +4,12 @@ import SwiftUI
 struct OwnNASApp: App {
     @StateObject private var hub: Hub
     @StateObject private var backup: PhotoBackup
+    @StateObject private var outbox: ScanOutbox
 
     init() {
         let hub = Hub()
         let backup = PhotoBackup(hub: hub)
+        _outbox = StateObject(wrappedValue: ScanOutbox(hub: hub))
         // Background tasks must be registered before the app finishes launching.
         backup.registerBackgroundTask()
         _hub = StateObject(wrappedValue: hub)
@@ -16,7 +18,7 @@ struct OwnNASApp: App {
 
     var body: some Scene {
         WindowGroup {
-            RootView().environmentObject(hub).environmentObject(backup)
+            RootView().environmentObject(hub).environmentObject(backup).environmentObject(outbox)
         }
     }
 }
@@ -25,6 +27,7 @@ struct OwnNASApp: App {
 struct RootView: View {
     @EnvironmentObject private var hub: Hub
     @EnvironmentObject private var backup: PhotoBackup
+    @EnvironmentObject private var outbox: ScanOutbox
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("theme") private var themeID = systemThemeID
 
@@ -38,12 +41,15 @@ struct RootView: View {
                     destination(route).themedScreen()
                 }
         }
+        .scanOutbox(outbox)
         .environment(\.webTheme, theme)
         .tint(theme?.accentColor)
         .preferredColorScheme(theme.map { $0.dark ? .dark : .light })
         .onChange(of: scenePhase) {
             switch scenePhase {
-            case .active: backup.appBecameActive()
+            case .active:
+                backup.appBecameActive()
+                outbox.sendAll()
             case .background: backup.appWentToBackground()
             default: break
             }

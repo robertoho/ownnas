@@ -83,10 +83,11 @@ private func samplePages() -> [UIImage] {
 enum ScanFormat: Hashable { case pdf, jpeg }
 
 /// Names a scan and chooses one PDF (with the text read from the pages, so it can be searched
-/// and selected) or a JPEG per page, then hands the files to the uploader.
+/// and selected) or a JPEG per page, then hands the files to the outbox, which keeps them until
+/// the server has them.
 struct ScanSheet: View {
     let scan: ScannedPages
-    let upload: ([Uploader.Pending]) -> Void
+    let upload: ([Uploader.Pending]) throws -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var name: String
@@ -95,7 +96,7 @@ struct ScanSheet: View {
     @State private var working = false
     @State private var problem: String?
 
-    init(scan: ScannedPages, upload: @escaping ([Uploader.Pending]) -> Void) {
+    init(scan: ScannedPages, upload: @escaping ([Uploader.Pending]) throws -> Void) {
         self.scan = scan
         self.upload = upload
         _name = State(initialValue: "Scan " + scan.taken.formatted(.verbatim("\(year: .defaultDigits)-\(month: .twoDigits)-\(day: .twoDigits) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)).\(minute: .twoDigits)", timeZone: .current, calendar: .current)))
@@ -169,7 +170,7 @@ struct ScanSheet: View {
                 let files = try await Task.detached(priority: .userInitiated) {
                     try ScanWriter.write(pages, name: name, format: format, recognizeText: searchable, taken: taken)
                 }.value
-                upload(files)
+                try upload(files)
                 dismiss()
             } catch {
                 problem = userMessage(error)

@@ -33,10 +33,12 @@ done
 
 # Bindings come from a host build of the same library (UniFFI reads its metadata), with the
 # macOS headers (inside Xcode the C compiler would not find them on its own).
-SDKROOT="$(xcrun --sdk macosx --show-sdk-path)" cargo build -q -p ownnas-ffi --lib
+# Both host builds need it: running the generator builds the library again, with its own features.
+host_sdk="$(xcrun --sdk macosx --show-sdk-path)"
+SDKROOT="$host_sdk" cargo build -q -p ownnas-ffi --lib
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-cargo run -q -p ownnas-ffi --features cli --bin uniffi-bindgen -- \
+SDKROOT="$host_sdk" cargo run -q -p ownnas-ffi --features cli --bin uniffi-bindgen -- \
   generate --library "$repo/target/debug/libownnas_ffi.dylib" --language swift --out-dir "$work/bindings" >/dev/null
 
 mkdir -p "$work/headers"
