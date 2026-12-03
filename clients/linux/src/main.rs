@@ -263,7 +263,7 @@ fn run(command: Command) -> Result<(), String> {
 #[cfg(target_os = "linux")]
 fn api_for(server: &str, token: Option<String>, ca_pem: Option<&str>, pinned: &[String]) -> Result<ownnas_core::api::Api, String> {
     use ownnas_core::trust::Trust;
-    ownnas_core::api::Api::with_trust(server, token, &Trust { ca_pem: ca_pem.map(|pem| pem.as_bytes().to_vec()), pinned: pinned.to_vec() })
+    ownnas_core::api::Api::with_trust(server, token, &Trust { ca_pem: ca_pem.map(|pem| pem.as_bytes().to_vec()), pinned: pinned.to_vec(), ..Trust::default() })
 }
 
 /// Sets "always keep" on files and folders in a mount (the mount does the rest).

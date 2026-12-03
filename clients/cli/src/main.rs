@@ -200,7 +200,7 @@ fn api_for(server: &str, token: Option<String>, ca_cert: Option<&Path>, pinned: 
         Some(path) => Some(std::fs::read(path).map_err(|err| format!("Could not read {}: {err}", path.display()))?),
         None => None,
     };
-    Api::with_trust(server, token, &Trust { ca_pem, pinned: pinned.to_vec() })
+    Api::with_trust(server, token, &Trust { ca_pem, pinned: pinned.to_vec(), ..Trust::default() })
 }
 
 fn signed_in() -> Result<Api, String> {

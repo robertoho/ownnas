@@ -263,7 +263,8 @@ pub struct Session {
 impl Session {
     pub fn connect(api: &Api, id: &str, rows: u16, cols: u16, listener: Arc<dyn Listener>) -> Result<Session, ApiError> {
         let token = api.token.clone().ok_or(ApiError::Unauthorized)?;
-        let target = Target::parse(&api.server, id, token, api.tls.clone())?;
+        let mut target = Target::parse(&api.server, id, token, api.tls.clone())?;
+        target.headers = api.headers.clone();
         let parser = Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(rows.max(1), cols.max(1), SCROLLBACK, Titles::default())));
         let (commands, inbox) = mpsc::channel();
         let worker = Worker { target, parser: parser.clone(), inbox, listener, size: (rows.max(1), cols.max(1)) };
@@ -354,6 +355,8 @@ struct Target {
     tls: Option<Arc<rustls::ClientConfig>>,
     url: String,
     token: String,
+    /// Extra headers for a reverse proxy.
+    headers: Vec<(String, String)>,
 }
 
 impl Target {
@@ -389,6 +392,7 @@ impl Target {
             port,
             tls: secure.then_some(tls),
             token,
+            headers: Vec::new(),
         })
     }
 }
@@ -519,6 +523,11 @@ impl Worker {
             .parse()
             .map_err(|_| Ended::Refused("The sign-in token is not valid".into()))?;
         request.headers_mut().insert("Authorization", bearer);
+        for (name, value) in &self.target.headers {
+            if let (Ok(name), Ok(value)) = (tungstenite::http::HeaderName::from_bytes(name.as_bytes()), value.parse()) {
+                request.headers_mut().insert(name, value);
+            }
+        }
         let (mut socket, _) = tungstenite::client(request, stream).map_err(|err| match err {
             tungstenite::HandshakeError::Failure(tungstenite::Error::Http(response)) => {
                 let message = response

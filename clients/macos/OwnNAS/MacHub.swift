@@ -53,20 +53,43 @@ final class MacHub: ObservableObject {
 
     /// Signs in and remembers the server (or signs it in again), and puts it in Finder. `code` is
     /// the two-factor code, once the server asked for one (`ClientError.TwoFactor`).
-    func signIn(address: String, username: String, password: String, caPem: String?, pinned: [String], code: String? = nil) async throws {
+    /// `header` is a name and value sent with every request, for a reverse proxy that asks for it.
+    /// `moving` is a saved server to move to this new address (Change address): it keeps its id,
+    /// and with it its place in Finder and the files downloaded there, once the address is
+    /// checked to lead to the same account on the same server.
+    func signIn(address: String, username: String, password: String, caPem: String?, pinned: [String], header: (name: String, value: String)? = nil, code: String? = nil, moving: SavedServer? = nil) async throws {
+        let proxy = SavedServer(id: "", address: "", username: "", name: "", caPem: nil, pinned: [], headerName: header?.name, headerValue: header?.value)
+        let headers = proxy.headers
         let (normalized, token, account) = try await Task.detached(priority: .userInitiated) { () throws -> (String, String, Account) in
             let normalized = try normalizeAddress(input: address)
             let ca = caPem.map { Data($0.utf8) }
             let code = code?.trimmingCharacters(in: .whitespaces)
-            let token = try OwnNAS.signIn(address: normalized, username: username.trimmingCharacters(in: .whitespaces), password: password, caPem: ca, pinned: pinned, code: code?.isEmpty == false ? code : nil)
-            let account = try Server(address: normalized, token: token, caPem: ca, pinned: pinned).account()
+            let token = try OwnNAS.signIn(address: normalized, username: username.trimmingCharacters(in: .whitespaces), password: password, caPem: ca, pinned: pinned, code: code?.isEmpty == false ? code : nil, headers: headers)
+            let account = try Server(address: normalized, token: token, caPem: ca, pinned: pinned, headers: headers).account()
             return (normalized, token, account)
         }.value
-        let existing = servers.first { $0.address == normalized && $0.username == account.username }
-        let saved = SavedServer(id: existing?.id ?? UUID().uuidString, address: normalized, username: account.username, name: account.rootName, caPem: caPem, pinned: pinned)
+        let fresh = Server.made(address: normalized, token: token, caPem: caPem, pinned: pinned, headers: headers)
+        if let moving {
+            do {
+                try moving.checkMove(to: account, at: normalized, among: servers)
+            } catch {
+                // The session just made there is not kept.
+                Task.detached { try? fresh?.signOut() }
+                throw error
+            }
+        }
+        let existing = moving ?? servers.first { $0.address == normalized && $0.username == account.username }
+        let oldToken = moving.flatMap { store.token($0.id) }
+        let saved = SavedServer(id: existing?.id ?? UUID().uuidString, address: normalized, username: account.username, name: account.rootName, caPem: caPem, pinned: pinned, headerName: headers.first?.name, headerValue: headers.first?.value, serverId: account.serverId ?? existing?.serverId)
         if let index = servers.firstIndex(where: { $0.id == saved.id }) { servers[index] = saved } else { servers.append(saved) }
         store.save(servers)
         store.setToken(saved.id, token)
+        // The session made at the old address ends, through the new one, once the server is
+        // known to be the same installation (its token is never sent anywhere else).
+        if let moving, let oldToken, oldToken != token, moving.sameInstallation(as: account) {
+            let old = Server.made(address: normalized, token: oldToken, caPem: caPem, pinned: pinned, headers: headers)
+            Task.detached { try? old?.signOut() }
+        }
         await syncDomains()
         watch(saved)
         openInFinder(saved.id)
@@ -83,7 +106,7 @@ final class MacHub: ObservableObject {
         status[id] = nil
         Task { await syncDomains() }
         if let token {
-            Task.detached { try? Server(address: saved.address, token: token, caPem: saved.caPem.map { Data($0.utf8) }, pinned: saved.pinned).signOut() }
+            Task.detached { try? Server(address: saved.address, token: token, caPem: saved.caPem.map { Data($0.utf8) }, pinned: saved.pinned, headers: saved.headers).signOut() }
         }
     }
 
@@ -169,7 +192,7 @@ final class MacHub: ObservableObject {
                 do {
                     if server == nil {
                         guard let token = store.token(saved.id) else { throw ClientError.Unauthorized }
-                        server = try Server(address: saved.address, token: token, caPem: saved.caPem.map { Data($0.utf8) }, pinned: saved.pinned)
+                        server = try Server(address: saved.address, token: token, caPem: saved.caPem.map { Data($0.utf8) }, pinned: saved.pinned, headers: saved.headers)
                     }
                     let connection = server!
                     let asked = cursor
@@ -244,10 +267,11 @@ final class MacHub: ObservableObject {
     }
 
     /// The window to add a server (or sign in to one again).
-    func showSignIn(_ existing: SavedServer? = nil) {
+    /// With `moving`, the window moves the server to a new address (Change address).
+    func showSignIn(_ existing: SavedServer? = nil, moving: Bool = false) {
         signInWindow?.close()
-        let window = NSWindow(contentViewController: NSHostingController(rootView: SignInView(existing: existing, close: { [weak self] in self?.signInWindow?.close() }).environmentObject(self)))
-        window.title = existing == nil ? "Add an OwnNAS server" : "Sign in to \(existing!.name)"
+        let window = NSWindow(contentViewController: NSHostingController(rootView: SignInView(existing: existing, moving: moving, close: { [weak self] in self?.signInWindow?.close() }).environmentObject(self)))
+        window.title = existing.map { moving ? "Change the address of \($0.name)" : "Sign in to \($0.name)" } ?? "Add an OwnNAS server"
         window.styleMask = [.titled, .closable]
         window.isReleasedWhenClosed = false
         window.center()

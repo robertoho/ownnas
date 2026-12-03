@@ -33,7 +33,7 @@ class Servers(private val context: Context, val store: ServerStore) {
     private fun connection(id: String): Server = connections.getOrPut(id) {
         val saved = store.find(id) ?: throw ClientException.NotFound()
         val token = store.token(id) ?: throw ClientException.Unauthorized()
-        Server(saved.address, token, saved.trust.caPem?.toByteArray(), saved.trust.pinned).also {
+        Server(saved.address, token, saved.trust.caPem?.toByteArray(), saved.trust.pinned, saved.trust.headers).also {
             it.setGalleryWorkspace(galleryWorkspace(id))
         }
     }
@@ -63,18 +63,48 @@ class Servers(private val context: Context, val store: ServerStore) {
     /** Who is signed in, and whether the server takes changes. Fetched once per app run. */
     fun account(id: String): Account = accounts[id] ?: blocking(id) { it.account() }.also { accounts[id] = it }
 
-    /** `code` is the two-factor code, once the server asked for one ([ClientException.TwoFactor]). */
-    fun signIn(address: String, username: String, password: String, trust: Trust, code: String? = null): SavedServer {
+    /** `code` is the two-factor code, once the server asked for one ([ClientException.TwoFactor]).
+     *  `moving` is a saved server to move to this new address (Change address): it keeps its id,
+     *  and with it everything kept here for it, once the address is checked to lead to the same
+     *  account on the same server. */
+    fun signIn(address: String, username: String, password: String, trust: Trust, code: String? = null, moving: SavedServer? = null): SavedServer {
         val normalized = normalizeAddress(address)
         val ca = trust.caPem?.toByteArray()
-        val token = signIn(normalized, username.trim(), password, ca, trust.pinned, code?.trim()?.ifEmpty { null })
-        val server = Server(normalized, token, ca, trust.pinned)
+        val token = signIn(normalized, username.trim(), password, ca, trust.pinned, code?.trim()?.ifEmpty { null }, trust.headers)
+        val server = Server(normalized, token, ca, trust.pinned, trust.headers)
         val account = server.account()
-        val saved = store.save(normalized, account.username, account.rootName, token, trust)
+        if (moving != null) {
+            val problem = moveProblem(moving, account, normalized)
+            if (problem != null) {
+                // The session just made there is not kept.
+                runCatching { server.signOut() }
+                server.close()
+                throw ClientException.Failed(problem)
+            }
+        }
+        val oldToken = moving?.let { store.token(it.id) }
+        val saved = store.save(normalized, account.username, account.rootName, token, trust, account.serverId, replacing = moving?.id)
+        // The session made at the old address ends, through the new one, once the server is
+        // known to be the same installation (its token is never sent anywhere else).
+        if (moving != null && oldToken != null && oldToken != token && moving.serverId != null && moving.serverId == account.serverId) {
+            Thread { runCatching { Server(normalized, oldToken, ca, trust.pinned, trust.headers).use { it.signOut() } } }.start()
+        }
         connections.put(saved.id, server)?.close()
         accounts[saved.id] = account
         notifyRoots()
         return saved
+    }
+
+    /** Why `account`, signed in at `address` for `moving`, is not the same account on the same
+     *  server, or `null` when it is. */
+    private fun moveProblem(moving: SavedServer, account: Account, address: String): String? = when {
+        account.username != moving.username ->
+            "That address signs in as \u201c${account.username}\u201d, not \u201c${moving.username}\u201d. Sign in with the same account, or add it as a new server."
+        moving.serverId != null && account.serverId != null && moving.serverId != account.serverId ->
+            "That address leads to a different OwnNAS server. Add it as a new server instead."
+        store.servers.value.any { it.id != moving.id && it.address == address && it.username == account.username } ->
+            "This account at that address is already in the list."
+        else -> null
     }
 
     /** Forgets a server here and ends its session there, best effort. */

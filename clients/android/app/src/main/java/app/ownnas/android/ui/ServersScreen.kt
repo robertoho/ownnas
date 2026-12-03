@@ -94,6 +94,7 @@ fun ServersScreen(vm: AppViewModel, insets: WindowInsets = ScaffoldDefaults.cont
                         onOpen = { vm.push(Screen.Browse(server.id, "")) },
                         onGallery = { vm.push(Screen.Gallery(server.id)) },
                         onSignIn = { vm.push(Screen.SignIn(server)) },
+                        onMove = { vm.push(Screen.SignIn(server, moving = true)) },
                         onRemove = { removing = server },
                     )
                 }
@@ -114,7 +115,7 @@ fun ServersScreen(vm: AppViewModel, insets: WindowInsets = ScaffoldDefaults.cont
 }
 
 @Composable
-private fun ServerRow(server: SavedServer, onOpen: () -> Unit, onGallery: () -> Unit, onSignIn: () -> Unit, onRemove: () -> Unit) {
+private fun ServerRow(server: SavedServer, onOpen: () -> Unit, onGallery: () -> Unit, onSignIn: () -> Unit, onMove: () -> Unit, onRemove: () -> Unit) {
     var menu by remember { mutableStateOf(false) }
     ListItem(
         modifier = Modifier.clickable(onClick = onOpen),
@@ -127,6 +128,7 @@ private fun ServerRow(server: SavedServer, onOpen: () -> Unit, onGallery: () -> 
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                     DropdownMenuItem(text = { Text("Gallery") }, onClick = { menu = false; onGallery() })
                     DropdownMenuItem(text = { Text("Sign in again") }, onClick = { menu = false; onSignIn() })
+                    DropdownMenuItem(text = { Text("Change address") }, onClick = { menu = false; onMove() })
                     DropdownMenuItem(text = { Text("Remove") }, onClick = { menu = false; onRemove() })
                 }
             }

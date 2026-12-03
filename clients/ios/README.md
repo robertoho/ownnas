@@ -11,7 +11,14 @@ What works now:
   fingerprint to compare with the one `ownnas serve` prints, or takes the `ca.crt` from
   `ownnas tls generate`. For an account with two-factor sign-in, a code field appears after the
   password (the authenticator app's six digits, or a recovery code); the token then keeps the
-  phone signed in, so the code is not asked for again until it expires.
+  phone signed in, so the code is not asked for again until it expires. **Additional header**
+  (on the sign-in screen) is a name and value sent with every request, for a reverse proxy that
+  asks for its own key or identification; the Files extension sends it too.
+- **Change address** (hold a server in the list): when the server moves (a new IP or domain, or
+  `https://` now), sign in at its new address. It stays the same server here, so its place in
+  Files, photo backup and scans waiting are kept. The app checks the new address leads to the
+  same account on the same server (servers since 0.9.19 say which installation they are) and
+  refuses otherwise.
 - **Folders:**
   - Folders with thumbnails, pull to refresh, and badges on folders with open terminals.
   - Layouts, as in the web app (the view button in the toolbar): List, Icons (square tiles, small

@@ -81,7 +81,7 @@ private fun App(showBackup: Int, vm: AppViewModel = viewModel()) {
         saveable.SaveableStateProvider(target.toString()) {
             when (target) {
                 Screen.Servers -> HomeScreen(vm)
-                is Screen.SignIn -> SignInScreen(vm, target.existing)
+                is Screen.SignIn -> SignInScreen(vm, target.existing, target.moving)
                 is Screen.Browse -> BrowserScreen(vm, target.serverId, target.path)
                 is Screen.Search -> SearchScreen(vm, target.serverId, target.path)
                 is Screen.Duplicates -> DuplicatesScreen(vm, target.serverId, target.path)

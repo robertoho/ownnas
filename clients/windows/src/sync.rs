@@ -729,7 +729,7 @@ pub fn run_all() -> Result<(), String> {
         .map(|account| {
             std::thread::spawn(move || {
                 let started = crate::secret::unprotect(&account.token).and_then(|token| {
-                    let trust = ownnas_core::trust::Trust { ca_pem: account.ca_pem.as_ref().map(|pem| pem.as_bytes().to_vec()), pinned: account.pinned.clone() };
+                    let trust = ownnas_core::trust::Trust { ca_pem: account.ca_pem.as_ref().map(|pem| pem.as_bytes().to_vec()), pinned: account.pinned.clone(), ..Default::default() };
                     let api = Api::with_trust(&account.server, Some(token), &trust)?;
                     run(&account, api)
                 });

@@ -1610,8 +1610,12 @@ async fn me(
     let (user, _) = require_user(&state, &headers)?;
     use sha2::Digest;
     let library_id = hex::encode(sha2::Sha256::digest(state.root.to_string_lossy().as_bytes()));
+    let server_id = db::server_id(&state.db.lock().unwrap_or_else(|err| err.into_inner()))
+        .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err))?;
     Ok(Json(json!({
         "libraryId": library_id,
+        // Stays the same when the address changes: the apps check it before moving to a new one.
+        "serverId": server_id,
         "username": user.username,
         "admin": user.is_admin,
         // The web app hides changes either way: the whole server, or this account, is read-only.
@@ -12025,6 +12029,10 @@ mod tests {
         json_of(send(&ada, "POST", "/api/users/folders", Some(limit)).await.unwrap()).await;
         let me = json_of(send(&bo, "GET", "/api/me", None).await.unwrap()).await;
         assert_eq!(me["folders"], json!([{ "path": "Family/Photos", "readOnly": false }, { "path": "Work", "readOnly": true }]));
+        // One id for the whole server, the same for every account and every call.
+        let id = me["serverId"].as_str().unwrap().to_string();
+        assert_eq!(id.len(), 32);
+        assert_eq!(json_of(send(&ada, "GET", "/api/me", None).await.unwrap()).await["serverId"], json!(id));
         let users = json_of(send(&ada, "GET", "/api/users", None).await.unwrap()).await;
         assert_eq!(users["users"][1]["limited"], true);
 

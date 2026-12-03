@@ -91,7 +91,7 @@ struct AboutView: View {
                 group.addTask {
                     guard let token else { return (server.id, .failed("Signed out: sign in again")) }
                     do {
-                        let account = try Server(address: server.address, token: token, caPem: server.caPem.map { Data($0.utf8) }, pinned: server.pinned).account()
+                        let account = try Server(address: server.address, token: token, caPem: server.caPem.map { Data($0.utf8) }, pinned: server.pinned, headers: server.headers).account()
                         return (server.id, .version(account.version))
                     } catch {
                         return (server.id, .failed(userMessage(error)))

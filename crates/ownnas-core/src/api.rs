@@ -15,6 +15,8 @@ pub struct Api {
     pub(crate) token: Option<String>,
     /// Also used for terminal WebSockets, so they trust the same certificates.
     pub(crate) tls: Arc<rustls::ClientConfig>,
+    /// Extra headers for a reverse proxy, sent with every request (terminals too).
+    pub(crate) headers: Vec<(String, String)>,
 }
 
 #[derive(Deserialize)]
@@ -118,10 +120,11 @@ impl Fetch for ureq::Request {
 impl Api {
     /// `ca_pem` adds a private CA (such as the one `ownnas tls` generates) to the public roots.
     pub fn new(server: &str, token: Option<String>, ca_pem: Option<&[u8]>) -> Result<Self, String> {
-        Self::with_trust(server, token, &Trust { ca_pem: ca_pem.map(<[u8]>::to_vec), pinned: Vec::new() })
+        Self::with_trust(server, token, &Trust { ca_pem: ca_pem.map(<[u8]>::to_vec), ..Trust::default() })
     }
 
-    /// Like [`Api::new`], also accepting server certificates pinned by fingerprint.
+    /// Like [`Api::new`], also accepting server certificates pinned by fingerprint, and sending
+    /// the trust's extra headers.
     pub fn with_trust(server: &str, token: Option<String>, trust: &Trust) -> Result<Self, String> {
         let tls = client_config(trust)?;
         let agent = ureq::AgentBuilder::new()
@@ -136,6 +139,7 @@ impl Api {
             server: server.trim_end_matches('/').to_string(),
             token,
             tls,
+            headers: trust.sent_headers(),
         })
     }
 
@@ -161,7 +165,10 @@ impl Api {
     }
 
     pub(crate) fn request(&self, method: &str, path: &str) -> ureq::Request {
-        let request = self.agent.request(method, &self.url(path));
+        let mut request = self.agent.request(method, &self.url(path));
+        for (name, value) in &self.headers {
+            request = request.set(name, value);
+        }
         match &self.token {
             Some(token) => request.set("Authorization", &format!("Bearer {token}")),
             None => request.set("x-ownnas", "1"),

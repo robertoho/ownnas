@@ -44,7 +44,8 @@ sealed interface Screen {
     data object Servers : Screen
 
     /** Add a server, or sign in again to [existing]. */
-    data class SignIn(val existing: SavedServer? = null) : Screen
+    /** With `moving`, moves `existing` to a new address (Change address). */
+    data class SignIn(val existing: SavedServer? = null, val moving: Boolean = false) : Screen
 
     data class Browse(val serverId: String, val path: String) : Screen
 
@@ -190,8 +191,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }.getOrNull()
     }
 
-    suspend fun signIn(address: String, username: String, password: String, trust: Trust, code: String? = null): SavedServer =
-        withContext(Dispatchers.IO) { hub.signIn(address, username, password, trust, code) }
+    suspend fun signIn(address: String, username: String, password: String, trust: Trust, code: String? = null, moving: SavedServer? = null): SavedServer =
+        withContext(Dispatchers.IO) { hub.signIn(address, username, password, trust, code, moving) }
 
     /** The certificate fingerprint an `https://` server presents, before trusting it. */
     suspend fun fingerprint(address: String): String =

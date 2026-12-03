@@ -51,11 +51,14 @@ import androidx.compose.ui.unit.dp
 import app.ownnas.android.data.SavedServer
 import app.ownnas.android.data.Trust
 import app.ownnas.core.ClientException
+import app.ownnas.core.checkHeader
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SignInScreen(vm: AppViewModel, existing: SavedServer?) {
+fun SignInScreen(vm: AppViewModel, existing: SavedServer?, moving: Boolean = false) {
     var address by rememberSaveable { mutableStateOf(existing?.address.orEmpty()) }
     var username by rememberSaveable { mutableStateOf(existing?.username.orEmpty()) }
     var password by rememberSaveable { mutableStateOf("") }
@@ -72,14 +75,27 @@ fun SignInScreen(vm: AppViewModel, existing: SavedServer?) {
     var trust by remember { mutableStateOf(existing?.trust ?: Trust()) }
     // The fingerprint of a certificate this phone does not trust yet, while asking about it.
     var untrusted by remember { mutableStateOf<String?>(null) }
+    // A header for a reverse proxy in front of the server (an access key, a client id).
+    var headerName by rememberSaveable { mutableStateOf(existing?.trust?.headerName.orEmpty()) }
+    var headerValue by rememberSaveable { mutableStateOf(existing?.trust?.headerValue.orEmpty()) }
+    var showHeader by rememberSaveable { mutableStateOf(headerName.isNotBlank()) }
+    var showHeaderValue by rememberSaveable { mutableStateOf(false) }
 
     fun submit() {
         if (!ready) return
+        try {
+            checkHeader(headerName, headerValue)
+        } catch (err: Exception) {
+            showHeader = true
+            error = err.userMessage()
+            return
+        }
+        trust = trust.copy(headerName = headerName.trim(), headerValue = headerValue.trim())
         busy = true
         error = null
         scope.launch {
             try {
-                val server = vm.signIn(address, username, password, trust, code.takeIf { askCode })
+                val server = vm.signIn(address, username, password, trust, code.takeIf { askCode }, existing.takeIf { moving })
                 vm.pop()
                 if (existing == null) vm.push(Screen.Browse(server.id, ""))
             } catch (err: ClientException.Unauthorized) {
@@ -133,7 +149,7 @@ fun SignInScreen(vm: AppViewModel, existing: SavedServer?) {
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(if (existing == null) "Add server" else "Sign in to ${existing.name}") },
+                title = { Text(if (existing == null) "Add server" else if (moving) "Change the address of ${existing.name}" else "Sign in to ${existing.name}") },
                 navigationIcon = {
                     IconButton(onClick = { vm.pop() }) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
@@ -153,11 +169,16 @@ fun SignInScreen(vm: AppViewModel, existing: SavedServer?) {
             OutlinedTextField(
                 value = address,
                 onValueChange = { address = it },
-                label = { Text("Server address") },
+                label = { Text(if (moving) "New address" else "Server address") },
                 placeholder = { Text("nas.local:8787") },
-                supportingText = { Text("Use https:// when the server is outside your home network or VPN.") },
+                supportingText = {
+                    Text(
+                        if (moving) "Sign in at the server's new address. Photo backup, sync, shortcuts and scans waiting stay, once the new address is checked to lead to the same server."
+                        else "Use https:// when the server is outside your home network or VPN.",
+                    )
+                },
                 singleLine = true,
-                enabled = existing == null && !busy,
+                enabled = (existing == null || moving) && !busy,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next, autoCorrectEnabled = false),
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -203,6 +224,46 @@ fun SignInScreen(vm: AppViewModel, existing: SavedServer?) {
                     modifier = Modifier.fillMaxWidth().focusRequester(codeFocus),
                 )
                 LaunchedEffect(Unit) { codeFocus.requestFocus() }
+            }
+            TextButton(onClick = { showHeader = !showHeader }, contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp)) {
+                Text("Additional header")
+                Icon(if (showHeader) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore, contentDescription = null)
+            }
+            if (showHeader) {
+                Text(
+                    "Sent with every request, for a reverse proxy in front of the server that asks for its own key or identification. Leave empty if you do not use one.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                    value = headerName,
+                    onValueChange = { headerName = it },
+                    label = { Text("Header name") },
+                    placeholder = { Text("X-Access-Key") },
+                    singleLine = true,
+                    enabled = !busy,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next, autoCorrectEnabled = false),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = headerValue,
+                    onValueChange = { headerValue = it },
+                    label = { Text("Value") },
+                    singleLine = true,
+                    enabled = !busy,
+                    visualTransformation = if (showHeaderValue) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { showHeaderValue = !showHeaderValue }) {
+                            Icon(
+                                if (showHeaderValue) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                contentDescription = if (showHeaderValue) "Hide value" else "Show value",
+                            )
+                        }
+                    },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done, autoCorrectEnabled = false),
+                    keyboardActions = KeyboardActions(onDone = { submit() }),
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
             error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium) }
             Button(onClick = ::submit, enabled = ready, modifier = Modifier.fillMaxWidth()) {

@@ -10,6 +10,14 @@ For an account with two-factor sign-in, a code field appears after the password 
 authenticator app's six digits, or a recovery code). The app keeps the session token, so the
 code is not asked for again until it expires or you sign out.
 
+**Additional header** (on the sign-in window) is a name and value sent with every request, Finder's
+included, for a reverse proxy in front of the server that asks for its own key or identification.
+
+**Change address…** (in the menu bar, under the server) moves a server to a new address: a new
+IP or domain, or `https://` now. Its place in Finder and the files downloaded there stay. The
+app checks that the new address leads to the same account on the same server (servers since
+0.9.19 say which installation they are) and refuses otherwise.
+
 The Finder part is a File Provider extension, the same code as the iPhone app's Files location
 (`../ios/OwnNASFiles`). Changes made on the server, whether through OwnNAS or on its disk
 directly, reach Finder within seconds: the app follows the server's change feed

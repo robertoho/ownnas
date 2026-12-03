@@ -50,6 +50,7 @@ struct ServersView: View {
                 .contextMenu {
                     Button("Gallery", systemImage: "photo.on.rectangle") { hub.path.append(.gallery(server: server.id)) }
                     Button("Sign in again", systemImage: "person.badge.key") { signingIn = SignInTarget(existing: server) }
+                    Button("Change address", systemImage: "arrow.triangle.swap") { signingIn = SignInTarget(existing: server, moving: true) }
                     Button("Remove", systemImage: "trash", role: .destructive) { removing = server }
                 }
                 .swipeActions {
@@ -69,7 +70,7 @@ struct ServersView: View {
         }
         .sheet(isPresented: $choosingLook) { AppearanceView() }
         .sheet(item: $signingIn) { target in
-            NavigationStack { SignInView(existing: target.existing) }
+            NavigationStack { SignInView(existing: target.existing, moving: target.moving) }
         }
         .confirmationDialog("Remove \(removing?.name ?? "")?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), titleVisibility: .visible) {
             Button("Remove server", role: .destructive) {
@@ -99,4 +100,5 @@ extension ServersView {
 struct SignInTarget: Identifiable {
     let id = UUID()
     let existing: SavedServer?
+    var moving = false
 }

@@ -76,7 +76,7 @@ fn run(command: Command) -> Result<(), String> {
     use ownnas_core::trust::Trust;
 
     let api_for = |server: &str, token: Option<String>, ca_pem: Option<&str>, pinned: &[String]| {
-        Api::with_trust(server, token, &Trust { ca_pem: ca_pem.map(|pem| pem.as_bytes().to_vec()), pinned: pinned.to_vec() })
+        Api::with_trust(server, token, &Trust { ca_pem: ca_pem.map(|pem| pem.as_bytes().to_vec()), pinned: pinned.to_vec(), ..Trust::default() })
     };
     match command {
         Command::Setup { server, username, password, folder, ca_cert, pin, code } => {

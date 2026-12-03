@@ -8,6 +8,8 @@ import UniformTypeIdentifiers
 struct SignInView: View {
     @EnvironmentObject private var hub: MacHub
     let existing: SavedServer?
+    /// Moves `existing` to a new address (Change address) instead of signing in to it again.
+    var moving = false
     let close: () -> Void
 
     @State private var address = ""
@@ -15,6 +17,9 @@ struct SignInView: View {
     @State private var password = ""
     @State private var caPem: String?
     @State private var pinned: [String] = []
+    /// A header for a reverse proxy in front of the server (an access key, a client id).
+    @State private var headerName = ""
+    @State private var headerValue = ""
     @State private var working = false
     @State private var problem: String?
     @State private var fingerprint: String?
@@ -29,13 +34,17 @@ struct SignInView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Your OwnNAS server's files show in Finder's sidebar. They download when you open them, and changes go back to the server.")
+            Text(moving
+                ? "Type the server's new address and sign in there. Its place in Finder and the files downloaded there stay, once the new address is checked to lead to the same server."
+                : "Your OwnNAS server's files show in Finder's sidebar. They download when you open them, and changes go back to the server.")
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             Form {
-                TextField("Server address", text: $address, prompt: Text("https://nas.example:8787"))
+                TextField(moving ? "New address" : "Server address", text: $address, prompt: Text("https://nas.example:8787"))
                     .textContentType(.URL)
+                    .disabled(existing != nil && !moving)
                 TextField("Username", text: $username).textContentType(.username)
+                    .disabled(existing != nil)
                 SecureField("Password", text: $password).textContentType(.password)
                     .onSubmit(signIn)
                 if askCode {
@@ -46,6 +55,17 @@ struct SignInView: View {
                 }
                 LabeledContent("Certificate") {
                     Button(caPem == nil ? "Trust a private certificate authority…" : "Certificate authority chosen ✓", action: chooseCA)
+                }
+                LabeledContent("Additional header") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            TextField("Header", text: $headerName, prompt: Text("X-Access-Key")).labelsHidden()
+                            SecureField("Value", text: $headerValue, prompt: Text("Value")).labelsHidden()
+                        }
+                        Text("Optional. Sent with every request, for a reverse proxy that asks for its own key or identification.")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
             if let problem {
@@ -68,6 +88,8 @@ struct SignInView: View {
             username = existing.username
             caPem = existing.caPem
             pinned = existing.pinned
+            headerName = existing.headerName ?? ""
+            headerValue = existing.headerValue ?? ""
         }
         .alert("Is this your server?", isPresented: Binding(get: { fingerprint != nil }, set: { if !$0 { fingerprint = nil } })) {
             Button("Trust it") {
@@ -96,12 +118,18 @@ struct SignInView: View {
 
     private func signIn() {
         guard ready else { return }
+        do {
+            try checkHeader(name: headerName, value: headerValue)
+        } catch {
+            problem = userMessage(error)
+            return
+        }
         working = true
         problem = nil
         Task {
             defer { working = false }
             do {
-                try await hub.signIn(address: address, username: username, password: password, caPem: caPem, pinned: pinned, code: askCode ? code : nil)
+                try await hub.signIn(address: address, username: username, password: password, caPem: caPem, pinned: pinned, header: (headerName, headerValue), code: askCode ? code : nil, moving: moving ? existing : nil)
                 close()
             } catch let ClientError.TwoFactor(reason) {
                 // The first time, the field appearing says enough; after that, the code was wrong.

@@ -91,6 +91,14 @@ What works now:
   once you confirm, or trusts the `ca.crt` from `ownnas tls generate` (which survives
   certificate renewals). Trust is stored per server and also covers terminals and the
   file picker.
+- **Additional header** (on the sign-in screen): a name and value sent with every request, for a
+  reverse proxy that asks for its own key or identification. The value is sealed with the
+  Android Keystore, as tokens are.
+- **Change address** (a server's ⋮ menu): when the server moves (a new IP or domain, or
+  `https://` now), sign in at its new address. It stays the same server here, so photo backup,
+  folder sync, shortcuts and scans waiting are kept. The app checks the new address leads to the
+  same account on the same server (servers since 0.9.19 say which installation they are) and
+  refuses otherwise.
 
 - Two-way folder sync: from a server folder's menu, “Sync with this phone…” pairs it with a
   folder on the phone (DCIM, Documents, an SD card…). It runs the same Rust engine as

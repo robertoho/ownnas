@@ -22,6 +22,9 @@ pub struct Account {
     /// Terminals are turned on and this account may open them.
     #[serde(default)]
     pub terminal: bool,
+    /// The installation's own id, the same at any address (`None` from servers before it).
+    #[serde(default)]
+    pub server_id: Option<String>,
 }
 
 #[derive(Deserialize, Clone, Debug)]

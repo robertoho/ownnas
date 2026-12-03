@@ -33,6 +33,7 @@ struct MenuContent: View {
                 Button("Open in Finder") { hub.openInFinder(server.id) }
                 Button("Refresh in Finder") { hub.refresh(server.id) }
                 Button("Sign in again…") { hub.showSignIn(server) }
+                Button("Change address…") { hub.showSignIn(server, moving: true) }
                 Button("Sign out of \(server.host)") { hub.signOut(server.id) }
             }
         }

@@ -12,6 +12,8 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
     private let store = ServerStore()
     private let lock = NSLock()
     private var connection: Server?
+    /// What `connection` was made from (address, token, trust), to make it again when they change.
+    private var connectionMadeFrom = ""
     private var account: Account?
     private var policyChanges: Set<String> = []
     /// Folders to list again (Refresh in Finder's menu), "" for every folder.
@@ -29,7 +31,6 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
     func server() throws -> Server {
         lock.lock()
         defer { lock.unlock() }
-        if let connection { return connection }
         let id = domain.identifier.rawValue
         var token = store.token(id)
         #if os(macOS)
@@ -37,11 +38,17 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         if token == nil { token = domain.userInfo?["token"] as? String }
         #endif
         guard let saved = store.load().first(where: { $0.id == id }), let token, !token.isEmpty else {
+            connection = nil
             throw NSFileProviderError(.notAuthenticated)
         }
-        let made = try Server(address: saved.address, token: token, caPem: saved.caPem.map { Data($0.utf8) }, pinned: saved.pinned)
-        connection = made
-        return made
+        // The app may have moved the server to a new address, or signed in again, since.
+        let made = "\(saved.address)\n\(token)\n\(saved.caPem ?? "")\n\(saved.pinned)\n\(saved.headers.map { "\($0.name)=\($0.value)" })"
+        if let connection, connectionMadeFrom == made { return connection }
+        let fresh = try Server(address: saved.address, token: token, caPem: saved.caPem.map { Data($0.utf8) }, pinned: saved.pinned, headers: saved.headers)
+        connection = fresh
+        connectionMadeFrom = made
+        account = nil
+        return fresh
     }
 
     /// Whether the server takes changes (it may run with `--readonly`).

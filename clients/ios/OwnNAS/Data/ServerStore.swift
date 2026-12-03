@@ -12,9 +12,49 @@ struct SavedServer: Codable, Identifiable, Hashable {
     var caPem: String?
     /// Certificate fingerprints the user accepted.
     var pinned: [String]
+    /// A header sent with every request, for a reverse proxy in front of the server that asks
+    /// for one (an access key, a client id). Saved here with the list, not in the Keychain.
+    var headerName: String? = nil
+    var headerValue: String? = nil
+    /// The server installation's own id (`serverId` from the server), the same at any address:
+    /// how a new address is known to lead to the same server. `nil` for servers before 0.9.19.
+    var serverId: String? = nil
+
+    /// The extra headers to send, for `Server` and `signIn`.
+    var headers: [Header] {
+        guard let name = headerName?.trimmingCharacters(in: .whitespaces), !name.isEmpty else { return [] }
+        return [Header(name: name, value: headerValue?.trimmingCharacters(in: .whitespaces) ?? "")]
+    }
+
+    /// Checks that `account`, signed in at a new address for this server, is the same account
+    /// on the same server, so the move keeps everything kept here for it (its place in Files or
+    /// Finder, photo backup, scans waiting). The error says why not.
+    func checkMove(to account: Account, at address: String, among servers: [SavedServer]) throws {
+        guard account.username == username else {
+            throw ClientError.Failed(reason: "That address signs in as “\(account.username)”, not “\(username)”. Sign in with the same account, or add it as a new server.")
+        }
+        if let serverId, let other = account.serverId, other != serverId {
+            throw ClientError.Failed(reason: "That address leads to a different OwnNAS server. Add it as a new server instead.")
+        }
+        if servers.contains(where: { $0.id != id && $0.address == address && $0.username == account.username }) {
+            throw ClientError.Failed(reason: "This account at that address is already in the list.")
+        }
+    }
+
+    /// Whether `account` was confirmed to be on this same installation (both say which).
+    func sameInstallation(as account: Account) -> Bool {
+        serverId != nil && serverId == account.serverId
+    }
 
     var host: String {
         address.replacingOccurrences(of: "https://", with: "").replacingOccurrences(of: "http://", with: "")
+    }
+}
+
+extension Server {
+    /// A connection with these settings, or `nil` when they cannot make one.
+    static func made(address: String, token: String, caPem: String?, pinned: [String], headers: [Header]) -> Server? {
+        try? Server(address: address, token: token, caPem: caPem.map { Data($0.utf8) }, pinned: pinned, headers: headers)
     }
 }
 

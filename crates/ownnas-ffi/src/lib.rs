@@ -74,6 +74,9 @@ pub struct Account {
     pub version: String,
     pub root_name: String,
     pub terminal: bool,
+    /// The installation's own id, the same at any address, to tell that a new address leads to
+    /// the same server (`None` from servers before 0.9.19).
+    pub server_id: Option<String>,
 }
 
 #[derive(uniffi::Record)]
@@ -325,15 +328,31 @@ pub fn normalize_address(input: String) -> Result<String, ClientError> {
     browse::normalize_address(&input).map_err(failed)
 }
 
-fn trust(ca_pem: Option<Vec<u8>>, pinned: Vec<String>) -> Trust {
-    Trust { ca_pem, pinned }
+/// A header sent with every request to a server, for a reverse proxy in front of it that
+/// asks for one (an access key, a client id).
+#[derive(uniffi::Record, Clone)]
+pub struct Header {
+    pub name: String,
+    pub value: String,
+}
+
+/// Whether a header can be sent as an extra one; the error says why not, in words to show.
+/// An empty name and value together mean no header and pass.
+#[uniffi::export]
+pub fn check_header(name: String, value: String) -> Result<(), ClientError> {
+    ownnas_core::trust::check_header(&name, &value).map_err(failed)
+}
+
+fn trust(ca_pem: Option<Vec<u8>>, pinned: Vec<String>, headers: Vec<Header>) -> Trust {
+    Trust { ca_pem, pinned, headers: headers.into_iter().map(|header| (header.name, header.value)).collect() }
 }
 
 /// Signs in with a password and returns a token for [`Server::new`]. `ca_pem` is a private
 /// CA to trust (the `ca.crt` from `ownnas tls generate`); `pinned` are certificate
 /// fingerprints the user accepted. `code` is the two-factor code, for an account that has
 /// it on: without one (or with a wrong one) this fails with [`ClientError::TwoFactor`].
-#[uniffi::export(default(code = None))]
+/// `headers` go with every request, for a reverse proxy that asks for them.
+#[uniffi::export(default(code = None, headers = []))]
 pub fn sign_in(
     address: String,
     username: String,
@@ -341,8 +360,9 @@ pub fn sign_in(
     ca_pem: Option<Vec<u8>>,
     pinned: Vec<String>,
     code: Option<String>,
+    headers: Vec<Header>,
 ) -> Result<String, ClientError> {
-    let api = Api::with_trust(&address, None, &trust(ca_pem, pinned)).map_err(failed)?;
+    let api = Api::with_trust(&address, None, &trust(ca_pem, pinned, headers)).map_err(failed)?;
     Ok(api.login(&username, &password, code.as_deref())?)
 }
 
@@ -363,9 +383,10 @@ pub struct Server {
 
 #[uniffi::export]
 impl Server {
-    #[uniffi::constructor]
-    pub fn new(address: String, token: String, ca_pem: Option<Vec<u8>>, pinned: Vec<String>) -> Result<Arc<Self>, ClientError> {
-        let api = Api::with_trust(&address, Some(token), &trust(ca_pem, pinned)).map_err(failed)?;
+    /// `headers` go with every request, for a reverse proxy that asks for them.
+    #[uniffi::constructor(default(headers = []))]
+    pub fn new(address: String, token: String, ca_pem: Option<Vec<u8>>, pinned: Vec<String>, headers: Vec<Header>) -> Result<Arc<Self>, ClientError> {
+        let api = Api::with_trust(&address, Some(token), &trust(ca_pem, pinned, headers)).map_err(failed)?;
         Ok(Arc::new(Server { api, workspace: std::sync::Mutex::new(None) }))
     }
 
@@ -383,6 +404,7 @@ impl Server {
             version: account.version,
             root_name: account.root_name,
             terminal: account.terminal,
+            server_id: account.server_id,
         })
     }
 

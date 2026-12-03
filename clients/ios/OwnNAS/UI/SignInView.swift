@@ -8,12 +8,18 @@ struct SignInView: View {
     @EnvironmentObject private var hub: Hub
     @Environment(\.dismiss) private var dismiss
     let existing: SavedServer?
+    /// Moves `existing` to a new address (Change address) instead of signing in to it again.
+    var moving = false
 
     @State private var address = ""
     @State private var username = ""
     @State private var password = ""
     @State private var caPem: String?
     @State private var pinned: [String] = []
+    /// A header for a reverse proxy in front of the server (an access key, a client id).
+    @State private var headerName = ""
+    @State private var headerValue = ""
+    @State private var showHeader = false
     @State private var working = false
     @State private var problem: String?
     @State private var fingerprint: String?
@@ -26,14 +32,18 @@ struct SignInView: View {
     var body: some View {
         Form {
             Section {
-                TextField("Server address", text: $address)
+                TextField(moving ? "New address" : "Server address", text: $address)
                     .textContentType(.URL).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .disabled(existing != nil && !moving)
                 TextField("Username", text: $username)
                     .textContentType(.username).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .disabled(existing != nil)
                 SecureField("Password", text: $password).textContentType(.password)
                     .onSubmit(signIn)
             } footer: {
-                Text("Use https:// when the server is outside your home network or VPN.")
+                Text(moving
+                    ? "Sign in at the server's new address. Its place in Files, photo backup and scans waiting stay, once the new address is checked to lead to the same server."
+                    : "Use https:// when the server is outside your home network or VPN.")
             }
             if askCode {
                 Section {
@@ -54,8 +64,19 @@ struct SignInView: View {
             } footer: {
                 Text("For servers using the certificate from “ownnas tls generate”: choose its ca.crt.")
             }
+            Section {
+                DisclosureGroup("Additional header", isExpanded: $showHeader) {
+                    TextField("Header name, e.g. X-Access-Key", text: $headerName)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .accessibilityIdentifier("header-name")
+                    SecureField("Value", text: $headerValue)
+                        .accessibilityIdentifier("header-value")
+                }
+            } footer: {
+                Text("Sent with every request, for a reverse proxy in front of the server that asks for its own key or identification. Leave empty if you do not use one.")
+            }
         }
-        .navigationTitle(existing == nil ? "Add server" : "Sign in")
+        .navigationTitle(existing == nil ? "Add server" : moving ? "Change address" : "Sign in")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
@@ -71,6 +92,9 @@ struct SignInView: View {
             username = existing.username
             caPem = existing.caPem
             pinned = existing.pinned
+            headerName = existing.headerName ?? ""
+            headerValue = existing.headerValue ?? ""
+            showHeader = !headerName.isEmpty
         }
         .alert("Is this your server?", isPresented: Binding(get: { fingerprint != nil }, set: { if !$0 { fingerprint = nil } })) {
             Button("Trust it") {
@@ -97,12 +121,19 @@ struct SignInView: View {
 
     private func signIn() {
         guard !working else { return }
+        do {
+            try checkHeader(name: headerName, value: headerValue)
+        } catch {
+            showHeader = true
+            problem = userMessage(error)
+            return
+        }
         working = true
         problem = nil
         Task {
             defer { working = false }
             do {
-                let saved = try await hub.signIn(address: address, username: username, password: password, caPem: caPem, pinned: pinned, code: askCode ? code : nil)
+                let saved = try await hub.signIn(address: address, username: username, password: password, caPem: caPem, pinned: pinned, header: (headerName, headerValue), code: askCode ? code : nil, moving: moving ? existing : nil)
                 dismiss()
                 hub.path = [.browse(server: saved.id, path: "")]
             } catch ClientError.Untrusted {

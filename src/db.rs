@@ -1042,6 +1042,16 @@ pub fn set_setting(conn: &Connection, key: &str, value: Option<&str>) -> Result<
     result.map(|_| ()).map_err(|_| "Could not save a setting".to_string())
 }
 
+/// This installation's id: random, made the first time it is asked for, and kept in its
+/// database, so it stays the same when the server's address or library folder changes. The
+/// apps compare it to tell that a new address leads to the same server.
+pub fn server_id(conn: &Connection) -> Result<String, String> {
+    let fresh = format!("{:032x}", rand::random::<u128>());
+    conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES('server_id', ?1)", params![fresh])
+        .map_err(|_| "Could not save a setting".to_string())?;
+    get_setting(conn, "server_id")?.ok_or_else(|| "Could not read a setting".to_string())
+}
+
 pub fn count_users(conn: &Connection) -> Result<i64, String> {
     conn.query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0))
         .map_err(|_| "Could not read users".to_string())
