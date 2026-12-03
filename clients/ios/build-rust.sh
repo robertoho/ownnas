@@ -7,6 +7,16 @@
 # Pass --release (Xcode does for Release builds) for optimized libraries.
 set -euo pipefail
 
+# Copies the fresh library and header into Xcode's build folder, each only when it differs (a
+# header rewritten for nothing would make Xcode rebuild its module).
+refresh_products() {
+  mkdir -p "$PRODUCTS/include"
+  cmp -s "$fresh_library" "$PRODUCTS/libownnas_ffi.a" || cp "$fresh_library" "$PRODUCTS/libownnas_ffi.a"
+  for file in ownnas_ffiFFI.h module.modulemap; do
+    cmp -s "$work/headers/$file" "$PRODUCTS/include/$file" || cp "$work/headers/$file" "$PRODUCTS/include/$file"
+  done
+}
+
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
 out="$here/Generated"
@@ -55,5 +65,16 @@ xcodebuild -create-xcframework "${args[@]}" -output "$out/OwnNASCore.xcframework
 # Only rewrite the Swift file when it changed, so Xcode does not recompile it every build.
 if ! cmp -s "$work/bindings/ownnas_ffi.swift" "$out/ownnas_ffi.swift"; then
   cp "$work/bindings/ownnas_ffi.swift" "$out/ownnas_ffi.swift"
+fi
+# Xcode copies the library and its header out of the xcframework into the build folder, and may
+# have done that before this script rebuilt them: then the app would link the old library with
+# the new bindings, and fail at run time reading what the library returns. Copy them there too.
+if [[ -n "${BUILT_PRODUCTS_DIR:-}" ]]; then
+  case "${PLATFORM_NAME:-}" in
+    iphonesimulator) slice=aarch64-apple-ios-sim ;;
+    *) slice=aarch64-apple-ios ;;
+  esac
+  fresh_library="$repo/target/$slice/$profile/libownnas_ffi.a"
+  PRODUCTS="$BUILT_PRODUCTS_DIR" refresh_products
 fi
 echo "Built OwnNASCore.xcframework ($profile)"
