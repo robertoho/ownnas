@@ -16,7 +16,7 @@ argon2 = "0.5"
 axum = { version = "0.8", features = ["multipart", "ws"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4", features = ["derive", "env"] }
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = "3"
 kamadak-exif = "0.6"
 # Watches the shared folder, for the change feed sync clients follow.
 notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
@@ -46,7 +46,7 @@ jxl-oxide = { version = "0.12", default-features = false, features = ["image"] }
 lofty = "0.25"
 roxmltree = "0.21"
 cfb = "0.15"
-calamine = { version = "0.38", default-features = false }
+calamine = { version = "0.39", default-features = false }
 sevenz-rust2 = { version = "0.24", default-features = false, features = ["bzip2", "ppmd"] }
 unrar = "0.5"
 bzip2 = "0.5"

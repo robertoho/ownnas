@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::rngs::OsRng;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -100,7 +101,10 @@ pub fn parse_pubkey_hex(value: &str) -> Result<[u8; 32], String> {
 
 pub fn keygen(out_dir: &Path) -> Result<(), String> {
     fs::create_dir_all(out_dir).map_err(|_| format!("Could not create {}", out_dir.display()))?;
-    let signing = SigningKey::generate(&mut OsRng);
+    // A random 32-byte seed from the system's generator is the private key.
+    let mut seed = [0u8; 32];
+    OsRng.fill_bytes(&mut seed);
+    let signing = SigningKey::from_bytes(&seed);
     let sk = signing.to_bytes();
     let pk = signing.verifying_key().to_bytes();
     let sk_path = out_dir.join("update.sk");
