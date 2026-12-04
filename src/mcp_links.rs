@@ -23,6 +23,11 @@ use tokio::io::AsyncWriteExt;
 
 pub const LINK_LIFE: Duration = Duration::from_secs(15 * 60);
 
+/// A link goes to the address the agent reached this server at. A reverse proxy in front of it
+/// may want a header of its own (and keep it from OwnNAS, which so cannot name it), so the agent
+/// is reminded to send what it sends to reach MCP.
+pub const SAME_HEADERS: &str = "If you connect to this MCP server with extra HTTP headers (for a reverse proxy, say), send the same headers with the link's request too, or the proxy will refuse it.";
+
 tokio::task_local! {
     /// The address the agent reached this server at, for the links it is given.
     pub static ORIGIN: String;
@@ -62,7 +67,7 @@ pub fn read_tools() -> Vec<Value> {
     vec![json!({
         "name": "download_link",
         "title": "Get a link to download a file",
-        "description": "Gives a link to fetch a file's raw bytes with an HTTP GET, for example: curl -o NAME 'LINK'. It needs no other headers and lasts 15 minutes; ranges are answered, so a broken download can go on. Use it to save a big or binary file to disk instead of reading it into the conversation (only if you can make HTTP requests).",
+        "description": "Gives a link to fetch a file's raw bytes with an HTTP GET, for example: curl -o NAME 'LINK'. It needs no key (only the extra headers you send this MCP server, if any, such as for a reverse proxy) and lasts 15 minutes; ranges are answered, so a broken download can go on. Use it to save a big or binary file to disk instead of reading it into the conversation (only if you can make HTTP requests).",
         "inputSchema": { "type": "object", "required": ["path"], "properties": {
             "path": { "type": "string", "description": "The file." },
         } },
@@ -74,7 +79,7 @@ pub fn write_tool() -> Value {
     json!({
         "name": "upload_link",
         "title": "Get a link to upload a file",
-        "description": "For a file of any size on your disk: gives a link to send its raw bytes to with an HTTP PUT, for example: curl -T FILE 'LINK'. It needs no other headers, works once and lasts 15 minutes; the answer to the PUT says where it was saved. A name already taken gets a number added, unless replace is true; what a replaced file held is kept in its history. Better than upload_file whenever you can make HTTP requests: nothing is sent as base64.",
+        "description": "For a file of any size on your disk: gives a link to send its raw bytes to with an HTTP PUT, for example: curl -T FILE 'LINK'. It needs no key (only the extra headers you send this MCP server, if any, such as for a reverse proxy), works once and lasts 15 minutes; the answer to the PUT says where it was saved. A name already taken gets a number added, unless replace is true; what a replaced file held is kept in its history. Better than upload_file whenever you can make HTTP requests: nothing is sent as base64.",
         "inputSchema": { "type": "object", "required": ["path", "name"], "properties": {
             "path": { "type": "string", "description": "The folder to save it in." },
             "name": { "type": "string", "description": "The file's name, with its extension." },
@@ -82,6 +87,11 @@ pub fn write_tool() -> Value {
         } },
         "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false },
     })
+}
+
+/// A file name for a shell command, in single quotes.
+fn quoted(name: &str) -> String {
+    format!("'{}'", name.replace('\'', "'\\''"))
 }
 
 fn expires() -> Value {
@@ -95,7 +105,10 @@ pub(crate) async fn download_link(state: &Arc<AppState>, key: &AgentKey, path: &
         return failed("That is a folder: ask for a link to each file in it.");
     }
     let token = issue(key.id, Kind::Download { rel: found.rel.clone() });
-    Ok(as_text(&json!({ "path": found.rel, "size": meta.len(), "url": link(&format!("/mcp/download/{token}")), "method": "GET", "expiresInSeconds": expires() })))
+    let url = link(&format!("/mcp/download/{token}"));
+    let file = found.full.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_else(|| "file".to_string());
+    let example = format!("curl -fo {} '{url}'", quoted(&file));
+    Ok(as_text(&json!({ "path": found.rel, "size": meta.len(), "url": url, "method": "GET", "expiresInSeconds": expires(), "example": example, "note": SAME_HEADERS })))
 }
 
 /// The checks `upload_file` makes on a name.
@@ -119,7 +132,9 @@ pub(crate) async fn upload_link(state: &Arc<AppState>, key: &AgentKey, args: &Ar
     }
     let replace = args.raw().get("replace").and_then(Value::as_bool).unwrap_or(false);
     let token = issue(key.id, Kind::Upload { folder: place.rel.clone(), name, replace });
-    let mut answer = json!({ "url": link(&format!("/mcp/upload/{token}")), "method": "PUT", "expiresInSeconds": expires() });
+    let url = link(&format!("/mcp/upload/{token}"));
+    let example = format!("curl -T {} '{url}'", quoted(&args.text("name")));
+    let mut answer = json!({ "url": url, "method": "PUT", "expiresInSeconds": expires(), "example": example, "note": SAME_HEADERS });
     if let Some(mb) = key.upload_mb {
         answer["mostMegabytes"] = json!(mb);
     }

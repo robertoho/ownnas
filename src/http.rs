@@ -13013,6 +13013,9 @@ mod tests {
         let (error, link) = tool("upload_link", json!({ "path": "Inbox", "name": "video.bin" })).await;
         assert!(!error, "{link}");
         let upload = path_of(&link["url"]);
+        // With a command to copy, and the reminder about a proxy's headers.
+        assert!(link["example"].as_str().unwrap().starts_with("curl -T 'video.bin' 'http://nas.example:8443/mcp/upload/"), "{link}");
+        assert!(link["note"].as_str().unwrap().contains("same headers"), "{link}");
         let (status, answer) = send("PUT", upload.clone(), file.clone(), None).await;
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&answer));
         let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
