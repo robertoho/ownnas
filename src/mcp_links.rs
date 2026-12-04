@@ -258,35 +258,8 @@ async fn store(state: &Arc<AppState>, key: &AgentKey, folder: &str, name: &str, 
         }
         (rel.clone(), json!({ "kind": "version", "path": rel, "version": version }), true)
     } else {
-        // A name already taken gets a number: "report 2.pdf". Linked in, never over a file.
         let (dir, file_name, temp_path) = (place.full.clone(), name.to_string(), temp.clone());
-        let saved = tokio::task::spawn_blocking(move || {
-            let (stem, extension) = file_name.rsplit_once('.').map_or((file_name.clone(), String::new()), |(stem, ext)| (stem.to_string(), format!(".{ext}")));
-            let mut candidate = dir.join(&file_name);
-            let mut n = 2;
-            loop {
-                if !candidate.exists() && !candidate.is_symlink() {
-                    match std::fs::hard_link(&temp_path, &candidate) {
-                        Ok(()) => {
-                            let _ = std::fs::remove_file(&temp_path);
-                            break;
-                        }
-                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-                        // A file system without links: move it there instead.
-                        Err(_) => {
-                            std::fs::rename(&temp_path, &candidate).map_err(|_| ())?;
-                            break;
-                        }
-                    }
-                }
-                candidate = dir.join(format!("{stem} {n}{extension}"));
-                n += 1;
-            }
-            Ok::<String, ()>(candidate.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default())
-        })
-        .await
-        .ok()
-        .and_then(Result::ok);
+        let saved = tokio::task::spawn_blocking(move || place_new(&dir, &file_name, &temp_path)).await.ok().and_then(Result::ok);
         let Some(saved) = saved else {
             let _ = tokio::fs::remove_file(&temp).await;
             return Err(failed_store());
@@ -302,4 +275,31 @@ async fn store(state: &Arc<AppState>, key: &AgentKey, folder: &str, name: &str, 
         let _ = agent_keys::add_change(&conn, key, "upload_file", &args_value, &summary, "done", Some(&undo), &answer.to_string(), chrono::Utc::now().timestamp());
     }
     Ok(answer)
+}
+
+/// Puts a finished temporary file in `dir` under `name`, or "name 2.ext" and so on when that is
+/// taken, never over a file. Returns the name it got.
+pub(crate) fn place_new(dir: &std::path::Path, name: &str, temp: &std::path::Path) -> Result<String, ()> {
+    let (stem, extension) = name.rsplit_once('.').map_or((name.to_string(), String::new()), |(stem, ext)| (stem.to_string(), format!(".{ext}")));
+    let mut candidate = dir.join(name);
+    let mut n = 2;
+    loop {
+        if !candidate.exists() && !candidate.is_symlink() {
+            match std::fs::hard_link(temp, &candidate) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(temp);
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                // A file system without links: move it there instead.
+                Err(_) => {
+                    std::fs::rename(temp, &candidate).map_err(|_| ())?;
+                    break;
+                }
+            }
+        }
+        candidate = dir.join(format!("{stem} {n}{extension}"));
+        n += 1;
+    }
+    Ok(candidate.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default())
 }

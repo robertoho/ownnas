@@ -47,6 +47,7 @@ mod mcp_journal;
 mod mcp_notes;
 mod mcp_ask;
 mod mcp_links;
+mod mcp_import;
 mod notes;
 mod oauth;
 mod drives;
@@ -205,6 +206,11 @@ struct ServeArgs {
     /// X-Forwarded-Proto), besides this machine: addresses or networks, such as 172.17.0.0/16
     #[arg(long, env = "OWNNAS_TRUSTED_PROXY", value_name = "ADDRESSES", value_delimiter = ',')]
     trusted_proxy: Vec<String>,
+    /// Host names or networks AI agents may import files from (import_url) though they are on
+    /// a private network or this machine, such as files.lan or 192.168.1.0/24. Public addresses
+    /// need nothing
+    #[arg(long, env = "OWNNAS_AGENT_IMPORT_ALLOW", value_name = "HOSTS", value_delimiter = ',')]
+    agent_import_allow: Vec<String>,
     /// Do not watch the shared folder for changes, for folders on a network file system (NFS,
     /// SMB), where watching hears nothing. Sync clients and search then hear of changes from
     /// looks through the folders: seconds after changes made through OwnNAS, minutes after others
@@ -479,6 +485,7 @@ fn serve(args: ServeArgs) -> Result<(), String> {
     app_state.supervisor_restart = args.restart_by_supervisor;
     app_state.https = args.tls_cert.is_some();
     app_state.trusted_proxies = guard::parse_trusted(&args.trusted_proxy)?;
+    app_state.agent_import_allow = mcp_import::Allowed::parse(&args.agent_import_allow)?;
     if args.no_watch {
         app_state.changes.stop_watching();
     }

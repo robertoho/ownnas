@@ -106,6 +106,8 @@ pub struct AppState {
     pub attempts: Mutex<AttemptGate>,
     /// Reverse proxies whose `X-Forwarded-For` and `X-Forwarded-Proto` count (`guard.rs`).
     pub trusted_proxies: Vec<crate::guard::Net>,
+    /// Hosts and networks agents may import from though they are not public.
+    pub agent_import_allow: crate::mcp_import::Allowed,
     /// Whose accounts must use two-factor sign-in from outside the local network (`TwoFactorRule`).
     pub two_factor_rule: std::sync::atomic::AtomicU8,
     /// Password checks running at once: each takes a moment of the processor and some memory.
@@ -276,6 +278,7 @@ pub fn new_state(
         supervisor_restart: false,
         attempts: Mutex::new(AttemptGate::new()),
         trusted_proxies: crate::guard::default_trusted(),
+        agent_import_allow: crate::mcp_import::Allowed::default(),
         two_factor_rule: std::sync::atomic::AtomicU8::new(two_factor_rule),
         verifying: tokio::sync::Semaphore::new(4),
         sessions: Mutex::default(),
@@ -13085,5 +13088,139 @@ mod tests {
         let reply: serde_json::Value = serde_json::from_slice(&body_bytes(router(state).oneshot(request).await.unwrap()).await).unwrap();
         assert_eq!(reply["result"]["isError"], true, "{reply}");
         assert!(reply.to_string().contains("approval"), "{reply}");
+    }
+
+    #[tokio::test]
+    async fn agents_see_every_tool_and_use_the_new_ones() {
+        let (root, data) = scratch();
+        let mut state = new_state(root.clone(), data, false, false, false, false, crate::update::UpdateConfig::default()).unwrap();
+        // The test's web server is on this machine, which agents may only reach when allowed.
+        state.agent_import_allow = crate::mcp_import::Allowed::parse(&["127.0.0.1/32".to_string()]).unwrap();
+        let state = Arc::new(state);
+        std::fs::create_dir_all(root.join("Bots")).unwrap();
+        let (token, id) = {
+            let mut conn = state.db.lock().unwrap();
+            db::create_user(&conn, "ada", "longenough").unwrap();
+            let ada_id: i64 = conn.query_row("SELECT id FROM users WHERE username = 'ada'", [], |row| row.get(0)).unwrap();
+            let (id, token) = crate::agent_keys::create(&mut conn, &root, ada_id, "bot", "write", false, &["Bots".to_string()], None, chrono::Utc::now().timestamp()).unwrap();
+            (token, id)
+        };
+        let app = router(state.clone());
+        let rpc = |method: &'static str, params: serde_json::Value| {
+            let request = Request::builder().method("POST").uri("/mcp").header("authorization", format!("Bearer {token}")).header("content-type", "application/json")
+                .body(Body::from(json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string())).unwrap();
+            let response = app.clone().oneshot(request);
+            async move { serde_json::from_slice::<serde_json::Value>(&body_bytes(response.await.unwrap()).await).unwrap() }
+        };
+        let tool = |name: &'static str, arguments: serde_json::Value| {
+            let reply = rpc("tools/call", json!({ "name": name, "arguments": arguments }));
+            async move {
+                let reply = reply.await;
+                let text = reply["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string();
+                (reply["result"]["isError"] == true, serde_json::from_str::<serde_json::Value>(&text).unwrap_or(json!(text)))
+            }
+        };
+
+        // tools/list: every tool a write key may use, each with its description and schema.
+        let listed = rpc("tools/list", json!({})).await;
+        let listed = listed["result"]["tools"].as_array().unwrap().clone();
+        let names: Vec<&str> = listed.iter().filter_map(|tool| tool["name"].as_str()).collect();
+        let known = crate::mcp::catalog();
+        for level in ["read", "organise", "write"] {
+            for tool in known[level].as_array().unwrap() {
+                assert!(names.contains(&tool["name"].as_str().unwrap()), "{} is not listed", tool["name"]);
+            }
+        }
+        for name in ["upload_link", "download_link", "import_url", "set_cells", "edit_text", "add_paragraphs"] {
+            let found = listed.iter().find(|tool| tool["name"] == name).unwrap_or_else(|| panic!("{name} is not listed"));
+            assert!(found["description"].as_str().is_some_and(|text| text.len() > 40), "{name}");
+            assert_eq!(found["inputSchema"]["type"], "object", "{name}");
+        }
+        let edit_schema = &listed.iter().find(|tool| tool["name"] == "edit_text").unwrap()["inputSchema"]["properties"];
+        assert_eq!(edit_schema["all"]["type"], "boolean");
+
+        // import_url: a small web server that redirects once, then sends the file.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body: Vec<u8> = (0..300_000u32).map(|n| (n % 253) as u8).collect();
+        let served = body.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { break };
+                let served = served.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut request = vec![0u8; 4096];
+                    let read = socket.read(&mut request).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&request[..read]).to_string();
+                    if request.starts_with("GET /old ") {
+                        let _ = socket.write_all(b"HTTP/1.1 302 Found\r\nLocation: /files/invoice%202026.pdf\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    } else if request.starts_with("GET /files/invoice%202026.pdf ") && request.to_ascii_lowercase().contains("x-token: s3cret") {
+                        let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", served.len());
+                        let _ = socket.write_all(head.as_bytes()).await;
+                        let _ = socket.write_all(&served).await;
+                    } else {
+                        let _ = socket.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    }
+                });
+            }
+        });
+        let url = format!("http://127.0.0.1:{port}/old");
+        let (error, answer) = tool("import_url", json!({ "url": url, "path": "Bots", "headers": { "X-Token": "s3cret" } })).await;
+        assert!(!error, "{answer}");
+        assert_eq!(answer["path"], "Bots/invoice 2026.pdf");
+        assert_eq!(answer["size"], 300_000);
+        assert_eq!(answer["mime"], "application/pdf");
+        assert_eq!(answer["sha256"], hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&body)));
+        assert_eq!(std::fs::read(root.join("Bots/invoice 2026.pdf")).unwrap(), body);
+        // Again: a new name, not over the first; with replace, over it.
+        let (_, answer) = tool("import_url", json!({ "url": url, "path": "Bots", "headers": { "X-Token": "s3cret" } })).await;
+        assert_eq!(answer["path"], "Bots/invoice 2026 2.pdf");
+        let (_, answer) = tool("import_url", json!({ "url": url, "path": "Bots", "name": "invoice 2026.pdf", "replace": true, "headers": { "X-Token": "s3cret" } })).await;
+        assert_eq!(answer["replaced"], true);
+        // Refused: the server says no, an address on this machine not allowed, a folder outside
+        // the key's, an address that is not http.
+        let (error, answer) = tool("import_url", json!({ "url": url, "path": "Bots" })).await;
+        assert!(error && answer.to_string().contains("403"), "{answer}");
+        let (error, answer) = tool("import_url", json!({ "url": format!("http://[::1]:{port}/old"), "path": "Bots" })).await;
+        assert!(error && answer.to_string().contains("private network"), "{answer}");
+        let (error, _) = tool("import_url", json!({ "url": url, "path": "Elsewhere" })).await;
+        assert!(error);
+        let (error, answer) = tool("import_url", json!({ "url": "file:///etc/passwd", "path": "Bots" })).await;
+        assert!(error && answer.to_string().contains("http"), "{answer}");
+        let logged: i64 = state.db.lock().unwrap().query_row("SELECT COUNT(*) FROM agent_changes WHERE key_id = ?1 AND tool = 'import_url' AND status = 'done'", [id], |row| row.get(0)).unwrap();
+        assert_eq!(logged, 3, "each import is listed with the key's changes");
+
+        // set_cells, edit_text with all, add_paragraphs with a style, on files made here.
+        let zipped = |parts: &[(&str, &str)]| {
+            use std::io::Write;
+            let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            for (name, text) in parts {
+                out.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+                out.write_all(text.as_bytes()).unwrap();
+            }
+            out.finish().unwrap().into_inner()
+        };
+        std::fs::write(root.join("Bots/book.xlsx"), zipped(&[
+            ("xl/workbook.xml", "<workbook><sheets><sheet name=\"Plan\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"),
+            ("xl/_rels/workbook.xml.rels", "<Relationships><Relationship Id=\"rId1\" Target=\"worksheets/sheet1.xml\"/></Relationships>"),
+            ("xl/worksheets/sheet1.xml", "<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c></row></sheetData></worksheet>"),
+            ("xl/styles.xml", "<styleSheet><cellXfs count=\"1\"><xf numFmtId=\"0\"/></cellXfs></styleSheet>"),
+        ])).unwrap();
+        let (error, answer) = tool("set_cells", json!({ "path": "Bots/book.xlsx", "cells": { "B4": 120, "C4": "2026-12-04" } })).await;
+        assert!(!error, "{answer}");
+        assert_eq!(answer["set"], 2);
+        std::fs::write(root.join("Bots/letter.docx"), zipped(&[("word/document.xml", "<w:document><w:body><w:p><w:r><w:t>ACME and ACME</w:t></w:r></w:p></w:body></w:document>"), ("word/styles.xml", "<w:styles><w:style w:type=\"paragraph\" w:styleId=\"Title\"><w:name w:val=\"Title\"/></w:style></w:styles>")])).unwrap();
+        let (error, answer) = tool("edit_text", json!({ "path": "Bots/letter.docx", "find": "ACME", "replace": "Bolt", "all": true })).await;
+        assert!(!error, "{answer}");
+        assert_eq!(answer["replaced"], 2);
+        let (error, answer) = tool("add_paragraphs", json!({ "path": "Bots/letter.docx", "paragraphs": ["Hello"], "style": "title" })).await;
+        assert!(!error, "{answer}");
+        let changes: Vec<String> = {
+            let conn = state.db.lock().unwrap();
+            let mut statement = conn.prepare("SELECT tool FROM agent_changes WHERE key_id = ?1 ORDER BY id").unwrap();
+            statement.query_map([id], |row| row.get(0)).unwrap().map(Result::unwrap).collect()
+        };
+        assert_eq!(&changes[3..], ["set_cells", "edit_text", "add_paragraphs"], "every change is recorded");
     }
 }

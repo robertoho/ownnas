@@ -36,11 +36,12 @@ pub fn tools() -> Vec<Value> {
         json!({
             "name": "edit_text",
             "title": "Change a passage",
-            "description": "Replaces one exact passage of a text file, or of a Word (docx) or OpenDocument (odt) document, with new text. The passage must appear exactly once: include enough around it to make it unique (in a document, within one paragraph). What the file held is kept in its history.",
+            "description": "Replaces an exact passage of a text file, or of a Word (docx) or OpenDocument (odt) document, with new text. In a Word document the new text keeps the formatting where the passage starts, even across differently formatted parts of a paragraph. The passage must appear exactly once (include enough around it to make it unique; in a document, within one paragraph), unless all is true, which replaces it everywhere. Says how many times it was replaced. What the file held is kept in its history.",
             "inputSchema": { "type": "object", "required": ["path", "find", "replace"], "properties": {
-                "path": path("The text file."),
+                "path": path("The text file or document."),
                 "find": { "type": "string", "description": "The exact text to replace, as it is in the file." },
                 "replace": { "type": "string", "description": "The new text (empty to take the passage out)." },
+                "all": { "type": "boolean", "description": "Replace every time it appears, not only a passage that is there once." },
             } },
             "annotations": changes,
         }),
@@ -52,6 +53,17 @@ pub fn tools() -> Vec<Value> {
                 "path": path("The CSV, TSV or xlsx file."),
                 "sheet": { "type": "string", "description": "For a spreadsheet: the sheet's name. Leave out for the first." },
                 "rows": { "type": "array", "maxItems": MOST_ROWS, "items": { "type": "array", "items": { "type": ["string", "number", "boolean", "null"] } }, "description": "The rows, each a list of cells." },
+            } },
+            "annotations": changes,
+        }),
+        json!({
+            "name": "set_cells",
+            "title": "Set cells of a spreadsheet",
+            "description": "Sets cells of a sheet of a spreadsheet (xlsx), each by its reference (B4), in place: the sheet's look, the other sheets and the formulas stay. Numbers are stored as numbers, \"2026-12-04\" (or with a time, \"2026-12-04T09:30\") as a date shown as one, true and false as such, text starting with = as a formula (\"=SUM(B2:B9)\"), and null empties a cell. A cell holding a formula is refused, so no formula is lost. Formulas are worked out again when the file is opened. read_table lists the sheets. What the file held is kept in its history.",
+            "inputSchema": { "type": "object", "required": ["path", "cells"], "properties": {
+                "path": path("The xlsx file."),
+                "sheet": { "type": "string", "description": "The sheet's name. Leave out for the first." },
+                "cells": { "type": "object", "description": "The cells: references such as \"B4\" to their new values.", "additionalProperties": { "type": ["string", "number", "boolean", "null"] }, "maxProperties": 10000 },
             } },
             "annotations": changes,
         }),
@@ -90,10 +102,11 @@ pub fn tools() -> Vec<Value> {
         json!({
             "name": "add_paragraphs",
             "title": "Add paragraphs",
-            "description": "Adds paragraphs at the end of a Word (docx) or OpenDocument (odt) document, or of a text or Markdown file. The document's look and everything else in it stay as they were; what it held is kept in its history.",
+            "description": "Adds paragraphs at the end of a Word (docx) or OpenDocument (odt) document, or of a text or Markdown file, in one of the document's paragraph styles if you like. The document's look and everything else in it stay as they were; what it held is kept in its history.",
             "inputSchema": { "type": "object", "required": ["path", "paragraphs"], "properties": {
                 "path": path("The document."),
                 "paragraphs": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 1000, "description": "The paragraphs, as plain text." },
+                "style": { "type": "string", "description": "For docx or odt: a paragraph style of the document, by its name (\"Heading 1\") or id. Leave out for the usual one. An unknown name is refused with the list of the document's styles." },
             } },
             "annotations": changes,
         }),
@@ -121,6 +134,7 @@ pub fn tools() -> Vec<Value> {
         }),
     ];
     tools.push(crate::mcp_links::write_tool());
+    tools.push(crate::mcp_import::tool());
     tools
 }
 
@@ -132,10 +146,12 @@ pub(crate) async fn run(state: &Arc<AppState>, key: &AgentKey, name: &str, args:
     let replace_text = args.raw().get("replace").and_then(Value::as_str).map(str::to_string);
     match name {
         "write_file" => write_file(state, key, &args.path(), &args.text("text"), args.raw().get("replace").and_then(Value::as_bool).unwrap_or(false)).await,
-        "edit_text" => edit_text(state, key, &args.path(), &args.text("find"), replace_text.as_deref()).await,
+        "edit_text" => edit_text(state, key, &args.path(), &args.text("find"), replace_text.as_deref(), args.raw().get("all").and_then(Value::as_bool).unwrap_or(false)).await,
+        "import_url" => crate::mcp_import::import(state, key, args).await,
+        "set_cells" => set_cells(state, key, &args.path(), &args.text("sheet"), args.raw().get("cells")).await,
         "append_rows" if args.path().to_ascii_lowercase().ends_with(".xlsx") => append_sheet_rows(state, key, &args.path(), &args.text("sheet"), args.raw().get("rows")).await,
         "append_rows" => append_rows(state, key, &args.path(), args.raw().get("rows")).await,
-        "add_paragraphs" => add_paragraphs(state, key, &args.path(), &args.texts("paragraphs")).await,
+        "add_paragraphs" => add_paragraphs(state, key, &args.path(), &args.texts("paragraphs"), args.raw().get("style").and_then(Value::as_str)).await,
         "upload_file" => upload_file(state, key, &args.path(), &args.text("name"), &args.text("base64"), args.raw().get("replace").and_then(Value::as_bool).unwrap_or(false)).await,
         "copy" => copy(state, key, &args.path(), &args.text("to")).await,
         "create_note" => create_note(state, key, &args.text("title"), &args.text("text"), &args.texts("checklist")).await,
@@ -233,7 +249,7 @@ async fn write_file(state: &Arc<AppState>, key: &AgentKey, path: &str, text: &st
     done(json!({ "path": rel, "replaced": false }), json!({ "kind": "created", "path": rel }))
 }
 
-async fn edit_text(state: &Arc<AppState>, key: &AgentKey, path: &str, find: &str, replace: Option<&str>) -> Result<Done, Stop> {
+async fn edit_text(state: &Arc<AppState>, key: &AgentKey, path: &str, find: &str, replace: Option<&str>, all: bool) -> Result<Done, Stop> {
     if find.is_empty() {
         return failed("Give the exact passage to replace.");
     }
@@ -242,26 +258,46 @@ async fn edit_text(state: &Arc<AppState>, key: &AgentKey, path: &str, find: &str
     if lower.ends_with(".docx") || lower.ends_with(".odt") {
         let (found, bytes) = binary_file(state, key, path).await?;
         let (find, replace, word) = (find.to_string(), replace.to_string(), lower.ends_with(".docx"));
-        let changed = blocking(move || if word { crate::office_edit::docx_replace(&bytes, &find, &replace) } else { crate::office_edit::odt_replace(&bytes, &find, &replace) }.map_err(Stop::Failed)).await?;
+        let (changed, times) = blocking(move || if word { crate::office_edit::docx_replace(&bytes, &find, &replace, all) } else { crate::office_edit::odt_replace(&bytes, &find, &replace, all) }.map_err(Stop::Failed)).await?;
         let version = overwrite_bytes(state, key, &found, changed).await?;
         after_write(state, key, "agent-edit", &found.rel);
-        return done(json!({ "path": found.rel, "changed": true }), json!({ "kind": "version", "path": found.rel, "version": version }));
+        return done(json!({ "path": found.rel, "changed": true, "replaced": times }), json!({ "kind": "version", "path": found.rel, "version": version }));
     }
     let (found, text) = text_file(state, key, path).await?;
     let times = text.matches(find).count();
     if times == 0 {
         return failed("That passage is not in the file. Copy it exactly, with its spaces and line breaks, from read_text.");
     }
-    if times > 1 {
-        return failed(&format!("That passage is in the file {times} times: include more of the text around it, so it is there only once."));
+    if times > 1 && !all {
+        return failed(&format!("That passage is in the file {times} times: include more of the text around it, so it is there only once, or replace them all with all: true."));
     }
-    let changed = text.replacen(find, replace, 1);
+    let changed = text.replace(find, replace);
     if changed.len() > MOST_TEXT {
         return failed("The file would be too large.");
     }
     let version = overwrite(state, key, &found, changed).await?;
     after_write(state, key, "agent-edit", &found.rel);
-    done(json!({ "path": found.rel, "changed": true }), json!({ "kind": "version", "path": found.rel, "version": version }))
+    done(json!({ "path": found.rel, "changed": true, "replaced": times }), json!({ "kind": "version", "path": found.rel, "version": version }))
+}
+
+async fn set_cells(state: &Arc<AppState>, key: &AgentKey, path: &str, sheet: &str, cells: Option<&Value>) -> Result<Done, Stop> {
+    if !path.to_ascii_lowercase().ends_with(".xlsx") {
+        return failed("Cells can be set in xlsx spreadsheets.");
+    }
+    let Some(cells) = cells.and_then(Value::as_object).filter(|cells| !cells.is_empty()) else {
+        return failed("Give the cells, such as {\"B4\": 120}.");
+    };
+    if cells.len() > MOST_ROWS {
+        return failed(&format!("Give at most {MOST_ROWS} cells at a time."));
+    }
+    let cells: Vec<(String, Value)> = cells.iter().map(|(reference, value)| (reference.clone(), value.clone())).collect();
+    let count = cells.len();
+    let (found, bytes) = binary_file(state, key, path).await?;
+    let sheet = sheet.to_string();
+    let changed = blocking(move || crate::office_edit::xlsx_set_cells(&bytes, &sheet, &cells).map_err(Stop::Failed)).await?;
+    let version = overwrite_bytes(state, key, &found, changed).await?;
+    after_write(state, key, "agent-cells", &found.rel);
+    done(json!({ "path": found.rel, "set": count }), json!({ "kind": "version", "path": found.rel, "version": version }))
 }
 
 fn cell_text(cell: &Value) -> String {
@@ -468,7 +504,8 @@ async fn append_sheet_rows(state: &Arc<AppState>, key: &AgentKey, path: &str, sh
     done(json!({ "path": found.rel, "added": count }), json!({ "kind": "version", "path": found.rel, "version": version }))
 }
 
-async fn add_paragraphs(state: &Arc<AppState>, key: &AgentKey, path: &str, paragraphs: &[String]) -> Result<Done, Stop> {
+async fn add_paragraphs(state: &Arc<AppState>, key: &AgentKey, path: &str, paragraphs: &[String], style: Option<&str>) -> Result<Done, Stop> {
+    let style = style.map(str::to_string);
     let paragraphs: Vec<String> = paragraphs.iter().map(|text| text.trim_end().to_string()).collect();
     if paragraphs.is_empty() || paragraphs.len() > 1000 {
         return failed("Give between 1 and 1000 paragraphs.");
@@ -479,7 +516,7 @@ async fn add_paragraphs(state: &Arc<AppState>, key: &AgentKey, path: &str, parag
             let (found, bytes) = binary_file(state, key, path).await?;
             let list = paragraphs.clone();
             let changed = blocking(move || {
-                if extension == "docx" { crate::office_edit::docx_add_paragraphs(&bytes, &list) } else { crate::office_edit::odt_add_paragraphs(&bytes, &list) }.map_err(Stop::Failed)
+                if extension == "docx" { crate::office_edit::docx_add_paragraphs(&bytes, &list, style.as_deref()) } else { crate::office_edit::odt_add_paragraphs(&bytes, &list, style.as_deref()) }.map_err(Stop::Failed)
             })
             .await?;
             let version = overwrite_bytes(state, key, &found, changed).await?;

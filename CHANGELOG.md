@@ -1,0 +1,45 @@
+# Changelog
+
+What changed in each version of the OwnNAS server. The apps say what is new in their own stores.
+
+## 0.9.21
+
+AI agents (MCP):
+
+- **`import_url`**: the server fetches a file from an http or https address into a folder,
+  streaming it to disk, and answers with its path, size, SHA-256 and type. It follows up to five
+  redirects, can send headers (for a file that needs signing in), and names the file after what
+  the server suggests or the address. Only public addresses are fetched, after every redirect too,
+  so an agent cannot reach the server's own network; `--agent-import-allow` (or
+  `OWNNAS_AGENT_IMPORT_ALLOW`) allows some host names or networks anyway. The largest file is the
+  key's upload limit, or 2 GB.
+- **`set_cells`**: sets cells of an xlsx sheet in place (`{"B4": 120, "C4": "2026-12-04"}`).
+  Numbers stay numbers, dates are shown as dates, `=` starts a formula, null empties a cell.
+  Each cell keeps its look, other sheets and formulas stay, and a cell holding a formula is
+  refused. Formulas are worked out again when the file is opened.
+- **`edit_text`** can replace a passage everywhere (`all: true`) and says how many times it did,
+  in text files and in Word and OpenDocument documents.
+- **`add_paragraphs`** can use one of the document's paragraph styles (`style: "Heading 1"`, by
+  name or id); an unknown one is refused with the list of the document's styles.
+- Every change is recorded with the key's changes, to undo like the others.
+
+## 0.9.20
+
+AI agents (MCP):
+
+- **Agent keys:** Files, Journal, Organise and Write are separate checkboxes when a key is made,
+  and **What it can do…** changes them later, keeping the key's secret. Existing keys keep the
+  access they had.
+- **No upload limit:** agents upload files of any size; a key can be given its own limit in
+  **Limits & tools…**. The MCP request is read only after the key is checked.
+- **`upload_link` and `download_link`:** links to send or fetch a file over plain HTTP instead of
+  as base64 in a message. The server streams it, so any size works without holding it in memory.
+  Upload links work once; download links answer ranges. Each link checks the key again when used.
+- Agents are reminded to send their reverse proxy's headers with link requests too.
+
+## 0.9.19
+
+- Apps: an additional header for a reverse proxy, and **Change address** for a saved server.
+- `/api/me` gives the installation's id, which the apps use to tell that a new address leads to
+  the same server.
+- Dependencies: calamine 0.39 and ed25519-dalek 3, for security advisories.

@@ -20,39 +20,69 @@ fn xml_text(text: &str) -> String {
 
 /// The file with one part replaced by what `change` makes of it.
 fn rewrite_part(bytes: &[u8], part: &str, change: impl FnOnce(&str) -> Result<String, String>) -> Result<Vec<u8>, String> {
+    rewrite_parts(bytes, &[part], |parts| {
+        let original = parts.get(part).cloned().ok_or("That file is not a document OwnNAS can change")?;
+        parts.insert(part.to_string(), change(&original)?);
+        Ok(())
+    })
+}
+
+/// One part of the file as text, if it is there.
+fn read_part(bytes: &[u8], part: &str) -> Option<String> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok()?;
+    let mut entry = archive.by_name(part).ok()?;
+    if entry.size() > MOST_PART {
+        return None;
+    }
+    let mut text = String::new();
+    entry.read_to_string(&mut text).ok()?;
+    Some(text)
+}
+
+/// The file with some parts changed: `change` gets those of `parts` that are there, by name,
+/// and changes them in place. Only parts it changed are written anew.
+fn rewrite_parts(bytes: &[u8], parts: &[&str], change: impl FnOnce(&mut std::collections::HashMap<String, String>) -> Result<(), String>) -> Result<Vec<u8>, String> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|_| "That file is not a document OwnNAS can open".to_string())?;
-    let original = {
-        let mut entry = archive.by_name(part).map_err(|_| "That file is not a document OwnNAS can change".to_string())?;
+    let mut originals = std::collections::HashMap::new();
+    for part in parts {
+        let Ok(mut entry) = archive.by_name(part) else { continue };
         if entry.size() > MOST_PART {
             return Err("That document is too large to change here".into());
         }
         let mut text = String::new();
         entry.read_to_string(&mut text).map_err(|_| "Could not read the document".to_string())?;
-        text
-    };
-    let changed = change(&original)?;
+        originals.insert(part.to_string(), text);
+    }
+    let mut changed = originals.clone();
+    change(&mut changed)?;
     let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     for index in 0..archive.len() {
         let entry = archive.by_index_raw(index).map_err(|_| "Could not read the document".to_string())?;
-        if entry.name().is_ok_and(|name| name == part) {
-            let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-            drop(entry);
-            out.start_file(part, options).map_err(|_| "Could not write the document".to_string())?;
-            out.write_all(changed.as_bytes()).map_err(|_| "Could not write the document".to_string())?;
-        } else {
+        let name = entry.name().map(|name| name.to_string()).unwrap_or_default();
+        match changed.get(&name).filter(|text| originals.get(&name) != Some(*text)) {
+            Some(text) => {
+                let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+                drop(entry);
+                out.start_file(&name, options).map_err(|_| "Could not write the document".to_string())?;
+                out.write_all(text.as_bytes()).map_err(|_| "Could not write the document".to_string())?;
+            }
             // Copied as it is, compressed or not, so nothing else changes.
-            out.raw_copy_file(entry).map_err(|_| "Could not write the document".to_string())?;
+            None => out.raw_copy_file(entry).map_err(|_| "Could not write the document".to_string())?,
         }
     }
     Ok(out.finish().map_err(|_| "Could not write the document".to_string())?.into_inner())
 }
 
 /// Paragraphs added at the end of a Word document's text (before its section settings).
-pub fn docx_add_paragraphs(bytes: &[u8], paragraphs: &[String]) -> Result<Vec<u8>, String> {
+pub fn docx_add_paragraphs(bytes: &[u8], paragraphs: &[String], style: Option<&str>) -> Result<Vec<u8>, String> {
+    let properties = match style.map(str::trim).filter(|style| !style.is_empty()) {
+        Some(style) => format!("<w:pPr><w:pStyle w:val=\"{}\"/></w:pPr>", xml_text(&word_style(bytes, style)?)),
+        None => String::new(),
+    };
     rewrite_part(bytes, "word/document.xml", |xml| {
         let added: String = paragraphs
             .iter()
-            .map(|text| format!("<w:p><w:r><w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>", xml_text(text)))
+            .map(|text| format!("<w:p>{properties}<w:r><w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>", xml_text(text)))
             .collect();
         let body_end = xml.rfind("</w:body>").ok_or("That Word document has no body")?;
         // The last section's settings close the body and stay last.
@@ -62,12 +92,65 @@ pub fn docx_add_paragraphs(bytes: &[u8], paragraphs: &[String]) -> Result<Vec<u8
 }
 
 /// Paragraphs added at the end of an OpenDocument text.
-pub fn odt_add_paragraphs(bytes: &[u8], paragraphs: &[String]) -> Result<Vec<u8>, String> {
+pub fn odt_add_paragraphs(bytes: &[u8], paragraphs: &[String], style: Option<&str>) -> Result<Vec<u8>, String> {
+    let open = match style.map(str::trim).filter(|style| !style.is_empty()) {
+        Some(style) => format!("<text:p text:style-name=\"{}\">", xml_text(&odt_style(bytes, style)?)),
+        None => "<text:p>".to_string(),
+    };
     rewrite_part(bytes, "content.xml", |xml| {
-        let added: String = paragraphs.iter().map(|text| format!("<text:p>{}</text:p>", xml_text(text))).collect();
+        let added: String = paragraphs.iter().map(|text| format!("{open}{}</text:p>", xml_text(text))).collect();
         let at = xml.rfind("</office:text>").ok_or("That document has no text")?;
         Ok(format!("{}{added}{}", &xml[..at], &xml[at..]))
     })
+}
+
+/// A value of an attribute in a tag's text (`name="value"`), unescaped.
+fn attribute(tag: &str, name: &str) -> Option<String> {
+    let at = tag.find(&format!(" {name}=\""))? + name.len() + 3;
+    Some(xml_unescape(tag[at..].split('"').next()?))
+}
+
+/// A Word paragraph style's id, given its id or its name as Word shows it ("Heading 1"),
+/// any case.
+fn word_style(bytes: &[u8], wanted: &str) -> Result<String, String> {
+    let styles = read_part(bytes, "word/styles.xml").unwrap_or_default();
+    let mut names = Vec::new();
+    for style in styles.split("<w:style ").skip(1) {
+        let tag = format!(" {}", style.split('>').next().unwrap_or_default());
+        if attribute(&tag, "w:type").as_deref() != Some("paragraph") {
+            continue;
+        }
+        let Some(id) = attribute(&tag, "w:styleId") else { continue };
+        let name = style.split("<w:name ").nth(1).and_then(|rest| attribute(&format!(" {}", rest.split('>').next().unwrap_or_default()), "w:val")).unwrap_or_else(|| id.clone());
+        if id.eq_ignore_ascii_case(wanted) || name.eq_ignore_ascii_case(wanted) {
+            return Ok(id);
+        }
+        names.push(name);
+    }
+    Err(format!("That document has no paragraph style “{wanted}”. It has: {}", names.join(", ")))
+}
+
+/// An OpenDocument paragraph style's name, given it or the name shown for it ("Heading 1").
+fn odt_style(bytes: &[u8], wanted: &str) -> Result<String, String> {
+    let mut names = Vec::new();
+    for part in ["styles.xml", "content.xml"] {
+        let xml = read_part(bytes, part).unwrap_or_default();
+        for style in xml.split("<style:style ").skip(1) {
+            let tag = format!(" {}", style.split('>').next().unwrap_or_default());
+            if attribute(&tag, "style:family").as_deref() != Some("paragraph") {
+                continue;
+            }
+            let Some(name) = attribute(&tag, "style:name") else { continue };
+            let shown = attribute(&tag, "style:display-name").unwrap_or_else(|| name.replace("_20_", " "));
+            if name.eq_ignore_ascii_case(wanted) || shown.eq_ignore_ascii_case(wanted) {
+                return Ok(name);
+            }
+            if part == "styles.xml" {
+                names.push(shown);
+            }
+        }
+    }
+    Err(format!("That document has no paragraph style “{wanted}”. It has: {}", names.join(", ")))
 }
 
 fn xml_unescape(text: &str) -> String {
@@ -95,15 +178,16 @@ fn word_pieces(xml: &str, from: usize, to: usize) -> Vec<(usize, usize, String)>
 }
 
 /// A passage of a Word document replaced, even when it runs across differently formatted
-/// parts of a paragraph (the new text takes the formatting where the passage starts). It must
-/// be in the document exactly once, and inside one paragraph.
-pub fn docx_replace(bytes: &[u8], find: &str, replace: &str) -> Result<Vec<u8>, String> {
+/// parts of a paragraph (the new text takes the formatting where the passage starts). Each
+/// time must be inside one paragraph. Without `all`, it must be in the document exactly once.
+/// Returns the file and how many times it was replaced.
+pub fn docx_replace(bytes: &[u8], find: &str, replace: &str, all: bool) -> Result<(Vec<u8>, usize), String> {
     if find.is_empty() {
         return Err("Give the passage to replace".into());
     }
-    rewrite_part(bytes, "word/document.xml", |xml| {
-        let mut found: Option<(Vec<(usize, usize, String)>, usize)> = None;
-        let mut count = 0;
+    let mut times = 0;
+    let changed = rewrite_part(bytes, "word/document.xml", |xml| {
+        let mut edits: Vec<(usize, usize, String)> = Vec::new();
         let mut at = 0;
         while let Some(start) = xml[at..].find("<w:p").map(|start| at + start) {
             let after = xml.as_bytes().get(start + 4).copied();
@@ -115,34 +199,15 @@ pub fn docx_replace(bytes: &[u8], find: &str, replace: &str) -> Result<Vec<u8>, 
             let pieces = word_pieces(xml, start, end);
             let text: String = pieces.iter().map(|(_, _, text)| text.as_str()).collect();
             let matches: Vec<usize> = text.match_indices(find).map(|(index, _)| index).collect();
-            count += matches.len();
-            if let (Some(&first), None) = (matches.first(), found.as_ref()) {
-                found = Some((pieces, first));
-            }
+            times += matches.len();
+            edits.extend(piece_edits(&pieces, &matches, find.len(), replace));
             at = end + 6;
         }
-        match count {
+        match times {
             0 => return Err("That passage is not in the document (or it runs across two paragraphs)".into()),
             1 => {}
-            n => return Err(format!("That passage is in the document {n} times: include more of the text around it")),
-        }
-        let (pieces, start) = found.ok_or("That passage is not in the document")?;
-        let end = start + find.len();
-        // Which pieces the passage covers, and the new text of each.
-        let mut offset = 0;
-        let mut edits: Vec<(usize, usize, String)> = Vec::new();
-        let mut placed = false;
-        for (from, to, text) in &pieces {
-            let (piece_start, piece_end) = (offset, offset + text.len());
-            offset = piece_end;
-            if piece_end <= start || piece_start >= end {
-                continue;
-            }
-            let keep_before = &text[..start.saturating_sub(piece_start).min(text.len())];
-            let keep_after = &text[end.saturating_sub(piece_start).min(text.len())..];
-            let middle = if placed { "" } else { replace };
-            placed = true;
-            edits.push((*from, *to, format!("{keep_before}{middle}{keep_after}")));
+            n if !all => return Err(format!("That passage is in the document {n} times: include more of the text around it, or replace them all")),
+            _ => {}
         }
         let mut out = xml.to_string();
         for (from, to, text) in edits.into_iter().rev() {
@@ -150,23 +215,60 @@ pub fn docx_replace(bytes: &[u8], find: &str, replace: &str) -> Result<Vec<u8>, 
         }
         // Spaces at the edges of a run only stay with xml:space="preserve".
         Ok(out.replace("<w:t>", "<w:t xml:space=\"preserve\">"))
-    })
+    })?;
+    Ok((changed, times))
+}
+
+/// The new text of each piece of a paragraph a passage touches, with the passage found at
+/// `matches` (offsets in the paragraph's text) replaced: the new text goes where each one
+/// starts, and the rest of it is taken out of the pieces it runs into.
+fn piece_edits(pieces: &[(usize, usize, String)], matches: &[usize], length: usize, replace: &str) -> Vec<(usize, usize, String)> {
+    let mut edits = Vec::new();
+    let mut offset = 0;
+    for (from, to, text) in pieces {
+        let (start, end) = (offset, offset + text.len());
+        offset = end;
+        let touching: Vec<usize> = matches.iter().copied().filter(|&found| found < end && found + length > start).collect();
+        if touching.is_empty() {
+            continue;
+        }
+        let mut new = String::new();
+        let mut at = start;
+        for found in touching {
+            if found > at {
+                new.push_str(&text[at - start..found - start]);
+            }
+            if found >= start {
+                new.push_str(replace);
+            }
+            at = (found + length).min(end).max(at);
+        }
+        if at < end {
+            new.push_str(&text[at - start..]);
+        }
+        edits.push((*from, *to, new));
+    }
+    edits
 }
 
 /// A passage of an OpenDocument text replaced: it must be in the document exactly once, and
 /// within one stretch of text (not across formatting).
-pub fn odt_replace(bytes: &[u8], find: &str, replace: &str) -> Result<Vec<u8>, String> {
+pub fn odt_replace(bytes: &[u8], find: &str, replace: &str, all: bool) -> Result<(Vec<u8>, usize), String> {
     if find.is_empty() {
         return Err("Give the passage to replace".into());
     }
-    rewrite_part(bytes, "content.xml", |xml| {
+    let mut times = 0;
+    let changed = rewrite_part(bytes, "content.xml", |xml| {
         let escaped = xml_text(find);
-        match xml.matches(&escaped).count() {
+        times = xml.matches(&escaped).count();
+        match times {
             0 => Err("That passage is not in the document as one stretch of text: give a shorter one, without formatting changes inside".into()),
             1 => Ok(xml.replacen(&escaped, &xml_text(replace), 1)),
-            n => Err(format!("That passage is in the document {n} times: include more of the text around it")),
+            n if !all => Err(format!("That passage is in the document {n} times: include more of the text around it, or replace them all")),
+            _ => Ok(xml.replace(&escaped, &xml_text(replace))),
         }
-    })
+    })?;
+    Ok((changed, times))
 }
 
 /// A column number (from 0) as letters: 0 is A, 26 is AA.
@@ -273,9 +375,269 @@ pub fn xlsx_add_rows(bytes: &[u8], sheet: &str, rows: &[Vec<serde_json::Value>])
     })
 }
 
+/// A cell's reference split into its column (from 0) and row (from 1): "B4" is (1, 4).
+fn cell_reference(reference: &str) -> Option<(usize, usize)> {
+    let reference = reference.trim().to_ascii_uppercase().replace('$', "");
+    let letters: String = reference.chars().take_while(char::is_ascii_alphabetic).collect();
+    let digits = &reference[letters.len()..];
+    if letters.is_empty() || letters.len() > 3 || digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let row: usize = digits.parse().ok().filter(|row| (1..=1_048_576).contains(row))?;
+    let column = column_number(&letters);
+    (column <= 16_384).then_some((column - 1, row))
+}
+
+/// A date (2026-12-04, or with a time: 2026-12-04T09:30 or 2026-12-04 09:30:15) as a
+/// spreadsheet's day number.
+fn date_serial(text: &str) -> Option<f64> {
+    let text = text.trim();
+    let (date, time) = match text.split_once(['T', ' ']) {
+        Some((date, time)) => (date, Some(time)),
+        None => (text, None),
+    };
+    if date.len() != 10 {
+        return None;
+    }
+    let day = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?;
+    let seconds = match time {
+        Some(time) => {
+            let time = chrono::NaiveTime::parse_from_str(time, "%H:%M:%S").or_else(|_| chrono::NaiveTime::parse_from_str(time, "%H:%M")).ok()?;
+            chrono::Timelike::num_seconds_from_midnight(&time)
+        }
+        None => 0,
+    };
+    let days = (day - chrono::NaiveDate::from_ymd_opt(1899, 12, 30)?).num_days();
+    Some(days as f64 + f64::from(seconds) / 86_400.0)
+}
+
+/// Whether a number format shows a date: the built-in ones, or a format of its own with a day,
+/// month or year in it.
+fn date_format(styles: &str, id: u32) -> bool {
+    if matches!(id, 14..=22 | 27..=36 | 45..=47 | 50..=58) {
+        return true;
+    }
+    styles.split("<numFmt ").skip(1).map(|rest| format!(" {}", rest.split('>').next().unwrap_or_default())).any(|tag| {
+        attribute(&tag, "numFmtId").and_then(|value| value.parse::<u32>().ok()) == Some(id)
+            && attribute(&tag, "formatCode").is_some_and(|code| {
+                // Not what is in quotes or brackets (text and colours).
+                let mut plain = String::new();
+                let (mut quoted, mut bracket) = (false, false);
+                for c in code.chars() {
+                    match c {
+                        '"' => quoted = !quoted,
+                        '[' if !quoted => bracket = true,
+                        ']' if !quoted => bracket = false,
+                        c if !quoted && !bracket => plain.push(c.to_ascii_lowercase()),
+                        _ => {}
+                    }
+                }
+                plain.contains('d') || plain.contains('y') || (plain.contains('m') && !plain.contains('h') && !plain.contains('s'))
+            })
+    })
+}
+
+/// The cell formats (`<xf>` in `cellXfs`) of a workbook's styles, as their tags.
+fn cell_formats(styles: &str) -> Vec<String> {
+    let Some(start) = styles.find("<cellXfs") else { return Vec::new() };
+    let Some(end) = styles[start..].find("</cellXfs>").map(|end| start + end) else { return Vec::new() };
+    styles[start..end].split("<xf ").skip(1).map(|rest| format!(" {}", rest.split('>').next().unwrap_or_default())).collect()
+}
+
+/// A cell format like `base` (a `cellXfs` index) that shows a date: `base` itself if it already
+/// does, or one added to the styles (and kept in `added`, so each is added once).
+fn date_style(styles: &mut String, base: usize, with_time: bool, added: &mut std::collections::HashMap<(usize, bool), usize>) -> usize {
+    if let Some(index) = added.get(&(base, with_time)) {
+        return *index;
+    }
+    let formats = cell_formats(styles);
+    let tag = formats.get(base).cloned().unwrap_or_default();
+    let number_format = attribute(&tag, "numFmtId").and_then(|value| value.parse::<u32>().ok()).unwrap_or(0);
+    if date_format(styles, number_format) {
+        return base;
+    }
+    // The same look, with the built-in date format (14, or 22 with the time), as a new format at
+    // the end.
+    let format_id = if with_time { 22 } else { 14 };
+    let mut new = tag.trim().trim_end_matches('/').trim().to_string();
+    for name in ["numFmtId", "applyNumberFormat"] {
+        if let Some(at) = new.find(&format!("{name}=\"")) {
+            let end = at + name.len() + 2 + new[at + name.len() + 2..].find('"').unwrap_or(0) + 1;
+            new.replace_range(at..end, "");
+        }
+    }
+    let rest: String = new.split_whitespace().map(|part| format!(" {part}")).collect();
+    let new = format!("<xf numFmtId=\"{format_id}\" applyNumberFormat=\"1\"{rest}/>");
+    let index = formats.len();
+    if let Some(end) = styles.find("</cellXfs>") {
+        styles.insert_str(end, &new);
+        if let Some(start) = styles.find("<cellXfs") {
+            let tag_end = start + styles[start..].find('>').unwrap_or(0);
+            let tag = &styles[start..tag_end];
+            if let Some(at) = tag.find("count=\"") {
+                let from = start + at + 7;
+                let to = from + styles[from..].find('"').unwrap_or(0);
+                styles.replace_range(from..to, &(index + 1).to_string());
+            }
+        }
+    } else {
+        return base;
+    }
+    added.insert((base, with_time), index);
+    index
+}
+
+/// Cells of a sheet (the first, or the one named) set, each to a number, true or false, text,
+/// a date ("2026-12-04", shown as a date), a formula ("=SUM(A1:A3)"), or nothing (null), by
+/// its reference ("B4"). Each cell keeps its look; formulas elsewhere are worked out again when
+/// the file is opened. A cell holding a formula is not changed, so no formula is lost.
+pub fn xlsx_set_cells(bytes: &[u8], sheet: &str, cells: &[(String, serde_json::Value)]) -> Result<Vec<u8>, String> {
+    if cells.is_empty() {
+        return Err("Give at least one cell".into());
+    }
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|_| "That is not a spreadsheet OwnNAS can open".to_string())?;
+    let sheets = xlsx_sheets(&mut archive)?;
+    let chosen = if sheet.trim().is_empty() { sheets.first() } else { sheets.iter().find(|(name, _)| name.eq_ignore_ascii_case(sheet.trim())) };
+    let Some((_, part)) = chosen.cloned() else {
+        return Err(format!("There is no sheet by that name. The sheets are: {}", sheets.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ")));
+    };
+    drop(archive);
+    let mut wanted = Vec::new();
+    for (reference, value) in cells {
+        let (column_index, row) = cell_reference(reference).ok_or_else(|| format!("“{reference}” is not a cell such as B4"))?;
+        wanted.push((column_index, row, value.clone()));
+    }
+    rewrite_parts(bytes, &[part.as_str(), "xl/styles.xml", "xl/workbook.xml"], |parts| {
+        let mut xml = parts.get(&part).cloned().ok_or("That sheet could not be read")?;
+        let mut styles = parts.get("xl/styles.xml").cloned().unwrap_or_default();
+        let mut added_styles = std::collections::HashMap::new();
+        if xml.contains("<sheetData/>") {
+            xml = xml.replacen("<sheetData/>", "<sheetData></sheetData>", 1);
+        }
+        let (mut widest, mut lowest) = (0, 0);
+        for (column_index, row, value) in &wanted {
+            let reference = format!("{}{row}", column(*column_index));
+            widest = widest.max(column_index + 1);
+            lowest = lowest.max(*row);
+            let data_start = xml.find("<sheetData>").ok_or("That sheet has no cells")? + "<sheetData>".len();
+            let data_end = xml.rfind("</sheetData>").ok_or("That sheet has no cells")?;
+            // The row: where its tag starts, where its cells start and end (None for <row/>).
+            let mut row_at: Option<(usize, usize, Option<usize>)> = None;
+            let mut insert_row_at = data_end;
+            let mut at = data_start;
+            while let Some(found) = xml[at..data_end].find("<row").map(|found| at + found) {
+                let tag_end = found + xml[found..].find('>').ok_or("That sheet could not be read")?;
+                let number = attribute(&xml[found..tag_end], "r").and_then(|value| value.parse::<usize>().ok()).unwrap_or(0);
+                let closed = xml.as_bytes()[tag_end - 1] == b'/';
+                let row_end = if closed { tag_end + 1 } else { tag_end + xml[tag_end..].find("</row>").ok_or("That sheet could not be read")? + "</row>".len() };
+                if number == *row {
+                    row_at = Some((found, tag_end + 1, (!closed).then_some(row_end - "</row>".len())));
+                    break;
+                }
+                if number > *row {
+                    insert_row_at = found;
+                    break;
+                }
+                at = row_end;
+            }
+            // What the cell was: its place in the XML, and its look.
+            let mut old: Option<(usize, usize, Option<String>)> = None;
+            let mut insert_cell_at = None;
+            if let Some((_, cells_start, Some(cells_end))) = row_at {
+                let mut at = cells_start;
+                while let Some(found) = xml[at..cells_end].find("<c").map(|found| at + found) {
+                    let next = xml.as_bytes().get(found + 2).copied();
+                    if !matches!(next, Some(b' ') | Some(b'>') | Some(b'/')) {
+                        at = found + 2;
+                        continue;
+                    }
+                    let tag_end = found + xml[found..].find('>').ok_or("That sheet could not be read")?;
+                    let tag = &xml[found..tag_end];
+                    let cell_end = if xml.as_bytes()[tag_end - 1] == b'/' { tag_end + 1 } else { tag_end + xml[tag_end..].find("</c>").ok_or("That sheet could not be read")? + "</c>".len() };
+                    let here = attribute(tag, "r").and_then(|value| cell_reference(&value)).map(|(column_index, _)| column_index);
+                    if here == Some(*column_index) {
+                        if xml[tag_end..cell_end].contains("<f") {
+                            return Err(format!("{reference} holds a formula, which is left as it is. Change the cells it uses, or another cell"));
+                        }
+                        old = Some((found, cell_end, attribute(tag, "s")));
+                        break;
+                    }
+                    if here.is_some_and(|here| here > *column_index) {
+                        insert_cell_at = Some(found);
+                        break;
+                    }
+                    at = cell_end;
+                }
+            }
+            let base_style: usize = old.as_ref().and_then(|(_, _, style)| style.as_deref()).and_then(|style| style.parse().ok()).unwrap_or(0);
+            let style_of = |style: usize| if style == 0 { String::new() } else { format!(" s=\"{style}\"") };
+            let kept = style_of(base_style);
+            let cell = match value {
+                serde_json::Value::Null => format!("<c r=\"{reference}\"{kept}/>"),
+                serde_json::Value::Number(number) => format!("<c r=\"{reference}\"{kept}><v>{number}</v></c>"),
+                serde_json::Value::Bool(value) => format!("<c r=\"{reference}\"{kept} t=\"b\"><v>{}</v></c>", u8::from(*value)),
+                serde_json::Value::String(text) if text.starts_with('=') && text.len() > 1 => format!("<c r=\"{reference}\"{kept}><f>{}</f></c>", xml_text(&text[1..])),
+                serde_json::Value::String(text) => match date_serial(text) {
+                    Some(serial) if !styles.is_empty() => {
+                        let style = date_style(&mut styles, base_style, serial.fract() != 0.0, &mut added_styles);
+                        format!("<c r=\"{reference}\"{}><v>{serial}</v></c>", style_of(style))
+                    }
+                    _ => format!("<c r=\"{reference}\"{kept} t=\"inlineStr\"><is><t xml:space=\"preserve\">{}</t></is></c>", xml_text(text)),
+                },
+                other => return Err(format!("{reference}: give a number, text, true or false, or null, not {other}")),
+            };
+            match (row_at, old, insert_cell_at) {
+                (_, Some((from, to, _)), _) => xml.replace_range(from..to, &cell),
+                (Some(_), None, Some(before)) => xml.insert_str(before, &cell),
+                (Some((_, _, Some(cells_end))), None, None) => xml.insert_str(cells_end, &cell),
+                (Some((row_start, cells_start, None)), None, None) => {
+                    // <row r="4"/>: opened up to hold the cell.
+                    let tag = xml[row_start..cells_start].trim_end_matches('>').trim_end_matches('/').to_string();
+                    xml.replace_range(row_start..cells_start, &format!("{tag}>{cell}</row>"));
+                }
+                (None, _, _) => xml.insert_str(insert_row_at, &format!("<row r=\"{row}\">{cell}</row>")),
+            }
+        }
+        // The used range, when the sheet says it, grows to take in the cells.
+        if let Some(at) = xml.find("<dimension ref=\"") {
+            let start = at + "<dimension ref=\"".len();
+            let end = start + xml[start..].find('"').unwrap_or(0);
+            let old = xml[start..end].to_string();
+            let last = old.split(':').nth(1).unwrap_or(old.as_str());
+            let (old_column, old_row) = cell_reference(last).map_or((0, 1), |(column_index, row)| (column_index + 1, row));
+            let first = old.split(':').next().unwrap_or("A1");
+            xml.replace_range(start..end, &format!("{first}:{}{}", column(old_column.max(widest) - 1), old_row.max(lowest)));
+        }
+        parts.insert(part.clone(), xml);
+        if !styles.is_empty() {
+            parts.insert("xl/styles.xml".to_string(), styles);
+        }
+        // Formulas that use these cells are worked out again when the file is opened.
+        if let Some(mut workbook) = parts.get("xl/workbook.xml").cloned() {
+            if let Some(at) = workbook.find("<calcPr") {
+                let tag_end = at + workbook[at..].find('>').unwrap_or(0);
+                if !workbook[at..tag_end].contains("fullCalcOnLoad") {
+                    workbook.insert_str(at + "<calcPr".len(), " fullCalcOnLoad=\"1\"");
+                }
+            } else {
+                let before = ["<oleSize", "<customWorkbookViews", "<pivotCaches", "<smartTagPr", "<smartTagTypes", "<webPublishing", "<fileRecoveryPr", "<webPublishObjects", "<extLst", "</workbook>"]
+                    .iter()
+                    .filter_map(|tag| workbook.find(tag))
+                    .min();
+                if let Some(before) = before {
+                    workbook.insert_str(before, "<calcPr fullCalcOnLoad=\"1\"/>");
+                }
+            }
+            parts.insert("xl/workbook.xml".to_string(), workbook);
+        }
+        Ok(())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn zipped(parts: &[(&str, &str)]) -> Vec<u8> {
         let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
@@ -300,34 +662,34 @@ mod tests {
             ("word/document.xml", "<w:document><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p><w:sectPr><w:pgSz/></w:sectPr></w:body></w:document>"),
             ("word/media/a.png", "picture"),
         ]);
-        let changed = docx_add_paragraphs(&doc, &["Bob & Ann <3".into(), "Second".into()]).unwrap();
+        let changed = docx_add_paragraphs(&doc, &["Bob & Ann <3".into(), "Second".into()], None).unwrap();
         assert_eq!(
             part(&changed, "word/document.xml"),
             "<w:document><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p><w:p><w:r><w:t xml:space=\"preserve\">Bob &amp; Ann &lt;3</w:t></w:r></w:p><w:p><w:r><w:t xml:space=\"preserve\">Second</w:t></w:r></w:p><w:sectPr><w:pgSz/></w:sectPr></w:body></w:document>"
         );
         assert_eq!(part(&changed, "word/media/a.png"), "picture", "the rest is as it was");
-        assert!(docx_add_paragraphs(b"not a zip", &["x".into()]).is_err());
+        assert!(docx_add_paragraphs(b"not a zip", &["x".into()], None).is_err());
     }
 
     #[test]
     fn word_passages_are_replaced_across_runs() {
         let doc = zipped(&[("word/document.xml", "<w:document><w:body><w:p><w:r><w:t>Pay </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t xml:space=\"preserve\">100 EUR</w:t></w:r><w:r><w:t> by Friday &amp; on time.</w:t></w:r></w:p><w:p><w:r><w:t>Other</w:t></w:r></w:p></w:body></w:document>")]);
-        let changed = docx_replace(&doc, "100 EUR by Friday", "120 EUR by Monday").unwrap();
+        let changed = docx_replace(&doc, "100 EUR by Friday", "120 EUR by Monday", false).map(|(bytes, _)| bytes).unwrap();
         let xml = part(&changed, "word/document.xml");
         assert!(xml.contains("<w:t xml:space=\"preserve\">Pay </w:t>"), "{xml}");
         assert!(xml.contains("<w:b/></w:rPr><w:t xml:space=\"preserve\">120 EUR by Monday</w:t>"), "{xml}");
         assert!(xml.contains("<w:t xml:space=\"preserve\"> &amp; on time.</w:t>"), "{xml}");
-        assert!(docx_replace(&doc, "Friday & on", "x").is_ok(), "entities are read as text");
-        assert!(docx_replace(&doc, "nowhere", "x").is_err());
-        assert!(docx_replace(&doc, "e", "x").unwrap_err().contains("times"));
+        assert!(docx_replace(&doc, "Friday & on", "x", false).map(|(bytes, _)| bytes).is_ok(), "entities are read as text");
+        assert!(docx_replace(&doc, "nowhere", "x", false).map(|(bytes, _)| bytes).is_err());
+        assert!(docx_replace(&doc, "e", "x", false).map(|(bytes, _)| bytes).unwrap_err().contains("times"));
         let odt = zipped(&[("content.xml", "<office:text><text:p>Hello Bob &amp; Ann</text:p></office:text>")]);
-        assert!(part(&odt_replace(&odt, "Bob & Ann", "everyone").unwrap(), "content.xml").contains("<text:p>Hello everyone</text:p>"));
+        assert!(part(&odt_replace(&odt, "Bob & Ann", "everyone", false).map(|(bytes, _)| bytes).unwrap(), "content.xml").contains("<text:p>Hello everyone</text:p>"));
     }
 
     #[test]
     fn odt_paragraphs_go_at_the_end() {
         let doc = zipped(&[("content.xml", "<office:document-content><office:body><office:text><text:p>Hi</text:p></office:text></office:body></office:document-content>")]);
-        let changed = odt_add_paragraphs(&doc, &["More".into()]).unwrap();
+        let changed = odt_add_paragraphs(&doc, &["More".into()], None).unwrap();
         assert!(part(&changed, "content.xml").contains("<text:p>Hi</text:p><text:p>More</text:p></office:text>"));
     }
 
@@ -353,5 +715,99 @@ mod tests {
         assert_eq!(column(26), "AA");
         assert_eq!(column(701), "ZZ");
         assert_eq!(column_number("AA"), 27);
+    }
+
+    #[test]
+    fn word_passages_can_be_replaced_everywhere() {
+        let doc = zipped(&[("word/document.xml", "<w:document><w:body><w:p><w:r><w:t>ACME pays ACME</w:t></w:r></w:p><w:p><w:r><w:t>Dear AC</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>ME team</w:t></w:r></w:p></w:body></w:document>")]);
+        assert!(docx_replace(&doc, "ACME", "Bolt", false).unwrap_err().contains("3 times"));
+        let (changed, times) = docx_replace(&doc, "ACME", "Bolt", true).unwrap();
+        assert_eq!(times, 3);
+        let xml = part(&changed, "word/document.xml");
+        assert!(xml.contains(">Bolt pays Bolt</w:t>"), "{xml}");
+        // Across runs: the new text where it starts, the bold run keeps the rest.
+        assert!(xml.contains(">Dear Bolt</w:t>") && xml.contains("<w:b/></w:rPr><w:t xml:space=\"preserve\"> team</w:t>"), "{xml}");
+        // A replacement holding what it replaces does not go round again.
+        let (changed, times) = docx_replace(&doc, "ACME", "ACME Ltd", true).unwrap();
+        assert_eq!(times, 3);
+        assert!(part(&changed, "word/document.xml").contains(">ACME Ltd pays ACME Ltd</w:t>"));
+        let odt = zipped(&[("content.xml", "<office:text><text:p>a-b a-b</text:p></office:text>")]);
+        assert!(odt_replace(&odt, "a-b", "c", false).is_err());
+        let (changed, times) = odt_replace(&odt, "a-b", "c", true).unwrap();
+        assert_eq!((part(&changed, "content.xml").contains("<text:p>c c</text:p>"), times), (true, 2));
+    }
+
+    #[test]
+    fn paragraphs_take_a_style_by_name_or_id() {
+        let doc = zipped(&[
+            ("word/document.xml", "<w:document><w:body><w:p/></w:body></w:document>"),
+            ("word/styles.xml", "<w:styles><w:style w:type=\"paragraph\" w:styleId=\"Heading1\"><w:name w:val=\"heading 1\"/></w:style><w:style w:type=\"character\" w:styleId=\"Strong\"><w:name w:val=\"Strong\"/></w:style></w:styles>"),
+        ]);
+        for wanted in ["Heading 1", "heading1"] {
+            let changed = docx_add_paragraphs(&doc, &["Title".into()], Some(wanted)).unwrap();
+            assert!(part(&changed, "word/document.xml").contains("<w:p><w:pPr><w:pStyle w:val=\"Heading1\"/></w:pPr><w:r>"));
+        }
+        let refused = docx_add_paragraphs(&doc, &["x".into()], Some("Strong")).unwrap_err();
+        assert!(refused.contains("heading 1"), "only paragraph styles are offered: {refused}");
+        let odt = zipped(&[
+            ("content.xml", "<office:text><text:p>Hi</text:p></office:text>"),
+            ("styles.xml", "<office:styles><style:style style:name=\"Heading_20_1\" style:display-name=\"Heading 1\" style:family=\"paragraph\"/></office:styles>"),
+        ]);
+        let changed = odt_add_paragraphs(&odt, &["Title".into()], Some("heading 1")).unwrap();
+        assert!(part(&changed, "content.xml").contains("<text:p text:style-name=\"Heading_20_1\">Title</text:p>"));
+        assert!(odt_add_paragraphs(&odt, &["x".into()], Some("Nope")).is_err());
+    }
+
+    #[test]
+    fn cells_are_set_in_place_keeping_looks_and_formulas() {
+        let sheet = "<worksheet><dimension ref=\"A1:C2\"/><sheetData>\
+            <row r=\"1\"><c r=\"A1\" s=\"1\" t=\"s\"><v>0</v></c><c r=\"C1\" s=\"2\"><v>5</v></c></row>\
+            <row r=\"2\"><c r=\"A2\"><v>1</v></c><c r=\"C2\"><f>SUM(C1:C1)</f><v>5</v></c></row>\
+            </sheetData></worksheet>";
+        let book = zipped(&[
+            ("xl/workbook.xml", "<workbook><sheets><sheet name=\"Data\" sheetId=\"1\" r:id=\"rId1\"/></sheets><calcPr calcId=\"1\"/></workbook>"),
+            ("xl/_rels/workbook.xml.rels", "<Relationships><Relationship Id=\"rId1\" Target=\"worksheets/sheet1.xml\"/></Relationships>"),
+            ("xl/worksheets/sheet1.xml", sheet),
+            ("xl/styles.xml", "<styleSheet><cellXfs count=\"3\"><xf numFmtId=\"0\"/><xf numFmtId=\"0\" fontId=\"1\"/><xf numFmtId=\"4\"/></cellXfs></styleSheet>"),
+            ("xl/sharedStrings.xml", "<sst/>"),
+        ]);
+        let cells = vec![
+            ("C1".to_string(), json!(7.5)),
+            ("B1".to_string(), json!("between")),
+            ("A1".to_string(), json!("2026-12-04")),
+            ("D5".to_string(), json!("=C1*2")),
+            ("A2".to_string(), json!(null)),
+            ("b3".to_string(), json!(true)),
+        ];
+        let changed = xlsx_set_cells(&book, "data", &cells).unwrap();
+        let xml = part(&changed, "xl/worksheets/sheet1.xml");
+        // Its look kept, its value a number.
+        assert!(xml.contains("<c r=\"C1\" s=\"2\"><v>7.5</v></c>"), "{xml}");
+        // A date: the day's number, in A1's look with a date format added.
+        assert!(xml.contains("<c r=\"A1\" s=\"3\"><v>46360</v></c>"), "{xml}");
+        let styles = part(&changed, "xl/styles.xml");
+        assert!(styles.contains("<cellXfs count=\"4\">") && styles.contains("<xf numFmtId=\"14\" applyNumberFormat=\"1\" fontId=\"1\"/>"), "{styles}");
+        // In column order within the row; new rows in row order.
+        assert!(xml.contains("<c r=\"A1\" s=\"3\"><v>46360</v></c><c r=\"B1\" t=\"inlineStr\"><is><t xml:space=\"preserve\">between</t></is></c><c r=\"C1\""), "{xml}");
+        assert!(xml.contains("</row><row r=\"3\"><c r=\"B3\" t=\"b\"><v>1</v></c></row><row r=\"5\"><c r=\"D5\"><f>C1*2</f></c></row></sheetData>"), "{xml}");
+        assert!(xml.contains("<c r=\"A2\"/>"), "{xml}");
+        assert!(xml.contains("<f>SUM(C1:C1)</f>"), "the formula elsewhere stays");
+        assert!(xml.contains("<dimension ref=\"A1:D5\"/>"), "{xml}");
+        assert!(part(&changed, "xl/workbook.xml").contains("<calcPr fullCalcOnLoad=\"1\" calcId=\"1\"/>"));
+        assert_eq!(part(&changed, "xl/sharedStrings.xml"), "<sst/>", "the rest as it was");
+        // A formula cell is left alone, and nothing changes.
+        assert!(xlsx_set_cells(&book, "", &[("C2".to_string(), json!(1))]).unwrap_err().contains("formula"));
+        assert!(xlsx_set_cells(&book, "Other", &[("A1".to_string(), json!(1))]).unwrap_err().contains("Data"));
+        assert!(xlsx_set_cells(&book, "", &[("11A".to_string(), json!(1))]).is_err());
+        // Dates in one look share the format added for it; a cell with no look gets a plain date.
+        let dates = [("A1", "2026-01-01"), ("A3", "2026-01-02T12:00"), ("B1", "2026-01-03"), ("A4", "2026-01-04")];
+        let dates: Vec<(String, serde_json::Value)> = dates.iter().map(|(cell, date)| (cell.to_string(), json!(date))).collect();
+        let twice = xlsx_set_cells(&book, "", &dates).unwrap();
+        let xml = part(&twice, "xl/worksheets/sheet1.xml");
+        // A1 in its look as a date; A3 with a time, so a date-and-time format; B1 and A4 share one.
+        assert!(xml.contains("<c r=\"A1\" s=\"3\"><v>46023</v></c>") && xml.contains("<c r=\"A3\" s=\"4\"><v>46024.5</v></c>"), "{xml}");
+        assert!(xml.contains("<c r=\"B1\" s=\"5\"><v>46025</v></c>") && xml.contains("<c r=\"A4\" s=\"5\"><v>46026</v></c>"), "{xml}");
+        let styles = part(&twice, "xl/styles.xml");
+        assert!(styles.contains("<cellXfs count=\"6\">") && styles.contains("<xf numFmtId=\"22\" applyNumberFormat=\"1\"/>"), "{styles}");
     }
 }

@@ -250,10 +250,10 @@ fn targets(name: &str, args: &Args<'_>) -> Vec<(String, Option<String>)> {
     match name {
         "add_tags" | "remove_tags" | "rename_many" => args.texts("paths").into_iter().map(|path| (path, None)).collect(),
         "create_folder" => vec![(args.path(), Some(args.text("name")))],
-        "rename" | "move_to_trash" | "edit_text" | "append_rows" | "add_paragraphs" | "append_to_note" | "tick_item" | "sort_into_folders" => vec![(args.path(), None)],
+        "rename" | "move_to_trash" | "edit_text" | "append_rows" | "set_cells" | "add_paragraphs" | "append_to_note" | "tick_item" | "sort_into_folders" => vec![(args.path(), None)],
         "move" => vec![(args.path(), None), (args.text("to"), None)],
         "copy" => vec![(args.text("to"), None)],
-        "upload_file" => vec![(args.path(), Some(args.text("name")))],
+        "upload_file" | "import_url" => vec![(args.path(), Some(args.text("name")))],
         "write_file" => {
             let path = args.path();
             let (parent, file) = path.rsplit_once('/').unwrap_or(("", &path));
@@ -313,11 +313,14 @@ fn summarize(name: &str, args: &Args<'_>) -> String {
         "sort_into_folders" => format!("Sort {} into folders by {}", args.path(), args.text("pattern")),
         "rename_many" => format!("Rename {items}{}", if args.text("pattern").is_empty() { String::new() } else { format!(" to {}", args.text("pattern")) }),
         "write_file" => format!("{} {}", if args.raw().get("replace").and_then(Value::as_bool).unwrap_or(false) { "Write (replacing)" } else { "Write" }, args.path()),
+        "edit_text" if args.raw().get("all").and_then(Value::as_bool).unwrap_or(false) => format!("Change “{}” everywhere in {}", args.text("find").chars().take(40).collect::<String>(), args.path()),
         "edit_text" => format!("Change a passage in {}", args.path()),
+        "set_cells" => format!("Set {} cell(s) in {}", args.raw().get("cells").and_then(Value::as_object).map_or(0, |cells| cells.len()), args.path()),
         "append_rows" => format!("Add {} row(s) to {}", args.raw().get("rows").and_then(Value::as_array).map_or(0, Vec::len), args.path()),
         "copy" => format!("Copy {} into {}", args.path(), args.text("to")),
         "add_paragraphs" => format!("Add {} paragraph(s) to {}", args.texts("paragraphs").len(), args.path()),
         "upload_file" => format!("Upload {} into {}", args.text("name"), args.path()),
+        "import_url" => format!("Import {} into {}", args.text("url"), if args.path().is_empty() { "/".to_string() } else { args.path() }),
         "journal_log" | "journal_remember" => crate::mcp_journal::summarize(name, args),
         "create_note" => format!("Make the note “{}”", if args.text("title").trim().is_empty() { args.text("text").lines().next().unwrap_or_default().chars().take(60).collect::<String>() } else { args.text("title") }),
         "append_to_note" => format!("Add to the note {}", args.path()),
