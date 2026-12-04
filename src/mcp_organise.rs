@@ -186,6 +186,13 @@ pub(crate) async fn call(state: &Arc<AppState>, key: &AgentKey, name: &str, args
     if state.readonly {
         return Some(failed("This OwnNAS server is read-only."));
     }
+    // A link to upload by: the upload itself is the change, recorded when the file comes.
+    if name == "upload_link" {
+        return Some(match may_change_now(state, key, "upload_file", args).await {
+            Ok(()) => crate::mcp_links::upload_link(state, key, args).await,
+            Err(stop) => Err(stop),
+        });
+    }
     if name == "sort_into_folders" && args.raw().get("dry_run").and_then(Value::as_bool).unwrap_or(false) {
         return Some(sort_plan(state, key, args).await.map(|plan| as_text(&plan)));
     }
@@ -320,6 +327,16 @@ fn summarize(name: &str, args: &Args<'_>) -> String {
 }
 
 /// Approval mode: checks the paths, then leaves the change for a person to decide on.
+/// For a change made away from a tool call (an upload by link): it may happen now, with no one
+/// to approve it first.
+pub(crate) async fn may_change_now(state: &Arc<AppState>, key: &AgentKey, name: &str, args: &Args<'_>) -> Result<(), Stop> {
+    writable(state, key, name, args).await?;
+    if key.approve || changes_today(state, key) >= key.daily_changes {
+        return failed("This key's changes wait for the user's approval, so it cannot upload by link. Use upload_file, which asks.");
+    }
+    Ok(())
+}
+
 fn changes_today(state: &AppState, key: &AgentKey) -> i64 {
     let start = now() - now().rem_euclid(86_400);
     let conn = state.db.lock().unwrap_or_else(|err| err.into_inner());

@@ -46,6 +46,7 @@ mod mcp_write;
 mod mcp_journal;
 mod mcp_notes;
 mod mcp_ask;
+mod mcp_links;
 mod notes;
 mod oauth;
 mod drives;

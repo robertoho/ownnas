@@ -52,6 +52,7 @@ pub mod mcp_write;
 pub mod mcp_journal;
 pub mod mcp_notes;
 pub mod mcp_ask;
+pub mod mcp_links;
 pub mod notes;
 pub mod oauth;
 pub mod drives;

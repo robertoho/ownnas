@@ -11,7 +11,7 @@ use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Multipart, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
@@ -397,6 +397,9 @@ pub fn router(state: std::sync::Arc<AppState>) -> Router {
         .route("/api/oauth/client", get(oauth_client_info))
         .route("/api/oauth/approve", post(oauth_approve))
         .route("/mcp", post(crate::mcp::handle).get(crate::mcp::not_offered).delete(crate::mcp::not_offered).layer(DefaultBodyLimit::disable()))
+        // Big files for agents, by a link a tool gave them (`mcp_links`).
+        .route("/mcp/upload/{token}", put(crate::mcp_links::receive).post(crate::mcp_links::receive).layer(DefaultBodyLimit::disable()))
+        .route("/mcp/download/{token}", get(crate::mcp_links::send))
         .route("/api/agent-keys", get(list_agent_keys).post(create_agent_key))
         .route("/api/agent-keys/revoke", post(revoke_agent_key))
         .route("/api/agent-keys/log", get(agent_key_log))
@@ -4744,7 +4747,7 @@ async fn raw(
 }
 
 /// Sends the file at `full` as `name` (whose extension picks its type), answering ranges.
-async fn send_file(headers: &HeaderMap, full: &std::path::Path, name: &str, download: bool) -> Result<Response, ApiError> {
+pub(crate) async fn send_file(headers: &HeaderMap, full: &std::path::Path, name: &str, download: bool) -> Result<Response, ApiError> {
     let meta = tokio::fs::metadata(full)
         .await
         .map_err(|_| ApiError::from(FileError::NotFound))?;
@@ -12966,5 +12969,118 @@ mod tests {
         // before the key is known.
         let request = Request::builder().method("POST").uri("/mcp").header("content-type", "application/json").body(Body::from(vec![b' '; 2 * 1024 * 1024])).unwrap();
         assert_eq!(app.clone().oneshot(request).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn agents_move_big_files_by_link() {
+        let (root, data) = scratch();
+        let state = Arc::new(new_state(root.clone(), data, false, false, false, false, crate::update::UpdateConfig::default()).unwrap());
+        let (token, id) = {
+            let mut conn = state.db.lock().unwrap();
+            db::create_user(&conn, "ada", "longenough").unwrap();
+            let ada_id: i64 = conn.query_row("SELECT id FROM users WHERE username = 'ada'", [], |row| row.get(0)).unwrap();
+            let (id, token) = crate::agent_keys::create(&mut conn, &root, ada_id, "mover", "write", false, &["/".to_string()], None, chrono::Utc::now().timestamp()).unwrap();
+            (token, id)
+        };
+        std::fs::create_dir_all(root.join("Inbox")).unwrap();
+        let app = router(state.clone());
+        let tool = |name: &'static str, arguments: serde_json::Value| {
+            let request = Request::builder().method("POST").uri("/mcp").header("host", "nas.example:8443").header("authorization", format!("Bearer {token}")).header("content-type", "application/json")
+                .body(Body::from(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": arguments } }).to_string())).unwrap();
+            let response = app.clone().oneshot(request);
+            async move {
+                let bytes = body_bytes(response.await.unwrap()).await;
+                let reply: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let text = reply["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string();
+                (reply["result"]["isError"] == true, serde_json::from_str::<serde_json::Value>(&text).unwrap_or(json!(text)))
+            }
+        };
+        let path_of = |url: &serde_json::Value| url.as_str().unwrap().strip_prefix("http://nas.example:8443").expect("the address the agent used").to_string();
+        let send = |method: &'static str, uri: String, body: Vec<u8>, range: Option<&'static str>| {
+            let mut request = Request::builder().method(method).uri(uri);
+            if let Some(range) = range {
+                request = request.header("range", range);
+            }
+            let response = app.clone().oneshot(request.body(Body::from(body)).unwrap());
+            async move {
+                let response = response.await.unwrap();
+                (response.status(), body_bytes(response).await.to_vec())
+            }
+        };
+
+        // 5 MB, raw: well past what a message could carry.
+        let file: Vec<u8> = (0..5 * 1024 * 1024u32).map(|n| (n % 251) as u8).collect();
+        let (error, link) = tool("upload_link", json!({ "path": "Inbox", "name": "video.bin" })).await;
+        assert!(!error, "{link}");
+        let upload = path_of(&link["url"]);
+        let (status, answer) = send("PUT", upload.clone(), file.clone(), None).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&answer));
+        let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+        assert_eq!(answer["path"], "Inbox/video.bin");
+        assert_eq!(answer["size"], 5 * 1024 * 1024);
+        assert_eq!(std::fs::read(root.join("Inbox/video.bin")).unwrap(), file);
+        // Once only.
+        assert_eq!(send("PUT", upload, b"again".to_vec(), None).await.0, StatusCode::NOT_FOUND);
+        // The change is listed with the key's others, and can be undone like them.
+        let listed: i64 = state.db.lock().unwrap().query_row("SELECT COUNT(*) FROM agent_changes WHERE key_id = ?1 AND tool = 'upload_file' AND status = 'done'", [id], |row| row.get(0)).unwrap();
+        assert_eq!(listed, 1);
+
+        // A taken name gets a number, unless it is replaced.
+        let (_, link) = tool("upload_link", json!({ "path": "Inbox", "name": "video.bin" })).await;
+        let (_, answer) = send("PUT", path_of(&link["url"]), b"second".to_vec(), None).await;
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&answer).unwrap()["path"], "Inbox/video 2.bin");
+        let (_, link) = tool("upload_link", json!({ "path": "Inbox", "name": "video 2.bin", "replace": true })).await;
+        let (_, answer) = send("PUT", path_of(&link["url"]), b"third".to_vec(), None).await;
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&answer).unwrap()["replaced"], true);
+        assert_eq!(std::fs::read(root.join("Inbox/video 2.bin")).unwrap(), b"third");
+
+        // Downloads: the whole file, or a part of it.
+        let (error, link) = tool("download_link", json!({ "path": "Inbox/video.bin" })).await;
+        assert!(!error, "{link}");
+        assert_eq!(link["size"], 5 * 1024 * 1024);
+        let download = path_of(&link["url"]);
+        let (status, got) = send("GET", download.clone(), Vec::new(), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(got, file);
+        let (status, got) = send("GET", download.clone(), Vec::new(), Some("bytes=100-199")).await;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(got, file[100..200]);
+        assert_eq!(send("GET", "/mcp/download/nope".into(), Vec::new(), None).await.0, StatusCode::NOT_FOUND);
+        let (error, _) = tool("download_link", json!({ "path": "Inbox" })).await;
+        assert!(error, "not a folder");
+
+        // A key's own upload limit holds, and nothing is left behind.
+        state.db.lock().unwrap().execute("UPDATE agent_keys SET upload_mb = 1 WHERE id = ?1", [id]).unwrap();
+        let (_, link) = tool("upload_link", json!({ "path": "Inbox", "name": "big.bin" })).await;
+        assert_eq!(link["mostMegabytes"], 1);
+        let (status, _) = send("PUT", path_of(&link["url"]), file.clone(), None).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(!root.join("Inbox/big.bin").exists());
+        let names: Vec<String> = std::fs::read_dir(root.join("Inbox")).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(names.len(), 2, "no part file left: {names:?}");
+
+        // A link given before the key was revoked no longer works.
+        let (_, link) = tool("upload_link", json!({ "path": "Inbox", "name": "late.bin" })).await;
+        state.db.lock().unwrap().execute("UPDATE agent_keys SET revoked_at = 1 WHERE id = ?1", [id]).unwrap();
+        assert_eq!(send("PUT", path_of(&link["url"]), b"x".to_vec(), None).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(send("GET", download, Vec::new(), None).await.0, StatusCode::FORBIDDEN);
+        assert!(!root.join("Inbox/late.bin").exists());
+    }
+
+    #[tokio::test]
+    async fn a_key_that_asks_first_cannot_upload_by_link() {
+        let (root, data) = scratch();
+        let state = Arc::new(new_state(root.clone(), data, false, false, false, false, crate::update::UpdateConfig::default()).unwrap());
+        let token = {
+            let mut conn = state.db.lock().unwrap();
+            db::create_user(&conn, "ada", "longenough").unwrap();
+            let ada_id: i64 = conn.query_row("SELECT id FROM users WHERE username = 'ada'", [], |row| row.get(0)).unwrap();
+            crate::agent_keys::create(&mut conn, &root, ada_id, "careful", "write", true, &["/".to_string()], None, chrono::Utc::now().timestamp()).unwrap().1
+        };
+        let request = Request::builder().method("POST").uri("/mcp").header("authorization", format!("Bearer {token}")).header("content-type", "application/json")
+            .body(Body::from(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "upload_link", "arguments": { "path": "", "name": "a.bin" } } }).to_string())).unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&body_bytes(router(state).oneshot(request).await.unwrap()).await).unwrap();
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert!(reply.to_string().contains("approval"), "{reply}");
     }
 }

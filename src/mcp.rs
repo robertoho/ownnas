@@ -124,7 +124,7 @@ pub async fn handle(State(state): State<Arc<AppState>>, headers: HeaderMap, body
         "initialize" => Ok(initialize(&state, &key, &params)),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tools(&state, &key) })),
-        "tools/call" => call_tool(&state, &key, &params).await,
+        "tools/call" => crate::mcp_links::ORIGIN.scope(crate::http::public_origin(&state, &headers), call_tool(&state, &key, &params)).await,
         "prompts/list" => Ok(json!({ "prompts": prompts(&key) })),
         "prompts/get" => get_prompt(&key, &params),
         "resources/list" => list_resources(&state, &key).await,
@@ -308,6 +308,7 @@ fn initialize(state: &AppState, key: &AgentKey, params: &Value) -> Value {
 /// journal's for keys that reach its folder.
 fn tools(state: &AppState, key: &AgentKey) -> Value {
     let mut all = reading_tools();
+    all.extend(crate::mcp_links::read_tools());
     all.extend(mcp_photos::tools());
     all.extend(mcp_files::tools());
     all.extend(crate::mcp_notes::tools());
@@ -383,6 +384,7 @@ fn output_schema(name: &str) -> Option<Value> {
 pub fn catalog() -> Value {
     let brief = |tools: Vec<Value>| -> Vec<Value> { tools.into_iter().map(|tool| json!({ "name": tool["name"], "title": tool["title"] })).collect() };
     let mut reading = reading_tools();
+    reading.extend(crate::mcp_links::read_tools());
     reading.extend(mcp_photos::tools());
     reading.extend(mcp_files::tools());
     reading.extend(crate::mcp_notes::tools());
@@ -574,6 +576,7 @@ async fn call_tool(state: &Arc<AppState>, key: &AgentKey, params: &Value) -> Res
         "get_thumbnail" => get_thumbnail(state, key, &path, args.text("size") == "large").await,
         "read_table" => read_table(state, key, &path, &args.text("sheet"), number("offset").unwrap_or(0), number("limit").unwrap_or(ROWS_DEFAULT)).await,
         "list_versions" => list_versions(state, key, &path).await,
+        "download_link" => crate::mcp_links::download_link(state, key, &path).await,
         "read_version" => read_version(state, key, &path, args.integer("version"), number("offset").unwrap_or(0), number("limit").unwrap_or(READ_DEFAULT)).await,
         other => match mcp_photos::call(state, key, other, &args).await {
             Some(outcome) => outcome,

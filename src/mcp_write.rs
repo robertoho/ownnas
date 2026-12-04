@@ -21,7 +21,7 @@ const MOST_ROWS: usize = 10_000;
 pub fn tools() -> Vec<Value> {
     let changes = json!({ "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false });
     let path = |about: &str| json!({ "type": "string", "description": about });
-    vec![
+    let mut tools = vec![
         json!({
             "name": "write_file",
             "title": "Write a text file",
@@ -119,7 +119,9 @@ pub fn tools() -> Vec<Value> {
             } },
             "annotations": changes,
         }),
-    ]
+    ];
+    tools.push(crate::mcp_links::write_tool());
+    tools
 }
 
 pub fn has(name: &str) -> bool {
