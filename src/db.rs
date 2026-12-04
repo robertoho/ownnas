@@ -897,6 +897,31 @@ fn migrate(conn: &Connection) -> Result<(), String> {
         conn.execute("ALTER TABLE agent_keys ADD COLUMN approve INTEGER NOT NULL DEFAULT 0", [])
             .map_err(|_| "Could not update the agent keys".to_string())?;
     }
+    let has_scopes: bool = conn.prepare("SELECT 1 FROM pragma_table_info('agent_keys') WHERE name = 'scope_files'").and_then(|mut stmt| stmt.exists([])).unwrap_or(false);
+    if !has_scopes {
+        // What a key may do, each on its own instead of one level, so any can be given or
+        // taken away later. Every key keeps what its level gave it: all read files, and
+        // organising and writing keys could add to the journal.
+        conn.execute_batch(
+            "BEGIN;
+             ALTER TABLE agent_keys ADD COLUMN scope_files INTEGER NOT NULL DEFAULT 1;
+             ALTER TABLE agent_keys ADD COLUMN scope_journal INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE agent_keys ADD COLUMN scope_organise INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE agent_keys ADD COLUMN scope_write INTEGER NOT NULL DEFAULT 0;
+             UPDATE agent_keys SET
+                 scope_journal = level IN ('journal', 'organise', 'write'),
+                 scope_organise = level IN ('organise', 'write'),
+                 scope_write = level = 'write';
+             COMMIT;",
+        )
+        .map_err(|_| "Could not update the agent keys".to_string())?;
+    }
+    let has_upload_limit: bool = conn.prepare("SELECT 1 FROM pragma_table_info('agent_keys') WHERE name = 'upload_mb'").and_then(|mut stmt| stmt.exists([])).unwrap_or(false);
+    if !has_upload_limit {
+        // Per key: the largest file it may upload, in MB (NULL for no limit).
+        conn.execute_batch("ALTER TABLE agent_keys ADD COLUMN upload_mb INTEGER;")
+            .map_err(|_| "Could not update the agent keys".to_string())?;
+    }
     let has_workspace: bool = conn.prepare("SELECT 1 FROM pragma_table_info('albums') WHERE name = 'workspace_id'").and_then(|mut stmt| stmt.exists([])).unwrap_or(false);
     if !has_workspace {
         // Albums belong to a Gallery workspace, or to none (they show under All).

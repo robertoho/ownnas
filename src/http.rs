@@ -396,12 +396,13 @@ pub fn router(state: std::sync::Arc<AppState>) -> Router {
         .route("/oauth/token", post(oauth_token).options(oauth_preflight))
         .route("/api/oauth/client", get(oauth_client_info))
         .route("/api/oauth/approve", post(oauth_approve))
-        .route("/mcp", post(crate::mcp::handle).get(crate::mcp::not_offered).delete(crate::mcp::not_offered).layer(DefaultBodyLimit::max(crate::mcp::MAX_REQUEST)))
+        .route("/mcp", post(crate::mcp::handle).get(crate::mcp::not_offered).delete(crate::mcp::not_offered).layer(DefaultBodyLimit::disable()))
         .route("/api/agent-keys", get(list_agent_keys).post(create_agent_key))
         .route("/api/agent-keys/revoke", post(revoke_agent_key))
         .route("/api/agent-keys/log", get(agent_key_log))
         .route("/api/agent-keys/approval", post(set_agent_key_approval))
         .route("/api/agent-keys/settings", post(set_agent_key_settings))
+        .route("/api/agent-keys/scopes", post(set_agent_key_scopes))
         .route("/api/agent-keys/folders", post(set_agent_key_folders))
         .route("/api/agent-keys/access", post(agent_key_access))
         .route("/api/agent-keys/rules", post(set_agent_key_rule))
@@ -11293,6 +11294,9 @@ struct AgentKeyBody {
     name: String,
     #[serde(default = "read_level")]
     level: String,
+    /// What it may do, each on its own; when given, `level` is not used.
+    #[serde(default)]
+    scopes: Option<crate::agent_keys::Scopes>,
     folders: Vec<String>,
     expires_at: Option<i64>,
     #[serde(default)]
@@ -11412,6 +11416,9 @@ struct AgentKeySettingsBody {
     tools: Option<Vec<String>>,
     calls_per_minute: Option<u32>,
     daily_changes: Option<i64>,
+    /// The largest file it may upload, in MB; leave out (or null) for no limit.
+    #[serde(default)]
+    upload_mb: Option<u32>,
     #[serde(default)]
     read_only: Vec<String>,
     /// The only file extensions the key may use ("md", ".txt"…); empty or left out for all.
@@ -11458,13 +11465,13 @@ async fn set_agent_key_settings(
     require_admin(&user)?;
     let known = crate::mcp::catalog();
     if let Some(tools) = &body.tools {
-        let names: Vec<&str> = ["read", "organise", "write"].iter().flat_map(|level| known[level].as_array().into_iter().flatten()).filter_map(|tool| tool["name"].as_str()).collect();
+        let names: Vec<&str> = ["read", "journalRead", "journal", "organise", "write"].iter().flat_map(|level| known[level].as_array().into_iter().flatten()).filter_map(|tool| tool["name"].as_str()).collect();
         if let Some(stray) = tools.iter().find(|tool| !names.contains(&tool.as_str())) {
             return Err(ApiError::new(StatusCode::BAD_REQUEST, format!("There is no tool called {stray}")));
         }
     }
     let extensions = crate::agent_keys::clean_extensions(&body.extensions).map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err))?;
-    let settings = crate::agent_keys::KeySettings { tools: body.tools, calls_per_minute: body.calls_per_minute, daily_changes: body.daily_changes, read_only: body.read_only, extensions };
+    let settings = crate::agent_keys::KeySettings { tools: body.tools, calls_per_minute: body.calls_per_minute, daily_changes: body.daily_changes, read_only: body.read_only, extensions, upload_mb: body.upload_mb };
     let changed = {
         let conn = state.db.lock().unwrap_or_else(|err| err.into_inner());
         crate::agent_keys::set_settings(&conn, body.id, &settings).map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err))?
@@ -11473,6 +11480,57 @@ async fn set_agent_key_settings(
         return Err(ApiError::new(StatusCode::NOT_FOUND, "That key is no longer there"));
     }
     record(&state, &user, "agent-key-settings", &body.id.to_string());
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct AgentKeyScopesBody {
+    id: i64,
+    #[serde(flatten)]
+    scopes: crate::agent_keys::Scopes,
+}
+
+/// Gives or takes away what a key may do (its files, the journal, organising, writing),
+/// keeping its secret so the agent using it goes on working. Keys are made and managed by
+/// administrators, so only they may change one; it applies from the agent's next request.
+async fn set_agent_key_scopes(
+    State(state): State<std::sync::Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<AgentKeyScopesBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    check_csrf(&headers)?;
+    let (user, _) = require_user(&state, &headers)?;
+    require_admin(&user)?;
+    let scopes = body.scopes;
+    {
+        let mut conn = state.db.lock().unwrap_or_else(|err| err.into_inner());
+        let before = crate::agent_keys::set_scopes(&mut conn, &state.root, body.id, scopes)
+            .map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err))?
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "That key is no longer there"))?;
+        // A key given only some tools gets those of what it was just given.
+        let catalog = crate::mcp::catalog();
+        let given = [
+            (scopes.files && !before.files, "read"),
+            (scopes.journal && !before.journal, "journalRead"),
+            (scopes.journal && !before.journal, "journal"),
+            ((scopes.organise || scopes.write) && !before.organise, "organise"),
+            (scopes.write && !before.write, "write"),
+        ];
+        let names: Vec<String> = given
+            .into_iter()
+            .filter(|(new, _)| *new)
+            .flat_map(|(_, group)| catalog[group].as_array().cloned().unwrap_or_default())
+            .filter_map(|tool| tool["name"].as_str().map(str::to_string))
+            .collect();
+        if !names.is_empty() {
+            crate::agent_keys::add_tools(&conn, body.id, &names).map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err))?;
+        }
+    }
+    let named: Vec<&str> = [(scopes.files, "files"), (scopes.journal, "journal"), (scopes.organise || scopes.write, "organise"), (scopes.write, "write")]
+        .into_iter()
+        .filter_map(|(given, name)| given.then_some(name))
+        .collect();
+    record(&state, &user, "agent-key-scopes", &format!("{}: {}", body.id, named.join(", ")));
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -11638,8 +11696,12 @@ async fn create_agent_key(
     let (user, _) = require_user(&state, &headers)?;
     require_admin(&user)?;
     let mut conn = state.db.lock().unwrap_or_else(|err| err.into_inner());
-    let (id, token) = crate::agent_keys::create(&mut conn, &state.root, user.id, &body.name, &body.level, body.approve, &body.folders, body.expires_at, chrono::Utc::now().timestamp())
-        .map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err))?;
+    let now = chrono::Utc::now().timestamp();
+    let made = match body.scopes {
+        Some(scopes) => crate::agent_keys::create_scoped(&mut conn, &state.root, user.id, &body.name, scopes, body.approve, &body.folders, body.expires_at, now),
+        None => crate::agent_keys::create(&mut conn, &state.root, user.id, &body.name, &body.level, body.approve, &body.folders, body.expires_at, now),
+    };
+    let (id, token) = made.map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err))?;
     drop(conn);
     record(&state, &user, "agent-key-create", body.name.trim());
     Ok(Json(json!({ "id": id, "token": token })))
@@ -12600,6 +12662,128 @@ mod tests {
     /// Folder descriptions written in New folder and later, found by search, shown in the
     /// folder, and Ask answering by words (no model in tests), within what an account may see.
     #[tokio::test]
+    async fn agent_key_scopes_are_chosen_changed_and_take_effect_at_once() {
+        let (root, data) = scratch();
+        let state = Arc::new(new_state(root.clone(), data, false, false, false, false, crate::update::UpdateConfig::default()).unwrap());
+        {
+            let conn = state.db.lock().unwrap();
+            db::create_user(&conn, "ada", "longenough").unwrap();
+            db::create_user(&conn, "bo", "longenough2").unwrap();
+        }
+        let app = router(state.clone());
+        std::fs::create_dir_all(root.join("Docs")).unwrap();
+        std::fs::write(root.join("Docs/plan.txt"), "the plan").unwrap();
+        let sign_in = |username: &'static str, password: &'static str| {
+            let app = app.clone();
+            async move {
+                let login = Request::builder().method("POST").uri("/api/login").header("content-type", "application/json").header("x-ownnas", "1")
+                    .body(Body::from(json!({ "username": username, "password": password }).to_string())).unwrap();
+                let response = app.oneshot(login).await.unwrap();
+                response.headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string()
+            }
+        };
+        let ada = sign_in("ada", "longenough").await;
+        let bo = sign_in("bo", "longenough2").await;
+        let call = |cookie: &str, uri: &'static str, body: Option<serde_json::Value>| {
+            let request = Request::builder().method(if body.is_some() { "POST" } else { "GET" }).uri(uri).header("cookie", cookie).header("x-ownnas", "1").header("content-type", "application/json");
+            let response = app.clone().oneshot(request.body(body.map_or_else(Body::empty, |body| Body::from(body.to_string()))).unwrap());
+            async move {
+                let response = response.await.unwrap();
+                let status = response.status();
+                (status, serde_json::from_slice::<serde_json::Value>(&body_bytes(response).await).unwrap_or_default())
+            }
+        };
+        let mcp = |token: String, method: &'static str, params: serde_json::Value| {
+            let request = Request::builder().method("POST").uri("/mcp").header("authorization", format!("Bearer {token}")).header("content-type", "application/json")
+                .body(Body::from(json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string())).unwrap();
+            let response = app.clone().oneshot(request);
+            async move { serde_json::from_slice::<serde_json::Value>(&body_bytes(response.await.unwrap()).await).unwrap() }
+        };
+        let tool_names = |token: String| {
+            let listed = mcp(token, "tools/list", json!({}));
+            async move { listed.await["result"]["tools"].as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap().to_string()).collect::<Vec<_>>() }
+        };
+        let use_tool = |token: String, name: &'static str, arguments: serde_json::Value| {
+            let reply = mcp(token, "tools/call", json!({ "name": name, "arguments": arguments }));
+            async move { reply.await["result"].clone() }
+        };
+
+        // Made with Files only: file tools, nothing of the journal.
+        let (status, made) = call(&ada, "/api/agent-keys", Some(json!({ "name": "files", "scopes": { "files": true }, "folders": ["Docs"] }))).await;
+        assert_eq!(status, StatusCode::OK, "{made}");
+        let (files_id, files_token) = (made["id"].as_i64().unwrap(), made["token"].as_str().unwrap().to_string());
+        let names = tool_names(files_token.clone()).await;
+        assert!(names.contains(&"read_text".to_string()) && !names.iter().any(|name| name.starts_with("journal_")), "{names:?}");
+        assert_eq!(use_tool(files_token.clone(), "read_text", json!({ "path": "Docs/plan.txt" })).await["isError"], false);
+
+        // Made with the Journal only: given its folder, made for it, and no file tools.
+        let (status, made) = call(&ada, "/api/agent-keys", Some(json!({ "name": "journal", "scopes": { "journal": true }, "folders": ["Docs"] }))).await;
+        assert_eq!(status, StatusCode::OK, "{made}");
+        let journal_token = made["token"].as_str().unwrap().to_string();
+        let names = tool_names(journal_token.clone()).await;
+        assert!(names.contains(&"journal_log".to_string()) && !names.contains(&"read_text".to_string()), "{names:?}");
+        let refused = use_tool(journal_token.clone(), "read_text", json!({ "path": "Docs/plan.txt" })).await;
+        assert_eq!(refused["isError"], true, "{refused}");
+        let (_, listed) = call(&ada, "/api/agent-keys", None).await;
+        let journal_key = listed["keys"].as_array().unwrap().iter().find(|key| key["name"] == "journal").unwrap().clone();
+        assert_eq!(journal_key["scopes"], json!({ "files": false, "journal": true, "organise": false, "write": false }));
+        assert_eq!(journal_key["folders"], json!(["Journal"]), "its folders are of no use without Files");
+        assert!(root.join("Journal").is_dir());
+
+        // Nothing at all, or organising without the files, is refused.
+        let (status, _) = call(&ada, "/api/agent-keys", Some(json!({ "name": "none", "scopes": {}, "folders": ["Docs"] }))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = call(&ada, "/api/agent-keys", Some(json!({ "name": "odd", "scopes": { "journal": true, "organise": true }, "folders": ["Docs"] }))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Changing a key is for administrators, who make and manage keys.
+        let (status, _) = call(&bo, "/api/agent-keys/scopes", Some(json!({ "id": files_id, "files": true, "journal": true }))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = call(&ada, "/api/agent-keys/scopes", Some(json!({ "id": 9999, "files": true }))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = call(&ada, "/api/agent-keys/scopes", Some(json!({ "id": files_id }))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "it keeps at least Files or the Journal");
+
+        // Given the journal later: the same secret now has its tools, and its folder.
+        let (status, _) = call(&ada, "/api/agent-keys/scopes", Some(json!({ "id": files_id, "files": true, "journal": true }))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(tool_names(files_token.clone()).await.contains(&"journal_log".to_string()));
+        let logged = use_tool(files_token.clone(), "journal_log", json!({ "text": "Read the plan." })).await;
+        assert_eq!(logged["isError"], false, "{logged}");
+        let (_, listed) = call(&ada, "/api/agent-keys", None).await;
+        let files_key = listed["keys"].as_array().unwrap().iter().find(|key| key["id"] == files_id).unwrap().clone();
+        assert_eq!(files_key["folders"], json!(["Docs", "Journal"]));
+
+        // Taken away again: refused from the very next request, and its folder goes with it.
+        let (status, _) = call(&ada, "/api/agent-keys/scopes", Some(json!({ "id": files_id, "files": true, "journal": false }))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!tool_names(files_token.clone()).await.iter().any(|name| name.starts_with("journal_")));
+        let refused = use_tool(files_token.clone(), "journal_log", json!({ "text": "Again." })).await;
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert!(refused["content"][0]["text"].as_str().unwrap().contains("journal"), "{refused}");
+        let (_, listed) = call(&ada, "/api/agent-keys", None).await;
+        let files_key = listed["keys"].as_array().unwrap().iter().find(|key| key["id"] == files_id).unwrap().clone();
+        assert_eq!(files_key["folders"], json!(["Docs"]));
+
+        // Files taken away, the journal given: file tools are refused, the journal works.
+        let (status, _) = call(&ada, "/api/agent-keys/scopes", Some(json!({ "id": files_id, "files": false, "journal": true }))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(use_tool(files_token.clone(), "read_text", json!({ "path": "Docs/plan.txt" })).await["isError"], true);
+        let resource = mcp(files_token.clone(), "resources/read", json!({ "uri": "ownnas:///Docs/plan.txt" })).await;
+        assert!(resource.get("error").is_some(), "{resource}");
+
+        // Organising given later, writing with it: its tools come, the secret stays.
+        let (status, _) = call(&ada, "/api/agent-keys/scopes", Some(json!({ "id": files_id, "files": true, "journal": true, "write": true }))).await;
+        assert_eq!(status, StatusCode::OK);
+        let names = tool_names(files_token.clone()).await;
+        assert!(names.contains(&"rename".to_string()) && names.contains(&"write_file".to_string()), "{names:?}");
+        let (_, listed) = call(&ada, "/api/agent-keys", None).await;
+        let files_key = listed["keys"].as_array().unwrap().iter().find(|key| key["id"] == files_id).unwrap().clone();
+        assert_eq!(files_key["scopes"], json!({ "files": true, "journal": true, "organise": true, "write": true }), "writing comes with organising");
+        assert_eq!(files_key["level"], "write");
+    }
+
+    #[tokio::test]
     async fn folders_are_described_searched_and_asked_about() {
         let (root, data) = scratch();
         let state = Arc::new(new_state(root.clone(), data, false, false, false, false, crate::update::UpdateConfig::default()).unwrap());
@@ -12737,5 +12921,50 @@ mod tests {
         assert!(answer["folders"].as_array().unwrap().is_empty(), "{answer}");
         let listed = tool("folder_descriptions", json!({})).await;
         assert_eq!(listed["folders"], json!([{ "path": "Firma/Kadry", "description": "Umowy o pracę i aneksy" }]));
+    }
+
+    #[tokio::test]
+    async fn agent_uploads_have_no_limit_unless_the_key_sets_one() {
+        let (root, data) = scratch();
+        let state = Arc::new(new_state(root.clone(), data, false, false, false, false, crate::update::UpdateConfig::default()).unwrap());
+        let (token, id) = {
+            let mut conn = state.db.lock().unwrap();
+            db::create_user(&conn, "ada", "longenough").unwrap();
+            let ada_id: i64 = conn.query_row("SELECT id FROM users WHERE username = 'ada'", [], |row| row.get(0)).unwrap();
+            let (id, token) = crate::agent_keys::create(&mut conn, &root, ada_id, "uploader", "write", false, &["/".to_string()], None, chrono::Utc::now().timestamp()).unwrap();
+            (token, id)
+        };
+        let app = router(state.clone());
+        // 3 MB: more than the 1 MB other requests may be.
+        let encoded = crate::mcp::base64(&vec![7u8; 3 * 1024 * 1024]);
+        let upload = |name: &'static str| {
+            let request = Request::builder().method("POST").uri("/mcp").header("authorization", format!("Bearer {token}")).header("content-type", "application/json")
+                .body(Body::from(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "upload_file", "arguments": { "path": "", "name": name, "base64": encoded } } }).to_string())).unwrap();
+            let response = app.clone().oneshot(request);
+            async move {
+                let response = response.await.unwrap();
+                let status = response.status();
+                let bytes = body_bytes(response).await;
+                (status, serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default())
+            }
+        };
+        let (status, reply) = upload("big.bin").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+        assert_eq!(std::fs::metadata(root.join("big.bin")).unwrap().len(), 3 * 1024 * 1024);
+
+        // A key with a 1 MB limit: the tool says why.
+        state.db.lock().unwrap().execute("UPDATE agent_keys SET upload_mb = 1 WHERE id = ?1", [id]).unwrap();
+        let request = Request::builder().method("POST").uri("/mcp").header("authorization", format!("Bearer {token}")).header("content-type", "application/json")
+            .body(Body::from(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "upload_file", "arguments": { "path": "", "name": "bigger.bin", "base64": encoded } } }).to_string())).unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(String::from_utf8_lossy(&body_bytes(response).await).contains("1 MB at most"));
+        assert!(!root.join("bigger.bin").exists());
+
+        // A key that can't write may still send only small requests, and nothing is read
+        // before the key is known.
+        let request = Request::builder().method("POST").uri("/mcp").header("content-type", "application/json").body(Body::from(vec![b' '; 2 * 1024 * 1024])).unwrap();
+        assert_eq!(app.clone().oneshot(request).await.unwrap().status(), StatusCode::UNAUTHORIZED);
     }
 }

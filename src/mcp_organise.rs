@@ -213,6 +213,11 @@ pub(crate) async fn call(state: &Arc<AppState>, key: &AgentKey, name: &str, args
 }
 
 async fn run(state: &Arc<AppState>, key: &AgentKey, name: &str, args: &Args<'_>) -> Result<Done, Stop> {
+    // Checked again here: a change approved later may come after its scope was taken away.
+    let journal = crate::mcp_journal::is_write(name);
+    if (journal && !key.can_journal()) || (!journal && !key.can_organise()) {
+        return failed("This key may no longer make that kind of change.");
+    }
     writable(state, key, name, args).await?;
     match name {
         "add_tags" => tags(state, key, args, true).await,

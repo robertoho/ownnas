@@ -16,8 +16,6 @@ use std::sync::Arc;
 
 /// The largest text an agent can write in one go, and the largest file it can change.
 const MOST_TEXT: usize = 5 * 1024 * 1024;
-/// The largest file an agent can upload in one call (base64 makes the request a third bigger).
-const MOST_UPLOAD: usize = 25 * 1024 * 1024;
 const MOST_ROWS: usize = 10_000;
 
 pub fn tools() -> Vec<Value> {
@@ -102,7 +100,7 @@ pub fn tools() -> Vec<Value> {
         json!({
             "name": "upload_file",
             "title": "Upload a file",
-            "description": "Saves a file of any kind (a picture, PDF, spreadsheet…) from base64, up to 25 MB, in a folder. A name already taken gets a number added, unless replace is true; what a replaced file held is kept in its history.",
+            "description": "Saves a file of any kind (a picture, PDF, spreadsheet…) from base64, in a folder (the key may set a largest size). A name already taken gets a number added, unless replace is true; what a replaced file held is kept in its history.",
             "inputSchema": { "type": "object", "required": ["path", "name", "base64"], "properties": {
                 "path": path("The folder to save it in."),
                 "name": { "type": "string", "description": "The file's name, with its extension." },
@@ -512,8 +510,10 @@ async fn upload_file(state: &Arc<AppState>, key: &AgentKey, folder: &str, name: 
     if !key.allows_name(name) {
         return failed("This key can only make files with certain extensions.");
     }
-    if encoded.len() > MOST_UPLOAD / 3 * 4 + 8 {
-        return failed("That file is too large to upload here (25 MB at most).");
+    if let Some(mb) = key.upload_mb {
+        if encoded.len() > (mb as usize).saturating_mul(1024 * 1024).div_ceil(3).saturating_mul(4) + 8 {
+            return failed(&format!("That file is too large for this key ({mb} MB at most)."));
+        }
     }
     let compact: String = encoded.chars().filter(|c| !c.is_whitespace()).collect();
     let bytes = crate::http::base64_decode(&compact).map_err(|()| Stop::Failed("That is not base64.".to_string()))?;

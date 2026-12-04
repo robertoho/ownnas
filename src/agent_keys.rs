@@ -9,7 +9,7 @@ use crate::{auth, files};
 #[cfg(test)]
 use crate::db;
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// Starts every key, so one is easy to recognize (and to find if it leaks into a file).
@@ -23,9 +23,8 @@ const LOG_TEXT_LIMIT: usize = 500;
 pub struct AgentKey {
     pub id: i64,
     pub name: String,
-    /// "read"; "organise": also tag, make folders, rename, move, move to the Trash, and albums;
-    /// or "write": also make and change files (each change keeps the version before it).
-    pub level: String,
+    /// What it may do: its files, the journal, organising and writing (`Scopes`).
+    pub scopes: Scopes,
     /// Organising changes wait for a person to approve them.
     pub approve: bool,
     pub folders: Vec<String>,
@@ -40,6 +39,8 @@ pub struct AgentKey {
     pub daily_changes: i64,
     /// The only file extensions it may see and use (lowercase, without the dot); `None` for all.
     pub extensions: Option<Vec<String>>,
+    /// The largest file it may upload, in MB; `None` for no limit.
+    pub upload_mb: Option<u32>,
 }
 
 /// Where a key may look: its folders (or files), and which file extensions count there.
@@ -165,16 +166,78 @@ impl AgentKey {
         closest.is_some_and(|folder| !self.read_only.contains(folder))
     }
 
-    pub fn can_organise(&self) -> bool {
-        self.level == ORGANISE || self.level == WRITE
+    /// Whether it may use the file tools: list, search, read, photos, notes.
+    pub fn can_files(&self) -> bool {
+        self.scopes.files
     }
-    /// Whether it may add to the journal (`mcp_journal.rs`): a "journal" key, or one that may
-    /// organise or write anyway.
+    pub fn can_organise(&self) -> bool {
+        self.scopes.organise
+    }
+    /// Whether it may add to the journal (`mcp_journal.rs`).
     pub fn can_journal(&self) -> bool {
-        self.level == JOURNAL || self.can_organise()
+        self.scopes.journal
     }
     pub fn can_write(&self) -> bool {
-        self.level == WRITE
+        self.scopes.write
+    }
+}
+
+/// What a key may do, each given or taken away on its own: its files (list, search, read),
+/// the journal (read and add to it), organising its files, and writing them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Scopes {
+    #[serde(default)]
+    pub files: bool,
+    #[serde(default)]
+    pub journal: bool,
+    #[serde(default)]
+    pub organise: bool,
+    #[serde(default)]
+    pub write: bool,
+}
+
+impl Scopes {
+    /// What a key made at one of the old levels could do, so it keeps that access: every level
+    /// reads files, and organising and writing keys could always add to the journal.
+    pub fn from_level(level: &str) -> Option<Self> {
+        let (journal, organise, write) = match level {
+            READ => (false, false, false),
+            JOURNAL => (true, false, false),
+            ORGANISE => (true, true, false),
+            WRITE => (true, true, true),
+            _ => return None,
+        };
+        Some(Scopes { files: true, journal, organise, write })
+    }
+
+    /// Checked as stored: writing comes with organising, and both need the files.
+    pub fn checked(self) -> Result<Self, String> {
+        let scopes = Scopes { organise: self.organise || self.write, ..self };
+        if !scopes.files && !scopes.journal {
+            return Err("Give the key Files, Journal, or both".into());
+        }
+        if scopes.organise && !scopes.files {
+            return Err("Organising and writing need Files too".into());
+        }
+        Ok(scopes)
+    }
+
+    /// The old level that sums it up, kept in `agent_keys.level` for what still reads it.
+    pub fn level(&self) -> &'static str {
+        if self.write {
+            WRITE
+        } else if self.organise {
+            ORGANISE
+        } else if self.journal {
+            JOURNAL
+        } else {
+            READ
+        }
+    }
+
+    /// Whether it changes anything, so approving changes means something.
+    pub fn changes(&self) -> bool {
+        self.journal || self.organise || self.write
     }
 }
 
@@ -190,6 +253,7 @@ pub struct KeyInfo {
     pub id: i64,
     pub name: String,
     pub level: String,
+    pub scopes: Scopes,
     pub approve: bool,
     pub folders: Vec<String>,
     /// Its own exclusions (those for every key are listed apart).
@@ -199,6 +263,8 @@ pub struct KeyInfo {
     pub calls_per_minute: Option<u32>,
     pub daily_changes: Option<i64>,
     pub extensions: Option<Vec<String>>,
+    /// The largest file it may upload, in MB; `None` for no limit.
+    pub upload_mb: Option<u32>,
     pub created_by: String,
     pub created_at: i64,
     pub expires_at: Option<i64>,
@@ -314,29 +380,40 @@ pub fn set_folders(conn: &mut Connection, root: &Path, id: i64, folders: &[Strin
     Ok(true)
 }
 
-/// Makes a key and returns it with its secret, which is never available again.
+/// Makes a key at one of the old levels (read, journal, organise, write); see `create_scoped`.
 pub fn create(conn: &mut Connection, root: &Path, user_id: i64, name: &str, level: &str, approve: bool, folders: &[String], expires_at: Option<i64>, now: i64) -> Result<(i64, String), String> {
+    let scopes = Scopes::from_level(level).ok_or_else(|| "Choose read, journal, organise or write access".to_string())?;
+    create_scoped(conn, root, user_id, name, scopes, approve, folders, expires_at, now)
+}
+
+/// The journal's folder, made when it is not there yet, for a key given the journal.
+fn journal_folder(conn: &Connection, root: &Path) -> Result<String, String> {
+    let journal = crate::mcp_journal::folder_of(conn);
+    let bad = || "The journal folder's name cannot be used".to_string();
+    if journal.split('/').any(|part| part.is_empty() || part == "." || part == ".." || part.starts_with('.')) || journal.contains('\\') {
+        return Err(bad());
+    }
+    std::fs::create_dir_all(root.join(&journal)).map_err(|_| "Could not make the journal folder".to_string())?;
+    // Made: now it must be inside the library once links are followed.
+    files::resolve(root, &journal).map_err(|_| bad())?;
+    Ok(journal)
+}
+
+/// Makes a key and returns it with its secret, which is never available again.
+pub fn create_scoped(conn: &mut Connection, root: &Path, user_id: i64, name: &str, scopes: Scopes, approve: bool, folders: &[String], expires_at: Option<i64>, now: i64) -> Result<(i64, String), String> {
     let name = name.trim();
     if name.is_empty() || name.chars().count() > 80 {
         return Err("Give the key a name of up to 80 characters".into());
     }
-    if ![READ, JOURNAL, ORGANISE, WRITE].contains(&level) {
-        return Err("Choose read, journal, organise or write access".into());
-    }
+    let scopes = scopes.checked()?;
     if expires_at.is_some_and(|at| at <= now) {
         return Err("The expiry date has already passed".into());
     }
-    let mut folders = folders.to_vec();
-    // A journal key always has the journal, made when it is not there yet.
-    if level == JOURNAL {
-        let journal = crate::mcp_journal::folder_of(conn);
-        let bad = || "The journal folder's name cannot be used".to_string();
-        if journal.split('/').any(|part| part.is_empty() || part == "." || part == ".." || part.starts_with('.')) || journal.contains('\\') {
-            return Err(bad());
-        }
-        std::fs::create_dir_all(root.join(&journal)).map_err(|_| "Could not make the journal folder".to_string())?;
-        // Made: now it must be inside the library once links are followed.
-        files::resolve(root, &journal).map_err(|_| bad())?;
+    // Without Files its folders are of no use: only the journal's is kept.
+    let mut folders = if scopes.files { folders.to_vec() } else { Vec::new() };
+    // A key with the journal always has its folder.
+    if scopes.journal {
+        let journal = journal_folder(conn, root)?;
         if !folders.iter().any(|folder| folder.trim().trim_matches('/') == journal) {
             folders.push(journal);
         }
@@ -351,8 +428,9 @@ pub fn create(conn: &mut Connection, root: &Path, user_id: i64, name: &str, leve
     let token = format!("{PREFIX}{}", auth::new_token());
     let tx = conn.transaction().map_err(fail)?;
     tx.execute(
-        "INSERT INTO agent_keys(token_hash, name, level, user_id, created_at, expires_at, approve) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![auth::token_hash(&token), name, level, user_id, now, expires_at, approve && level != READ],
+        "INSERT INTO agent_keys(token_hash, name, level, user_id, created_at, expires_at, approve, scope_files, scope_journal, scope_organise, scope_write)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![auth::token_hash(&token), name, scopes.level(), user_id, now, expires_at, approve && scopes.changes(), scopes.files, scopes.journal, scopes.organise, scopes.write],
     )
     .map_err(fail)?;
     let id = tx.last_insert_rowid();
@@ -667,6 +745,8 @@ pub struct KeySettings {
     pub read_only: Vec<String>,
     /// The only file extensions it may use; `None` for all.
     pub extensions: Option<Vec<String>>,
+    /// The largest file it may upload, in MB; `None` for no limit.
+    pub upload_mb: Option<u32>,
 }
 
 pub fn set_settings(conn: &Connection, id: i64, settings: &KeySettings) -> Result<bool, String> {
@@ -676,6 +756,9 @@ pub fn set_settings(conn: &Connection, id: i64, settings: &KeySettings) -> Resul
     }
     if settings.daily_changes.is_some_and(|changes| !(0..=1_000_000).contains(&changes)) {
         return Err("Give between 0 and 1000000 changes a day".into());
+    }
+    if settings.upload_mb.is_some_and(|mb| !(1..=1_000_000).contains(&mb)) {
+        return Err("Give an upload limit of at least 1 MB, or leave it empty for none".into());
     }
     if settings.tools.as_ref().is_some_and(Vec::is_empty) {
         return Err("Leave the key at least one tool".into());
@@ -688,8 +771,8 @@ pub fn set_settings(conn: &Connection, id: i64, settings: &KeySettings) -> Resul
     let extensions = settings.extensions.as_ref().map(|list| serde_json::to_string(list).unwrap_or_default());
     let changed = conn
         .execute(
-            "UPDATE agent_keys SET tools = ?2, calls_per_minute = ?3, daily_changes = ?4, extensions = ?5 WHERE id = ?1",
-            params![id, tools, settings.calls_per_minute, settings.daily_changes, extensions],
+            "UPDATE agent_keys SET tools = ?2, calls_per_minute = ?3, daily_changes = ?4, extensions = ?5, upload_mb = ?6 WHERE id = ?1",
+            params![id, tools, settings.calls_per_minute, settings.daily_changes, extensions, settings.upload_mb],
         )
         .map_err(fail)?;
     for folder in &folders {
@@ -721,24 +804,27 @@ fn find(conn: &Connection, which: &str, value: &str, now: i64) -> Result<Option<
     let found = conn
         .query_row(
             &format!(
-                "SELECT k.id, k.name, k.level, k.approve, k.tools, k.calls_per_minute, k.daily_changes, k.extensions FROM agent_keys k JOIN users u ON u.id = k.user_id
+                "SELECT k.id, k.name, k.scope_files, k.approve, k.tools, k.calls_per_minute, k.daily_changes, k.extensions, k.scope_journal, k.scope_organise, k.scope_write, k.upload_mb
+                 FROM agent_keys k JOIN users u ON u.id = k.user_id
                  WHERE {which} AND k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > ?2) AND u.is_admin = 1"
             ),
             params![value, now],
             |row| {
+                let scopes = Scopes { files: row.get(2)?, journal: row.get(8)?, organise: row.get(9)?, write: row.get(10)? };
                 Ok((
-                    (row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, bool>(3)?),
+                    (row.get::<_, i64>(0)?, row.get::<_, String>(1)?, scopes, row.get::<_, bool>(3)?),
                     (row.get::<_, Option<String>>(4)?, row.get::<_, Option<u32>>(5)?, row.get::<_, Option<i64>>(6)?, row.get::<_, Option<String>>(7)?),
+                    row.get::<_, Option<u32>>(11)?,
                 ))
             },
         )
         .optional()
         .map_err(fail)?;
-    let Some(((id, name, level, approve), (tools, calls, changes, extensions))) = found else { return Ok(None) };
+    let Some(((id, name, scopes, approve), (tools, calls, changes, extensions), upload_mb)) = found else { return Ok(None) };
     Ok(Some(AgentKey {
         id,
         name,
-        level,
+        scopes,
         approve,
         folders: folders_of(conn, id)?,
         excluded: excluded_of(conn, id, true)?,
@@ -747,6 +833,7 @@ fn find(conn: &Connection, which: &str, value: &str, now: i64) -> Result<Option<
         calls_per_minute: calls.unwrap_or(CALLS_PER_MINUTE),
         daily_changes: changes.unwrap_or(DAILY_CHANGES),
         extensions: tools_from(extensions),
+        upload_mb,
     }))
 }
 
@@ -770,13 +857,68 @@ pub fn set_approve(conn: &Connection, id: i64, approve: bool) -> Result<bool, St
     Ok(changed > 0)
 }
 
+/// Gives or takes away what a key may do, keeping its secret so the agent using it goes on
+/// working; it applies from the agent's next request. Given the journal, a key is given its
+/// folder too; when the journal is taken away, so is that folder, unless it is the only one.
+/// Returns what it could do before, or `None` when the key is not there or was revoked.
+pub fn set_scopes(conn: &mut Connection, root: &Path, id: i64, scopes: Scopes) -> Result<Option<Scopes>, String> {
+    let scopes = scopes.checked()?;
+    let fail = |_| "Could not change the key".to_string();
+    let before: Option<Scopes> = conn
+        .query_row(
+            "SELECT scope_files, scope_journal, scope_organise, scope_write FROM agent_keys WHERE id = ?1 AND revoked_at IS NULL",
+            [id],
+            |row| Ok(Scopes { files: row.get(0)?, journal: row.get(1)?, organise: row.get(2)?, write: row.get(3)? }),
+        )
+        .optional()
+        .map_err(fail)?;
+    let Some(before) = before else { return Ok(None) };
+    let journal = match (before.journal, scopes.journal) {
+        (false, true) => Some(journal_folder(conn, root)?),
+        (true, false) => Some(crate::mcp_journal::folder_of(conn)),
+        _ => None,
+    };
+    let folders = folders_of(conn, id)?;
+    let tx = conn.transaction().map_err(fail)?;
+    tx.execute(
+        "UPDATE agent_keys SET scope_files = ?2, scope_journal = ?3, scope_organise = ?4, scope_write = ?5, level = ?6,
+                approve = CASE WHEN ?7 THEN approve ELSE 0 END WHERE id = ?1",
+        params![id, scopes.files, scopes.journal, scopes.organise, scopes.write, scopes.level(), scopes.changes()],
+    )
+    .map_err(fail)?;
+    if let Some(journal) = journal {
+        if scopes.journal && !folders.contains(&journal) {
+            tx.execute("INSERT INTO agent_key_folders(key_id, path) VALUES (?1, ?2)", params![id, journal]).map_err(fail)?;
+        } else if !scopes.journal && folders.contains(&journal) && folders.len() > 1 {
+            tx.execute("DELETE FROM agent_key_folders WHERE key_id = ?1 AND path = ?2", params![id, journal]).map_err(fail)?;
+        }
+    }
+    tx.commit().map_err(fail)?;
+    Ok(Some(before))
+}
+
+/// Adds tools to a key that was given only some (`tools` set), so a scope given later brings
+/// its tools; a key with every tool is left as it is.
+pub fn add_tools(conn: &Connection, id: i64, names: &[String]) -> Result<(), String> {
+    let fail = |_| "Could not change the key".to_string();
+    let tools: Option<String> = conn.query_row("SELECT tools FROM agent_keys WHERE id = ?1", [id], |row| row.get(0)).optional().map_err(fail)?.flatten();
+    let Some(mut tools) = tools_from(tools) else { return Ok(()) };
+    for name in names {
+        if !tools.contains(name) {
+            tools.push(name.clone());
+        }
+    }
+    conn.execute("UPDATE agent_keys SET tools = ?2 WHERE id = ?1", params![id, serde_json::to_string(&tools).unwrap_or_default()]).map_err(fail)?;
+    Ok(())
+}
+
 /// Every key, newest first. Revoked ones stay listed, so the log can be read against them.
 pub fn list(conn: &Connection) -> Result<Vec<KeyInfo>, String> {
     let fail = |_| "Could not read the keys".to_string();
     let mut statement = conn
         .prepare(
             "SELECT k.id, k.name, k.level, u.username, k.created_at, k.expires_at, k.revoked_at, k.last_used_at, k.approve,
-                    k.tools, k.calls_per_minute, k.daily_changes, k.extensions
+                    k.tools, k.calls_per_minute, k.daily_changes, k.extensions, k.scope_files, k.scope_journal, k.scope_organise, k.scope_write, k.upload_mb
              FROM agent_keys k JOIN users u ON u.id = k.user_id ORDER BY k.id DESC",
         )
         .map_err(fail)?;
@@ -786,6 +928,7 @@ pub fn list(conn: &Connection) -> Result<Vec<KeyInfo>, String> {
                 id: row.get(0)?,
                 name: row.get(1)?,
                 level: row.get(2)?,
+                scopes: Scopes { files: row.get(13)?, journal: row.get(14)?, organise: row.get(15)?, write: row.get(16)? },
                 folders: Vec::new(),
                 excluded: Vec::new(),
                 created_by: row.get(3)?,
@@ -798,6 +941,7 @@ pub fn list(conn: &Connection) -> Result<Vec<KeyInfo>, String> {
                 calls_per_minute: row.get(10)?,
                 daily_changes: row.get(11)?,
                 extensions: tools_from(row.get(12)?),
+                upload_mb: row.get(17)?,
                 read_only: Vec::new(),
             })
         })
@@ -1041,6 +1185,30 @@ mod tests {
         Fixture { base, root, conn, user }
     }
 
+    #[test]
+    fn keys_made_at_a_level_keep_their_access_as_scopes() {
+        let mut f = fixture();
+        let root = f.root.clone();
+        let user = f.user;
+        let mut made = Vec::new();
+        for level in [READ, JOURNAL, ORGANISE, WRITE] {
+            made.push((level, create(&mut f.conn, &root, user, level, level, false, &folders(&["docs"]), None, NOW).unwrap().0));
+        }
+        // As a database from before scopes: only the level, then opened again and updated.
+        for column in ["scope_files", "scope_journal", "scope_organise", "scope_write"] {
+            f.conn.execute(&format!("ALTER TABLE agent_keys DROP COLUMN {column}"), []).unwrap();
+        }
+        f.conn = db::open(&f.base.join("data/ownnas.db")).unwrap();
+        let scopes_of = |id: i64| usable(&f.conn, id, NOW).unwrap().unwrap().scopes;
+        let expect = |journal, organise, write| Scopes { files: true, journal, organise, write };
+        assert_eq!(scopes_of(made[0].1), expect(false, false, false));
+        assert_eq!(scopes_of(made[1].1), expect(true, false, false));
+        assert_eq!(scopes_of(made[2].1), expect(true, true, false), "organising keys could always keep the journal");
+        assert_eq!(scopes_of(made[3].1), expect(true, true, true));
+        let key = usable(&f.conn, made[2].1, NOW).unwrap().unwrap();
+        assert!(key.can_files() && key.can_journal() && key.can_organise() && !key.can_write());
+    }
+
     fn folders(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
     }
@@ -1092,7 +1260,7 @@ mod tests {
         let key = AgentKey {
             id: 1,
             name: "k".into(),
-            level: WRITE.into(),
+            scopes: Scopes::from_level(WRITE).unwrap(),
             approve: false,
             folders: vec!["Archive".into(), "Archive/Inbox".into(), "Work".into()],
             excluded: Vec::new(),
@@ -1101,6 +1269,7 @@ mod tests {
             calls_per_minute: CALLS_PER_MINUTE,
             daily_changes: DAILY_CHANGES,
             extensions: None,
+            upload_mb: None,
         };
         assert!(!key.may_change("Archive/old.txt"));
         assert!(!key.may_change("Archive"));

@@ -37,9 +37,46 @@ const dateTime = (seconds) => new Date(seconds * 1000).toLocaleString([], { day:
 const endpoint = () => `${location.origin}/mcp`;
 
 // What the form holds survives a refresh of the list.
-const draft = { name: "", scope: "folders", folders: [], expires: "", level: "read", approve: true };
+const freshScopes = () => ({ files: true, journal: false, organise: false, write: false });
+const draft = { name: "", scope: "folders", folders: [], expires: "", scopes: freshScopes(), approve: true };
 const STATUSES = { pending: "Waiting for you", done: "Made", declined: "Declined", failed: "Failed", undone: "Undone" };
-const LEVELS = { read: "Read only", journal: "Read and keep the journal", organise: "Read and organise", write: "Read, organise and write" };
+// What each scope lets a key do, for the checkboxes on making and changing a key.
+const SCOPES = [
+  ["files", "Files", "list, search, read and look at files in the folders chosen"],
+  ["journal", "Journal", "read and add to the user's journal (the Journal folder): a daily log of what was done, and topic pages about projects, learning and analyses. The key is given the Journal folder, which is made if it is not there, and every entry can be undone here."],
+  ["organise", "Organise", "also tag, make folders, rename, move, move to the Trash, and arrange albums. Needs Files. Nothing is deleted for good, and protected files are left alone. Every change can be undone here."],
+  ["write", "Write", "also make text files, change passages, add rows to tables, and copy. Needs Files and Organise. What a file held is kept in its history first, so this can be undone too."],
+];
+
+/// "Files, Journal" for a key's scopes.
+function scopesText(key) {
+  const scopes = key.scopes || {};
+  const names = SCOPES.filter(([name]) => scopes[name]).map(([, label]) => label);
+  return names.length ? names.join(", ") : key.level;
+}
+
+const makesChanges = (scopes) => scopes.journal || scopes.organise || scopes.write;
+
+/// Checkboxes for a key's scopes, kept consistent: Write ticks Organise, and both tick Files;
+/// unticking Files or Organise unticks what needs it. `onChange` is told after each change.
+function scopeBoxes(scopes, onChange) {
+  const boxes = {};
+  const rows = SCOPES.map(([name, label, about]) => {
+    const box = el("input", { type: "checkbox", value: name, checked: !!scopes[name] });
+    boxes[name] = box;
+    box.addEventListener("change", () => {
+      scopes[name] = box.checked;
+      if (name === "write" && box.checked) scopes.organise = true;
+      if ((name === "organise" || name === "write") && box.checked) scopes.files = true;
+      if (name === "organise" && !box.checked) scopes.write = false;
+      if (name === "files" && !box.checked) { scopes.organise = false; scopes.write = false; }
+      for (const [other] of SCOPES) boxes[other].checked = !!scopes[other];
+      onChange(name);
+    });
+    return el("label", { class: "agent-scope-choice" }, box, el("span", {}, el("strong", {}, label), el("span", { class: "muted" }, ` — ${about}`)));
+  });
+  return rows;
+}
 
 async function copy(text, done) {
   try {
@@ -81,6 +118,7 @@ function createForm() {
   const foldersBlock = el("div", { class: "agent-scope-folders" }, chosen, add);
 
   const paint = () => {
+    foldersSet.hidden = !draft.scopes.files;
     foldersBlock.hidden = draft.scope !== "folders";
     wholeNote.hidden = draft.scope !== "whole";
     chosen.replaceChildren(...draft.folders.map((folder) => el("span", { class: "tag-chip agent-chip" },
@@ -110,54 +148,51 @@ function createForm() {
   approveBox.addEventListener("change", () => { draft.approve = approveBox.checked; });
   const approveRow = el("label", { class: "agent-scope-choice" }, approveBox,
     el("span", {}, "Ask me before each change", el("span", { class: "muted" }, " — changes wait here until you approve them")));
-  approveRow.hidden = draft.level === "read";
-  const levelChoice = (value, label, about) => {
-    const input = el("input", { type: "radio", name: "agent-level", value, checked: draft.level === value });
-    input.addEventListener("change", () => {
-      draft.level = value;
-      approveRow.hidden = value === "read";
-      // The journal is kept without asking each time (every entry can be undone); tick to ask.
-      if (value === "journal") {
-        draft.approve = false;
-        approveBox.checked = false;
-      }
-    });
-    return el("label", { class: "agent-scope-choice" }, input, el("span", {}, label, el("span", { class: "muted" }, ` — ${about}`)));
-  };
+  approveRow.hidden = !makesChanges(draft.scopes);
+  const scopeRows = scopeBoxes(draft.scopes, (name) => {
+    approveRow.hidden = !makesChanges(draft.scopes);
+    // The journal is kept without asking each time (every entry can be undone); tick to ask.
+    if (name === "journal" && draft.scopes.journal && !draft.scopes.organise) {
+      draft.approve = false;
+      approveBox.checked = false;
+    }
+    paint();
+  });
+  const foldersSet = el("fieldset", { class: "agent-scope" },
+    el("legend", {}, "Which folders"),
+    scopeChoice("folders", "Only these folders"),
+    scopeChoice("whole", "Whole library"),
+    foldersBlock,
+    wholeNote);
 
   const submit = el("button", { type: "submit", class: "primary" }, "Create key");
   const form = el("form", { class: "backup-card agent-form" },
     el("label", { class: "agent-field" }, el("span", {}, "Name"), name),
     el("fieldset", { class: "agent-scope" },
-      el("legend", {}, "Which folders"),
-      scopeChoice("folders", "Only these folders"),
-      scopeChoice("whole", "Whole library"),
-      foldersBlock,
-      wholeNote),
-    el("fieldset", { class: "agent-scope" },
-      el("legend", {}, "What it can do"),
-      levelChoice("read", "Read", "list, search, read and look at files"),
-      levelChoice("journal", "Read and keep the journal", "also add to the user's journal (the Journal folder): a daily log of what was done, and topic pages about projects, learning and analyses. Nothing else is changed. The key is given the Journal folder, which is made if it is not there, and every entry can be undone here."),
-      levelChoice("organise", "Read and organise", "also tag, make folders, rename, move, move to the Trash, and arrange albums. Nothing is deleted for good, and protected files are left alone. Every change can be undone here."),
-      levelChoice("write", "Read, organise and write", "also make text files, change passages, add rows to tables, and copy. What a file held is kept in its history first, so this can be undone too."),
+      el("legend", {}, "What it can use"),
+      scopeRows,
+      el("p", { class: "muted" }, "You can change these later with What it can do… on the key."),
       approveRow),
+    foldersSet,
     el("label", { class: "agent-field" }, el("span", {}, "Expires"), expires),
     el("div", { class: "agent-actions" }, submit));
 
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    const folders = draft.scope === "whole" ? [WHOLE_LIBRARY] : draft.folders;
+    const scopes = { ...draft.scopes };
+    const folders = !scopes.files ? [] : draft.scope === "whole" ? [WHOLE_LIBRARY] : draft.folders;
     if (!draft.name.trim()) return ctx.toast("Give the key a name", true);
-    if (!folders.length && draft.level !== "journal") return ctx.toast("Add at least one folder, or choose the whole library", true);
-    const verb = { read: "read", journal: "read", organise: "read and organise", write: "read, organise and change" }[draft.level];
-    if (draft.scope === "whole" && !(await ctx.askConfirm(`This key will be able to ${verb} every file in the library, apart from hidden files and the Trash. Create it?`, "Create key"))) return;
+    if (!scopes.files && !scopes.journal) return ctx.toast("Tick Files, Journal, or both", true);
+    if (scopes.files && !folders.length) return ctx.toast("Add at least one folder, or choose the whole library", true);
+    const verb = scopes.write ? "read, organise and change" : scopes.organise ? "read and organise" : "read";
+    if (scopes.files && draft.scope === "whole" && !(await ctx.askConfirm(`This key will be able to ${verb} every file in the library, apart from hidden files and the Trash. Create it?`, "Create key"))) return;
     submit.disabled = true;
     try {
-      const body = { name: draft.name.trim(), level: draft.level, approve: draft.level !== "read" && draft.approve, folders };
+      const body = { name: draft.name.trim(), scopes, approve: makesChanges(scopes) && draft.approve, folders };
       if (draft.expires) body.expiresAt = Math.floor(Date.now() / 1000) + Number(draft.expires) * DAY;
       const made = await ctx.api("/api/agent-keys", { method: "POST", json: body });
       const label = body.name;
-      Object.assign(draft, { name: "", scope: "folders", folders: [], expires: "", level: "read", approve: true });
+      Object.assign(draft, { name: "", scope: "folders", folders: [], expires: "", scopes: freshScopes(), approve: true });
       await render();
       section.querySelector("[data-agent-secret]").append(secretCard(label, made.token));
     } catch (err) {
@@ -236,8 +271,15 @@ async function settingsDialog(key) {
     ctx.toast(err.message, true);
     return;
   }
-  const levels = key.level === "write" ? ["read", "journal", "organise", "write"] : key.level === "organise" ? ["read", "journal", "organise"] : key.level === "journal" ? ["read", "journal"] : ["read"];
-  const titles = { read: "Reading", journal: "Journal", organise: "Organising", write: "Writing" };
+  const scopes = key.scopes || {};
+  const levels = [
+    scopes.files && "read",
+    (scopes.files || scopes.journal) && "journalRead",
+    scopes.journal && "journal",
+    scopes.organise && "organise",
+    scopes.write && "write",
+  ].filter(Boolean);
+  const titles = { read: "Files", journalRead: "Reading the journal", journal: "Adding to the journal", organise: "Organising", write: "Writing" };
   const boxes = [];
   const groups = levels.map((level) => el("fieldset", { class: "agent-scope agent-tools" },
     el("legend", {}, titles[level]),
@@ -246,7 +288,7 @@ async function settingsDialog(key) {
       boxes.push(box);
       return el("label", { class: "agent-scope-choice" }, box, el("span", {}, tool.title, el("code", { class: "muted" }, ` ${tool.name}`)));
     })));
-  const readOnly = key.level === "read" ? [] : key.folders.map((folder) => {
+  const readOnly = !makesChanges(scopes) ? [] : key.folders.map((folder) => {
     const box = el("input", { type: "checkbox", value: folder, checked: (key.readOnly || []).includes(folder) });
     return { box, node: el("label", { class: "agent-scope-choice" }, box, el("span", {}, "Only read ", el("strong", {}, folderLabel(folder)))) };
   });
@@ -254,6 +296,7 @@ async function settingsDialog(key) {
   const number = (value, fallback) => el("input", { type: "number", min: "0", step: "1", value: value ?? "", placeholder: String(fallback) });
   const calls = number(key.callsPerMinute, catalog.defaults.callsPerMinute);
   const changes = number(key.dailyChanges, catalog.defaults.dailyChanges);
+  const upload = el("input", { type: "number", min: "1", step: "1", value: key.uploadMb ?? "", placeholder: "No limit" });
   const save = el("button", { type: "button", class: "primary" }, "Save");
   const dialog = el("dialog", { class: "workspace-editor agent-settings" },
     el("h3", {}, `Limits & tools: ${key.name}`),
@@ -265,7 +308,9 @@ async function settingsDialog(key) {
     el("label", { class: "agent-field" }, el("span", {}, "Only these file extensions"), extensions),
     el("p", { class: "muted" }, "Such as md, txt, pdf. It then sees and changes only files ending in them (folders can still be browsed), makes only such files, and leaves alone folders holding other kinds. Empty: every file."),
     el("label", { class: "agent-field" }, el("span", {}, "Requests a minute"), calls),
-    key.level === "read" ? null : el("label", { class: "agent-field" }, el("span", {}, "Changes a day before it asks"), changes),
+    !makesChanges(scopes) ? null : el("label", { class: "agent-field" }, el("span", {}, "Changes a day before it asks"), changes),
+    !scopes.write ? null : el("label", { class: "agent-field" }, el("span", {}, "Largest upload (MB)"), upload),
+    !scopes.write ? null : el("p", { class: "muted" }, "The biggest file it may upload in one go. Empty: no limit. The file travels inside the agent's request, so very large ones can be slow."),
     el("div", { class: "dialog-actions" }, el("span", { class: "spacer" }), el("button", { type: "button", onclick: () => dialog.close() }, "Cancel"), save));
   dialog.addEventListener("close", () => dialog.remove());
   save.addEventListener("click", async () => {
@@ -276,6 +321,7 @@ async function settingsDialog(key) {
       tools: chosen.length === boxes.length ? null : chosen,
       callsPerMinute: calls.value === "" ? null : Number(calls.value),
       dailyChanges: changes.value === "" ? null : Number(changes.value),
+      uploadMb: upload.value === "" ? null : Number(upload.value),
       readOnly: readOnly.filter((item) => item.box.checked).map((item) => item.box.value),
       extensions: extensions.value.split(/[\s,;]+/).map((ext) => ext.trim()).filter(Boolean),
     };
@@ -284,6 +330,37 @@ async function settingsDialog(key) {
       await ctx.api("/api/agent-keys/settings", { method: "POST", json: body });
       dialog.close();
       ctx.toast("Saved. It applies from the agent's next request.");
+      await render({ open: key.id });
+    } catch (err) {
+      ctx.toast(err.message, true);
+    } finally {
+      save.disabled = false;
+    }
+  });
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
+/// What a key may use (Files, Journal, Organise, Write), given or taken away without a new
+/// secret, so the agent using it goes on working.
+function scopesDialog(key) {
+  const scopes = { files: false, journal: false, organise: false, write: false, ...(key.scopes || {}) };
+  const save = el("button", { type: "button", class: "primary" }, "Save");
+  const rows = scopeBoxes(scopes, () => {});
+  const dialog = el("dialog", { class: "workspace-editor agent-settings" },
+    el("h3", {}, `What it can do: ${key.name}`),
+    el("p", { class: "muted" }, "Tick what this key may use, untick what to take away. The key itself stays the same, so the agent keeps working; it applies from its next request."),
+    el("fieldset", { class: "agent-scope" }, el("legend", {}, "What it can use"), rows),
+    el("div", { class: "dialog-actions" }, el("span", { class: "spacer" }), el("button", { type: "button", onclick: () => dialog.close() }, "Cancel"), save));
+  dialog.addEventListener("close", () => dialog.remove());
+  save.addEventListener("click", async () => {
+    if (!scopes.files && !scopes.journal) return ctx.toast("Tick Files, Journal, or both", true);
+    save.disabled = true;
+    try {
+      await ctx.api("/api/agent-keys/scopes", { method: "POST", json: { id: key.id, ...scopes } });
+      dialog.close();
+      ctx.toast("Saved. It applies from the agent's next request.");
+      if (ctx.onAgentAccessChange) ctx.onAgentAccessChange();
       await render({ open: key.id });
     } catch (err) {
       ctx.toast(err.message, true);
@@ -416,7 +493,7 @@ function keyCard(key, now, waiting, open, probing) {
       ctx.toast(err.message, true);
     }
   });
-  const organises = key.level === "organise" || key.level === "write" || key.level === "journal";
+  const organises = makesChanges(key.scopes || {});
   const usageHost = el("div", { class: "agent-log", hidden: true });
   const showUsage = el("button", { type: "button", onclick: async () => {
     if (!usageHost.hidden) {
@@ -467,10 +544,11 @@ function keyCard(key, now, waiting, open, probing) {
     el("p", { class: "backup-headline agent-key-name" }, key.name),
     el("div", { class: "agent-folders" }, scope),
     excluded,
-    el("p", { class: "muted" }, `${LEVELS[key.level] || key.level}${organises ? (key.approve ? ", asks first" : ", without asking") : ""}${key.tools ? ` · ${key.tools.length} chosen tools` : ""} · ${keyStatus(key, now)} · Made by ${key.createdBy} on ${date(key.createdAt)} · ${key.lastUsedAt ? `Last used ${dateTime(key.lastUsedAt)}` : "Never used"}`),
+    el("p", { class: "muted" }, `${scopesText(key)}${organises ? (key.approve ? ", asks first" : ", without asking") : ""}${key.tools ? ` · ${key.tools.length} chosen tools` : ""} · ${keyStatus(key, now)} · Made by ${key.createdBy} on ${date(key.createdAt)} · ${key.lastUsedAt ? `Last used ${dateTime(key.lastUsedAt)}` : "Never used"}`),
     probing ? el("p", { class: "backup-card agent-waiting agent-probing", role: "status" }, `Refused ${probing.refused} times in the last hour: it may be trying to reach files it wasn't given. Look at its Activity, and revoke it if that's not expected.`) : null,
     key.extensions ? el("p", { class: "muted" }, `Only ${key.extensions.map((ext) => `.${ext}`).join(", ")} files`) : null,
     el("div", { class: "agent-actions" }, showLog, showUsage, showChanges, approval,
+      active && el("button", { type: "button", onclick: () => scopesDialog(key) }, "What it can do…"),
       active && el("button", { type: "button", onclick: () => scopeDialog(key) }, "Folders & files…"),
       active && el("button", { type: "button", onclick: () => settingsDialog(key) }, "Limits & tools…"), revoke),
     logHost,
@@ -595,7 +673,7 @@ export async function accessDialog(paths, title) {
       const details = reaches.length > 1 ? el("details", { class: "agent-access-details" }, el("summary", {}, "Each item"),
         el("ul", {}, reaches.map((entry) => el("li", {}, el("code", {}, folderLabel(entry.path)), " ", reachText(entry.reach))))) : null;
       return el("div", { class: "agent-access-key" },
-        el("label", { class: "agent-scope-choice" }, box, el("span", {}, el("strong", {}, key.name), el("span", { class: "muted" }, ` · ${LEVELS[key.level] || key.level}`))),
+        el("label", { class: "agent-scope-choice" }, box, el("span", {}, el("strong", {}, key.name), el("span", { class: "muted" }, ` · ${scopesText(key)}`))),
         el("span", { class: `agent-access-state agent-access-${tone}` }, status),
         details);
     }));
@@ -696,11 +774,11 @@ export async function shareDialog(paths, title) {
       const remove = el("button", { type: "button", class: "agent-share-remove" }, "Remove");
       remove.addEventListener("click", () => removeAccess(key, reaches, remove));
       return el("div", { class: "agent-access-key" },
-        el("span", {}, el("strong", {}, key.name), el("span", { class: "muted" }, ` · ${LEVELS[key.level] || key.level}`), el("br"), el("span", { class: "muted agent-share-how" }, how)),
+        el("span", {}, el("strong", {}, key.name), el("span", { class: "muted" }, ` · ${scopesText(key)}`), el("br"), el("span", { class: "muted agent-share-how" }, how)),
         remove);
     }) : [el("p", { class: "muted" }, `No AI agent can reach ${count} yet.`)]));
     const others = keys.filter((key) => !withAccess.some((entry) => entry.key.id === key.id && entry.reaches.length === items.length));
-    existing.replaceChildren(...others.map((key) => el("option", { value: String(key.id) }, `${key.name} · ${LEVELS[key.level] || key.level}`)));
+    existing.replaceChildren(...others.map((key) => el("option", { value: String(key.id) }, `${key.name} · ${scopesText(key)}`)));
     existingRow.hidden = !others.length;
   };
 
