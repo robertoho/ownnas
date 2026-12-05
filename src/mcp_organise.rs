@@ -276,7 +276,9 @@ async fn writable(state: &Arc<AppState>, key: &AgentKey, name: &str, args: &Args
     if crate::mcp_journal::is_write(name) {
         places.push((crate::mcp_journal::folder(state), None));
     }
-    let (root, key) = (state.root.clone(), key.clone());
+    // The journal's tools reach the journal as a scope of its own (`mcp_journal::key_for`).
+    let key = if crate::mcp_journal::is_write(name) { crate::mcp_journal::key_for(state, key) } else { key.clone() };
+    let root = state.root.clone();
     blocking(move || {
         for (path, inside) in places {
             let found = agent_keys::check(&root, &key.scope(), path.trim().trim_start_matches('/')).ok_or(Stop::Refused)?;

@@ -399,7 +399,7 @@ pub fn router(state: std::sync::Arc<AppState>) -> Router {
         .route("/oauth/token", post(oauth_token).options(oauth_preflight))
         .route("/api/oauth/client", get(oauth_client_info))
         .route("/api/oauth/approve", post(oauth_approve))
-        .route("/mcp", post(crate::mcp::handle).get(crate::mcp::not_offered).delete(crate::mcp::not_offered).layer(DefaultBodyLimit::disable()))
+        .route("/mcp", post(crate::mcp::handle).get(crate::mcp::events).delete(crate::mcp::not_offered).layer(DefaultBodyLimit::disable()))
         // Big files for agents, by a link a tool gave them (`mcp_links`).
         .route("/mcp/upload/{token}", put(crate::mcp_links::receive).post(crate::mcp_links::receive).layer(DefaultBodyLimit::disable()))
         .route("/mcp/download/{token}", get(crate::mcp_links::send))
@@ -11410,6 +11410,8 @@ async fn set_agent_key_rule(
         Some(ids) => ids.iter().map(i64::to_string).collect::<Vec<_>>().join(", "),
         None => "every key".to_string(),
     };
+    // The journal's tools come with reaching its folder, which a rule can change.
+    crate::mcp::tools_changed(None);
     record(&state, &user, "agent-key-rule", &format!("{} for {whom}: {}", body.rule, body.paths.join(", ")));
     Ok(Json(json!({ "ok": true, "notes": notes })))
 }
@@ -11456,6 +11458,7 @@ async fn set_agent_key_folders(
         return Err(ApiError::new(StatusCode::NOT_FOUND, "That key is no longer there"));
     }
     let shown: Vec<&str> = body.folders.iter().map(|folder| if folder.trim().trim_matches('/').is_empty() { "/" } else { folder.trim() }).collect();
+    crate::mcp::tools_changed(Some(body.id));
     record(&state, &user, "agent-key-folders", &format!("{}: {}", body.id, shown.join(", ")));
     Ok(Json(json!({ "ok": true })))
 }
@@ -11485,6 +11488,7 @@ async fn set_agent_key_settings(
     if !changed {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "That key is no longer there"));
     }
+    crate::mcp::tools_changed(Some(body.id));
     record(&state, &user, "agent-key-settings", &body.id.to_string());
     Ok(Json(json!({ "ok": true })))
 }
@@ -11536,6 +11540,7 @@ async fn set_agent_key_scopes(
         .into_iter()
         .filter_map(|(given, name)| given.then_some(name))
         .collect();
+    crate::mcp::tools_changed(Some(body.id));
     record(&state, &user, "agent-key-scopes", &format!("{}: {}", body.id, named.join(", ")));
     Ok(Json(json!({ "ok": true })))
 }
@@ -11725,6 +11730,7 @@ async fn revoke_agent_key(
     let revoked = crate::agent_keys::revoke(&conn, body.id, chrono::Utc::now().timestamp()).map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err))?;
     drop(conn);
     if revoked {
+        crate::mcp::tools_changed(Some(body.id));
         record(&state, &user, "agent-key-revoke", &body.id.to_string());
     }
     Ok(Json(json!({ "ok": true, "revoked": revoked })))
@@ -12787,6 +12793,68 @@ mod tests {
         let files_key = listed["keys"].as_array().unwrap().iter().find(|key| key["id"] == files_id).unwrap().clone();
         assert_eq!(files_key["scopes"], json!({ "files": true, "journal": true, "organise": true, "write": true }), "writing comes with organising");
         assert_eq!(files_key["level"], "write");
+    }
+
+    #[tokio::test]
+    async fn the_journal_is_a_scope_of_its_own_and_agents_hear_of_changes() {
+        let (root, data) = scratch();
+        let state = Arc::new(new_state(root.clone(), data, false, false, false, false, crate::update::UpdateConfig::default()).unwrap());
+        std::fs::create_dir_all(root.join("Bots")).unwrap();
+        // A key from before scopes, at the organise level, for one folder: it has the journal,
+        // but not the journal's folder among its folders.
+        let (id, token) = {
+            let mut conn = state.db.lock().unwrap();
+            db::create_user(&conn, "ada", "longenough").unwrap();
+            let ada: i64 = conn.query_row("SELECT id FROM users WHERE username = 'ada'", [], |row| row.get(0)).unwrap();
+            let made = crate::agent_keys::create(&mut conn, &root, ada, "bot", "organise", false, &["Bots".to_string()], None, chrono::Utc::now().timestamp()).unwrap();
+            conn.execute("DELETE FROM agent_key_folders WHERE key_id = ?1 AND path = 'Journal'", [made.0]).unwrap();
+            std::fs::remove_dir_all(root.join("Journal")).unwrap();
+            made
+        };
+        let app = router(state.clone());
+        let post = |body: serde_json::Value, origin: Option<&'static str>| {
+            let mut request = Request::builder().method("POST").uri("/mcp").header("authorization", format!("Bearer {token}")).header("content-type", "application/json");
+            if let Some(origin) = origin {
+                request = request.header("origin", origin);
+            }
+            app.clone().oneshot(request.body(Body::from(body.to_string())).unwrap())
+        };
+        let reply = |method: &'static str, params: serde_json::Value| {
+            let response = post(json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }), None);
+            async move { serde_json::from_slice::<serde_json::Value>(&body_bytes(response.await.unwrap()).await).unwrap()["result"].clone() }
+        };
+
+        let started = reply("initialize", json!({ "protocolVersion": "2025-06-18" })).await;
+        assert_eq!(started["capabilities"]["tools"]["listChanged"], true);
+        // A notification is accepted, even with an Origin the server does not know: the key decides.
+        let notified = post(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }), Some("https://proxy.example")).await.unwrap();
+        assert_eq!(notified.status(), StatusCode::ACCEPTED);
+        let without_key = app.clone().oneshot(Request::builder().method("POST").uri("/mcp").header("origin", "https://evil.example").header("content-type", "application/json")
+            .body(Body::from(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }).to_string())).unwrap()).await.unwrap();
+        assert_eq!(without_key.status(), StatusCode::FORBIDDEN, "a web page without a key is still turned away");
+
+        let tools = reply("tools/list", json!({})).await;
+        let names: Vec<&str> = tools["tools"].as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap()).collect();
+        assert!(names.contains(&"journal_log") && names.contains(&"journal_remember"), "{names:?}");
+        let logged = reply("tools/call", json!({ "name": "journal_log", "arguments": { "text": "A short test entry." } })).await;
+        assert_eq!(logged["isError"], false, "{logged}");
+        assert!(root.join("Journal").is_dir(), "made on first use");
+        let read = reply("tools/call", json!({ "name": "read_text", "arguments": { "path": "Journal" } })).await;
+        assert_eq!(read["isError"], true, "the journal is not one of its folders for the file tools");
+
+        // An agent listening on the event stream hears when its key's tools change.
+        let listen = Request::builder().method("GET").uri("/mcp").header("authorization", format!("Bearer {token}")).header("accept", "text/event-stream").body(Body::empty()).unwrap();
+        let stream = app.clone().oneshot(listen).await.unwrap();
+        assert_eq!(stream.status(), StatusCode::OK);
+        assert!(stream.headers()[header::CONTENT_TYPE].to_str().unwrap().starts_with("text/event-stream"));
+        let mut frames = stream.into_body().into_data_stream();
+        crate::mcp::tools_changed(Some(id + 1000));
+        crate::mcp::tools_changed(Some(id));
+        let frame = tokio::time::timeout(Duration::from_secs(5), futures_util::StreamExt::next(&mut frames)).await.unwrap().unwrap().unwrap();
+        let text = String::from_utf8_lossy(&frame).to_string();
+        assert!(text.contains("notifications/tools/list_changed"), "{text}");
+        let plain = app.clone().oneshot(Request::builder().method("GET").uri("/mcp").header("authorization", format!("Bearer {token}")).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(plain.status(), StatusCode::METHOD_NOT_ALLOWED, "only an event stream is offered on GET");
     }
 
     #[tokio::test]

@@ -47,9 +47,27 @@ pub fn folder_of(conn: &rusqlite::Connection) -> String {
         .unwrap_or_else(|| DEFAULT_FOLDER.to_string())
 }
 
+/// The key as the journal's tools use it. Given the journal, it reaches the journal's folder
+/// whatever its own folders are: the journal is a scope of its own, not one of its folders. It
+/// keeps its exclusions, and the journal's folder stays read-only if it was made so for the
+/// key. Without the journal, it reads the journal only where its folders reach it.
+pub fn key_for(state: &AppState, key: &AgentKey) -> AgentKey {
+    if !key.can_journal() {
+        return key.clone();
+    }
+    let journal = folder(state);
+    let read_only = key.read_only.iter().filter(|folder| agent_keys::within(folder, &journal)).cloned().collect();
+    AgentKey { folders: vec![journal], read_only, extensions: None, ..key.clone() }
+}
+
 /// Whether the key can reach the journal: only then are its tools offered.
 pub fn reaches(state: &AppState, key: &AgentKey) -> bool {
-    agent_keys::check(&state.root, &key.scope(), &folder(state)).is_some_and(|found| found.full.is_dir())
+    // Given the journal, a key has its tools even before the folder is made (on first use).
+    let journal = folder(state);
+    if key.can_journal() && !state.root.join(&journal).exists() {
+        return true;
+    }
+    agent_keys::check(&state.root, &key_for(state, key).scope(), &journal).is_some_and(|found| found.full.is_dir())
 }
 
 /// What an agent is told about the journal when it connects.
@@ -155,7 +173,11 @@ fn first_line(text: &str, most: usize) -> String {
 
 /// The journal folder, as the key may use it.
 async fn place(state: &Arc<AppState>, key: &AgentKey) -> Result<agent_keys::Allowed, Stop> {
-    let found = allowed(state, key, &folder(state)).await.map_err(|_| Stop::Failed("This key cannot reach the journal folder. The user can give it that folder in OwnNAS, Settings → Agents.".to_string()))?;
+    if key.can_journal() {
+        let conn = state.db.lock().unwrap_or_else(|err| err.into_inner());
+        agent_keys::journal_folder(&conn, &state.root).map_err(Stop::Failed)?;
+    }
+    let found = allowed(state, key, &folder(state)).await.map_err(|_| Stop::Failed("This key cannot reach the journal. The user can give it Journal in OwnNAS, Settings → Agents.".to_string()))?;
     if !found.full.is_dir() {
         return failed("The journal folder is not there.");
     }
@@ -399,6 +421,7 @@ pub(crate) async fn call(state: &Arc<AppState>, key: &AgentKey, name: &str, args
     if !is_read(name) {
         return None;
     }
+    let key = &key_for(state, key);
     Some(match name {
         "journal_recall" => recall(state, key, &args.text("query"), args.number("limit").unwrap_or(10), args.raw().get("log").and_then(Value::as_bool).unwrap_or(true)).await,
         "journal_topics" => topics(state, key, &args.text("kind")).await,
@@ -540,6 +563,7 @@ fn searchable(text: &str) -> String {
 // ---- Writing (through `mcp_organise::call`, as every change) ----
 
 pub(crate) async fn run(state: &Arc<AppState>, key: &AgentKey, name: &str, args: &Args<'_>) -> Result<Done, Stop> {
+    let key = &key_for(state, key);
     let text = args.text("text");
     if text.trim().is_empty() {
         return failed("Give the text to write.");

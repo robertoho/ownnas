@@ -2,6 +2,24 @@
 
 What changed in each version of the OwnNAS server. The apps say what is new in their own stores.
 
+## 0.9.22
+
+AI agents (MCP):
+
+- **The journal is a scope of its own.** A key with Journal ticked gets `journal_log`,
+  `journal_remember` and the journal's reading tools whatever folders it was given, and the
+  journal folder is made on first use. Before, a key limited to other folders (such as one
+  organising key for `Bots`) had Journal but not its tools. The file tools still reach the
+  journal folder only when it is one of the key's folders.
+- **Requests with a key are not turned away for their `Origin`.** `notifications/initialized`
+  and other requests from clients that send an `Origin` header, or come through a proxy that
+  changes the `Host`, could get 403. A browser never adds a key by itself, so only requests
+  without one are checked.
+- **Tools that change are announced.** The server says `"tools": { "listChanged": true }` and
+  offers an event stream on `GET /mcp` (MCP Streamable HTTP), where an agent hears
+  `notifications/tools/list_changed` when its key's checkboxes, tools or folders change, or an
+  allow or exclude rule is set. The stream ends when the key is revoked.
+
 ## 0.9.21
 
 AI agents (MCP):

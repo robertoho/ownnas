@@ -387,7 +387,7 @@ pub fn create(conn: &mut Connection, root: &Path, user_id: i64, name: &str, leve
 }
 
 /// The journal's folder, made when it is not there yet, for a key given the journal.
-fn journal_folder(conn: &Connection, root: &Path) -> Result<String, String> {
+pub fn journal_folder(conn: &Connection, root: &Path) -> Result<String, String> {
     let journal = crate::mcp_journal::folder_of(conn);
     let bad = || "The journal folder's name cannot be used".to_string();
     if journal.split('/').any(|part| part.is_empty() || part == "." || part == ".." || part.starts_with('.')) || journal.contains('\\') {
