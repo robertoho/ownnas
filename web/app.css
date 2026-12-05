@@ -4995,6 +4995,19 @@ body.is-remotes .app > .explorer-status-bar { display: none; }
 .folder-note-dialog form { display: grid; gap: 0.55rem; }
 .folder-note-dialog textarea { width: 100%; box-sizing: border-box; resize: vertical; min-height: 5.5rem; font: inherit; padding: 0.5rem; background: var(--input-bg); color: var(--text); border: 1px solid var(--line); border-radius: 6px; }
 .folder-note-help, .folder-note-inherited { margin: 0; font-size: 0.82rem; }
+.md-table-wrap { overflow-x: auto; }
+.md-table { border-collapse: collapse; font-size: 0.92em; width: max-content; max-width: 100%; }
+.md-table th, .md-table td { border: 1px solid var(--line); padding: 0.3rem 0.6rem; text-align: left; vertical-align: top; }
+.md-table th { background: var(--bg-2); font-weight: 600; }
+.folder-note-rules { display: grid; gap: 0.35rem; }
+.folder-note-rules-shown { margin-top: 0.4rem; font-size: 0.88rem; }
+.folder-note-rules-shown summary { cursor: pointer; color: var(--muted); }
+.folder-note-rules-shown ul { margin: 0.35rem 0 0; padding-left: 1.2rem; display: grid; gap: 0.3rem; }
+.folder-readme { margin-top: 0.6rem; border-top: 1px solid var(--line); padding-top: 0.5rem; }
+.folder-readme .folder-readme-body { background: transparent; border: 0; border-radius: 0; padding: 0; max-height: 16rem; overflow: hidden; }
+.folder-readme.is-open .folder-readme-body { max-height: none; }
+.folder-readme.is-folded:not(.is-open) .folder-readme-body { -webkit-mask-image: linear-gradient(#000 75%, transparent); mask-image: linear-gradient(#000 75%, transparent); }
+.folder-readme-more { margin-top: 0.3rem; font-size: 0.82rem; }
 .folder-note-tools { display: flex; flex-wrap: wrap; gap: 0.5rem 1rem; align-items: center; }
 .folder-note-leave { display: flex; gap: 0.4rem; align-items: baseline; font-size: 0.88rem; }
 .search-hit-description { font-size: 0.78rem; color: var(--text); opacity: 0.85; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }

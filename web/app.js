@@ -1290,6 +1290,7 @@ const MENU_ICONS = {
   folderWith: `${ICON_FOLDER} M8 8v5 M5.5 10.5H10.5`,
   newfile: `${ICON_FILE} M8 8v4 M6 10h4`,
   describeFolder: "M3 4.5h10 M3 8h10 M3 11.5h6",
+  addReadme: "M4 2.5h5.5l2.5 2.5v8.5H4z M6 8h4 M6 10.5h4",
   folderAppearance: "M8 2a6 6 0 1 0 0 12c1 0 1.5-.6 1.5-1.4 0-.9-.8-1.1-.8-2 0-.8.7-1.3 1.6-1.3H12a2.5 2.5 0 0 0 2.5-2.5C14.5 4.3 11.6 2 8 2z M5 7.5h.01 M7 4.75h.01 M10 5h.01",
   protect: ICON_LOCK,
   protectMenu: ICON_LOCK,
@@ -1755,6 +1756,7 @@ function openSelectionMenu(x, y, pasteInto) {
     }
     if (write && customizableFolder({ path: state.path, dir: true, kind: 'folder' })) buttons.push('<button type="button" data-menu="folderAppearance">Customize folder…</button>');
     if (write && customizableFolder({ path: state.path, dir: true, kind: 'folder' })) buttons.push('<button type="button" data-menu="describeFolder">Describe this folder…</button>');
+    if (write && !inTrash && !folderReadme()) buttons.push('<button type="button" data-menu="addReadme" title="A README.md page shown at the top of the folder, for people and AI agents">Add a README</button>');
     if (state.me && state.me.admin && state.workspaceCount && state.path && !inTrash) buttons.push(`<button type="button" data-menu="showFolderInWorkspace">Show this folder in workspace…</button>`);
     if (write && !inTrash) buttons.push(`<button type="button" data-menu="sortFolder" title="Into sub-folders by date, kind, extension…">Sort into folders…</button>`);
     buttons.push(`<button type="button" data-menu="downloadZip">Download folder zip</button>`);
@@ -4428,6 +4430,23 @@ function renderMarkdown(source, base = "") {
     if (/^\s*$/.test(line)) {
       closeList();
       i += 1;
+      continue;
+    }
+    // A table: a row of cells between |, then a line of dashes (with : for alignment).
+    const separator = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/;
+    if (line.includes("|") && i + 1 < lines.length && separator.test(lines[i + 1]) && lines[i + 1].includes("-")) {
+      closeList();
+      const cells = (row) => row.trim().replace(/^\|/, "").replace(/(?<!\\)\|$/, "").split(/(?<!\\)\|/).map((cell) => cell.trim().replace(/\\\|/g, "|"));
+      const aligns = cells(lines[i + 1]).map((cell) => (cell.startsWith(":") && cell.endsWith(":") ? "center" : cell.endsWith(":") ? "right" : cell.startsWith(":") ? "left" : ""));
+      const cell = (tag, text, index) => `<${tag}${aligns[index] ? ` style="text-align:${aligns[index]}"` : ""}>${inlineMd(text)}</${tag}>`;
+      const head = cells(line).map((text, index) => cell("th", text, index)).join("");
+      const rows = [];
+      i += 2;
+      while (i < lines.length && lines[i].includes("|") && !/^\s*$/.test(lines[i])) {
+        rows.push(`<tr>${cells(lines[i]).map((text, index) => cell("td", text, index)).join("")}</tr>`);
+        i += 1;
+      }
+      out.push(`<div class="md-table-wrap"><table class="md-table"><thead><tr>${head}</tr></thead><tbody>${rows.join("")}</tbody></table></div>`);
       continue;
     }
     const heading = line.match(/^(#{1,3})\s+(.*)$/);
@@ -7301,6 +7320,7 @@ function runMenuAction(button, entries, pasteInto) {
   if (action === "paste") pasteClipboard(pasteInto).catch((err) => toast(err.message, true));
   if (action === "mkdir") createFolder().catch((err) => toast(err.message, true));
   if (action === "newfile") createFile().catch((err) => toast(err.message, true));
+  if (action === "addReadme") addReadme().catch((err) => toast(err.message, true));
   if (action === "folderWith") createFolderWithSelection(entries).catch((err) => toast(err.message, true));
   if (action === "rename") renameEntries(entries).catch((err) => toast(err.message, true));
   if (action === "restore") restoreEntries(entries).catch((err) => toast(err.message, true));
@@ -10658,7 +10678,7 @@ function describableFolder(path) {
 
 /// The New folder and Describe dialog. `create` asks for a name too. Resolves to
 /// { name, description, leaveOut } or null when cancelled.
-function folderNoteDialog({ create = false, path = "", name = "", description = "", leaveOut = false, inherited = null } = {}) {
+function folderNoteDialog({ create = false, path = "", name = "", description = "", leaveOut = false, inherited = null, rules = "", canEditRules = false } = {}) {
   const dialog = $("folder-note-dialog");
   $("folder-note-title").textContent = create ? "New folder" : `Describe “${path.split("/").pop()}”`;
   $("folder-note-name-row").hidden = !create;
@@ -10666,6 +10686,8 @@ function folderNoteDialog({ create = false, path = "", name = "", description = 
   $("folder-note-name").required = create;
   $("folder-note-text").value = description;
   $("folder-note-leave").checked = leaveOut;
+  $("folder-note-rules-row").hidden = create || !canEditRules;
+  $("folder-note-rules").value = rules;
   $("folder-note-suggest").hidden = create;
   $("folder-note-ok").textContent = create ? "Create" : "Save";
   const hint = $("folder-note-inherited");
@@ -10694,7 +10716,7 @@ function folderNoteDialog({ create = false, path = "", name = "", description = 
   return new Promise((resolve) => {
     dialog.addEventListener("close", () => {
       if (dialog.returnValue !== "ok") { resolve(null); return; }
-      resolve({ name: $("folder-note-name").value.trim(), description: $("folder-note-text").value.trim(), leaveOut: $("folder-note-leave").checked });
+      resolve({ name: $("folder-note-name").value.trim(), description: $("folder-note-text").value.trim(), leaveOut: $("folder-note-leave").checked, rules: $("folder-note-rules").value.trim() });
     }, { once: true });
   });
 }
@@ -10715,22 +10737,35 @@ async function describeFolder(path) {
   const note = await api(`/api/folder-note?path=${encodeURIComponent(path)}`);
   if (!note.canEdit) { toast("This account cannot change this folder", true); return; }
   const own = note.own || {};
-  const answer = await folderNoteDialog({ path, description: own.description || "", leaveOut: !!own.leaveOut, inherited: note.inherited });
+  const answer = await folderNoteDialog({ path, description: own.description || "", leaveOut: !!own.leaveOut, inherited: note.inherited, rules: own.agentRules || "", canEditRules: !!note.canEditRules });
   if (!answer) return;
-  await api("/api/folder-note", { method: "POST", json: { path, description: answer.description, leaveOut: answer.leaveOut } });
-  toast(answer.description ? "Description saved" : "Description removed");
+  const body = { path, description: answer.description, leaveOut: answer.leaveOut };
+  if (note.canEditRules) body.agentRules = answer.rules;
+  await api("/api/folder-note", { method: "POST", json: body });
+  toast(answer.description || answer.rules ? "Saved" : "Description removed");
   await load(state.path, { keepSelection: true, keepPreview: true });
 }
 
-/// The top of the folder view: its description, or the one it belongs to above it.
+/// The folder's README.md, if it has one: name and modification time, from the listing.
+function folderReadme() {
+  return (state.entries || []).find((entry) => !entry.dir && /^readme\.md$/i.test(entry.name)) || null;
+}
+
+/// README pages already fetched, by path and modification time.
+const readmeCache = new Map();
+
+/// The top of the folder view: its description (or the one it belongs to above it), the rules
+/// for AI agents that apply here, and the folder's README.md below them.
 function renderFolderNote() {
   const box = $("folder-note");
   const note = state.note;
   const own = note && note.own && note.own.description ? note.own : null;
   const inherited = !own && note && note.inherited ? note.inherited : null;
   const leftOut = note && note.leftOutBy;
+  const rules = (note && note.rules) || [];
+  const readme = folderReadme();
   const write = state.me && !state.me.readonly && describableFolder(state.path);
-  if (!own && !inherited && !leftOut) {
+  if (!own && !inherited && !leftOut && !rules.length && !readme) {
     box.hidden = true;
     box.replaceChildren();
     return;
@@ -10739,17 +10774,75 @@ function renderFolderNote() {
   const parts = [];
   if (own) parts.push(`<p class="folder-note-text">${esc(own.description)}</p>`);
   if (inherited) parts.push(`<p class="folder-note-text folder-note-from">Part of <button type="button" class="link-button" data-note-go="${esc(inherited.path)}">${esc(libraryPath(inherited.path))}</button>: ${esc(inherited.description)}</p>`);
+  if (rules.length) {
+    const items = rules.map((item) => {
+      const from = item.path && item.path !== state.path ? ` <span class="muted">(from <button type="button" class="link-button" data-note-go="${esc(item.path)}">${esc(libraryPath(item.path))}</button>)</span>` : "";
+      return `<li><span class="folder-note-text">${esc(item.rules)}</span>${from}</li>`;
+    }).join("");
+    parts.push(`<details class="folder-note-rules-shown"><summary>Rules for AI agents</summary><ul>${items}</ul></details>`);
+  }
   const meta = [];
   if (leftOut) meta.push(leftOut === state.path ? "Left out of Ask" : `Left out of Ask with “${esc(libraryPath(leftOut))}”`);
   if (own && own.updatedBy) meta.push(`Described by ${esc(own.updatedBy)}, ${esc(formatDate(own.updatedAt))}`);
-  if (write) meta.push(`<button type="button" class="link-button" data-note-edit>${own ? "Edit" : "Describe this folder…"}</button>`);
+  if (write && (own || inherited || leftOut || rules.length)) meta.push(`<button type="button" class="link-button" data-note-edit>${own ? "Edit" : "Describe this folder…"}</button>`);
+  if (readme && state.me && !state.me.readonly) meta.push(`<button type="button" class="link-button" data-readme-open>Edit README</button>`);
   if (meta.length) parts.push(`<p class="folder-note-meta muted">${meta.join(" · ")}</p>`);
+  if (readme) parts.push(`<div class="folder-readme" data-readme-for="${esc(readme.path)}"><div class="md-preview folder-readme-body muted">Loading README…</div><button type="button" class="link-button folder-readme-more" data-readme-more hidden>Show all</button></div>`);
   box.innerHTML = parts.join("");
+  if (readme) showReadme(readme).catch(() => {
+    const body = box.querySelector(".folder-readme-body");
+    if (body) body.textContent = "Could not read the README.";
+  });
+}
+
+/// Fills in the README below the description, folded when it is long.
+async function showReadme(readme) {
+  const key = `${readme.path}\n${readme.modified}`;
+  let html = readmeCache.get(key);
+  if (html === undefined) {
+    // Large files are not pages to read at the top of a folder.
+    if (readme.size > 512 * 1024) {
+      html = `<p class="muted">The README is too long to show here: open it to read it.</p>`;
+    } else {
+      const response = await fetch(`/api/raw?path=${encodeURIComponent(readme.path)}&t=${readme.modified}`, { credentials: "same-origin" });
+      if (!response.ok) throw new Error("Could not read the README");
+      html = renderMarkdown(await response.text(), parentPath(readme.path));
+    }
+    readmeCache.set(key, html);
+  }
+  const holder = $("folder-note").querySelector(`[data-readme-for="${CSS.escape(readme.path)}"]`);
+  if (!holder) return;
+  const body = holder.querySelector(".folder-readme-body");
+  body.classList.remove("muted");
+  body.innerHTML = html;
+  const more = holder.querySelector("[data-readme-more]");
+  const folded = body.scrollHeight > body.clientHeight + 4;
+  more.hidden = !folded;
+  holder.classList.toggle("is-folded", folded);
+}
+
+/// Add a README: makes README.md in the folder with its name as a title, and opens it.
+async function addReadme() {
+  const name = state.path ? state.path.split("/").pop() : ((state.me && state.me.rootName) || "Library");
+  // /api/write saves only a file that is there, so make it first.
+  const made = await api("/api/create", { method: "POST", json: { path: state.path, name: "README.md", kind: "md" } });
+  const path = made.path;
+  await api("/api/write", { method: "POST", json: { path, content: `# ${name}\n\nWhat this folder holds, for whom, and how it is kept.\n` } });
+  await load(state.path, { keepSelection: true });
+  await openFileByPath(path);
 }
 
 $("folder-note").addEventListener("click", (event) => {
   const goTo = event.target.closest("[data-note-go]");
   if (goTo) { go(goTo.dataset.noteGo).catch((err) => toast(err.message, true)); return; }
+  if (event.target.closest("[data-readme-open]")) { const readme = folderReadme(); if (readme) openFileByPath(readme.path).catch((err) => toast(err.message, true)); return; }
+  const more = event.target.closest("[data-readme-more]");
+  if (more) {
+    const holder = more.closest(".folder-readme");
+    const open = holder.classList.toggle("is-open");
+    more.textContent = open ? "Show less" : "Show all";
+    return;
+  }
   if (event.target.closest("[data-note-edit]")) describeFolder(state.path).catch((err) => toast(err.message, true));
 });
 

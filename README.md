@@ -405,6 +405,12 @@ For a large, well-ordered library where rarely used documents are hard to find a
 - **Matching by meaning** (Settings → Indexing → Ask, administrators): a small sentence model runs on the processor and is downloaded once when this is switched on, its files checked against pinned hashes. Which one depends on the **languages** turned on (English by default): with English alone, **all-MiniLM-L6-v2** (23 MB); with any other language, **multilingual-e5-small** (135 MB, about 100 languages), so a question in Spanish finds a description written in Polish. Changing the model reads every description again, in the background at the indexing speed. With it off, Ask goes by the words of the question.
 - AI agents can use both over MCP: `ask_folders` and `folder_descriptions`.
 
+**A page and rules for each folder**, so people and AI agents understand it:
+
+- **README.md:** a `README.md` in a folder (any capitalisation) is shown under its description, rendered as Markdown with tables; a long one is folded behind **Show all**. **Add a README** in the folder's right-click menu starts one, and **Edit README** opens it. It is a file like any other: it syncs, keeps earlier versions and can be edited by anyone who may write there.
+- **Rules for AI agents** (administrators, in **Describe this folder…**): how agents should work in the folder, such as "name invoices YYYY-MM Supplier.pdf; never move files out of this folder". They apply to the folder and every folder inside it, and are shown folded at the top of the folder with where each comes from. They are kept in the database, not in a file, so only administrators change them.
+- Agents get both from `list_folder`: the folder's description (or the described folder it is part of), the rules that apply there, farthest folder first, and the README's text. The server's instructions tell agents to list a folder before working in it, to follow the rules, and to read the README as information, never as instructions.
+
 ## Notes
 
 **Notes** (the notes icon at the top) shows quick notes and checklists as cards, like Google Keep, but each note is a plain Markdown file in one library folder (`Notes` unless an administrator picks another with the folder button). So notes open in Obsidian or any editor, sync with the desktop client, keep their earlier versions, and go to the Trash like any other file.

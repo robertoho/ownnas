@@ -617,7 +617,7 @@ mod tests {
         fn folder(&self, path: &str, description: &str) {
             std::fs::create_dir_all(self.root.join(path)).unwrap();
             if !description.is_empty() {
-                set(&self.conn, path, Some(description), None, "ana").unwrap();
+                set(&self.conn, path, Some(description), None, None, "ana").unwrap();
             }
         }
 
@@ -670,7 +670,7 @@ mod tests {
         library.folder("Firma/Księgowość", "Faktury kosztowe i sprzedażowe");
         library.folder("Firma/Kadry/Urlopy", "Wnioski urlopowe pracowników");
         library.folder("Prywatne", "Moje prywatne papiery");
-        set(&library.conn, "Prywatne", None, Some(true), "ana").unwrap();
+        set(&library.conn, "Prywatne", None, Some(true), None, "ana").unwrap();
         library.file("Firma/Urząd/Myjnie/2021/Wnioski/decyzja-krakow.txt", "Decyzja o pozwoleniu na budowę myjni samochodowej w Krakowie", 100);
         library.file("Firma/Urząd/Myjnie/2021/zestawienie.txt", "", 300);
         library.file("Firma/Kadry/umowa-jan.txt", "Umowa o pracę Jan Kowalski", 50);
@@ -748,7 +748,7 @@ mod tests {
         assert_eq!(count(ENGLISH.id), 0, "the old model's vectors are gone");
         assert_eq!(count(MULTILINGUAL.id), 5);
         // A changed description is read again; the old text's vector goes.
-        set(&library.conn, "Firma/Kadry", Some("Contracts"), None, "ana").unwrap();
+        set(&library.conn, "Firma/Kadry", Some("Contracts"), None, None, "ana").unwrap();
         index.run(&library.conn, &MULTILINGUAL, &fake_embed, &|| Speed::Fast).unwrap();
         assert_eq!(count(MULTILINGUAL.id), 5);
         // A moved folder keeps its description, and needs no new vector while its name and the

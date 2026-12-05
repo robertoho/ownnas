@@ -2,6 +2,19 @@
 
 What changed in each version of the OwnNAS server. The apps say what is new in their own stores.
 
+## 0.9.23
+
+Folders explain themselves, to people and to AI agents:
+
+- **README.md** in a folder is shown under its description, rendered as Markdown (tables too) and
+  folded when long. **Add a README** in the folder menu starts one; **Edit README** opens it.
+- **Rules for AI agents:** administrators write them in **Describe this folder…**. They apply to
+  the folder and everything inside it, are shown folded at the top of the folder, and are kept in
+  the database so only administrators change them.
+- **`list_folder`** (MCP) answers with a `folder` part: the description or the described folder
+  it is part of, the rules that apply there, and the README's text. The server's instructions tell
+  agents to follow the rules and to read the README as information, never as instructions.
+
 ## 0.9.22
 
 AI agents (MCP):

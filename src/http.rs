@@ -5834,7 +5834,7 @@ async fn mkdir(
     record(&state, &user, "create-folder", &label);
     if let Some(text) = description {
         let rel = files::resolve(&state.root, &label).map(|found| found.rel).unwrap_or(label.clone());
-        ask_routes::save_description(&state, &user, &rel, Some(&text), None)?;
+        ask_routes::save_description(&state, &user, &rel, Some(&text), None, None)?;
     }
     Ok(Json(json!({ "ok": true })))
 }
@@ -13290,5 +13290,93 @@ mod tests {
             statement.query_map([id], |row| row.get(0)).unwrap().map(Result::unwrap).collect()
         };
         assert_eq!(&changes[3..], ["set_cells", "edit_text", "add_paragraphs"], "every change is recorded");
+    }
+
+    #[tokio::test]
+    async fn folders_tell_people_and_agents_about_themselves() {
+        let (root, data) = scratch();
+        let state = Arc::new(new_state(root.clone(), data, false, false, false, false, crate::update::UpdateConfig::default()).unwrap());
+        std::fs::create_dir_all(root.join("Firma/Faktury/2026")).unwrap();
+        std::fs::write(root.join("Firma/Faktury/Readme.md"), "# Faktury\n\nInvoices, one folder a year.\n").unwrap();
+        let token = {
+            let mut conn = state.db.lock().unwrap();
+            db::create_user(&conn, "ada", "longenough").unwrap();
+            db::create_user(&conn, "bo", "longenough2").unwrap();
+            conn.execute("UPDATE users SET is_admin = 0 WHERE username = 'bo'", []).unwrap();
+            let ada_id: i64 = conn.query_row("SELECT id FROM users WHERE username = 'ada'", [], |row| row.get(0)).unwrap();
+            crate::agent_keys::create(&mut conn, &root, ada_id, "bot", "read", false, &["Firma/Faktury".to_string()], None, chrono::Utc::now().timestamp()).unwrap().1
+        };
+        let app = router(state.clone());
+        let sign_in = |username: &'static str, password: &'static str| {
+            let app = app.clone();
+            async move {
+                let login = Request::builder().method("POST").uri("/api/login").header("content-type", "application/json").header("x-ownnas", "1")
+                    .body(Body::from(json!({ "username": username, "password": password }).to_string())).unwrap();
+                app.oneshot(login).await.unwrap().headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string()
+            }
+        };
+        let (ada, bo) = (sign_in("ada", "longenough").await, sign_in("bo", "longenough2").await);
+        let call = |cookie: String, method: &'static str, uri: String, body: Option<serde_json::Value>| {
+            let mut request = Request::builder().method(method).uri(uri).header("cookie", cookie).header("x-ownnas", "1");
+            if body.is_some() {
+                request = request.header("content-type", "application/json");
+            }
+            let response = app.clone().oneshot(request.body(body.map_or_else(Body::empty, |body| Body::from(body.to_string()))).unwrap());
+            async move {
+                let response = response.await.unwrap();
+                let status = response.status();
+                (status, serde_json::from_slice::<serde_json::Value>(&body_bytes(response).await).unwrap_or_default())
+            }
+        };
+
+        // Rules for agents: administrators only.
+        let (status, _) = call(bo.clone(), "POST", "/api/folder-note".into(), Some(json!({ "path": "Firma", "agentRules": "Never delete anything." }))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (_, note) = call(bo.clone(), "GET", "/api/folder-note?path=Firma".into(), None).await;
+        assert_eq!((note["canEdit"].clone(), note["canEditRules"].clone()), (json!(true), json!(false)));
+        let (status, note) = call(ada.clone(), "POST", "/api/folder-note".into(), Some(json!({ "path": "Firma", "agentRules": "Never delete anything." }))).await;
+        assert_eq!(status, StatusCode::OK, "{note}");
+        assert_eq!(note["canEditRules"], true);
+        call(ada.clone(), "POST", "/api/folder-note".into(), Some(json!({ "path": "Firma/Faktury", "description": "Invoices", "agentRules": "Name files YYYY-MM Supplier.pdf." }))).await;
+        // A description alone keeps the rules.
+        call(bo.clone(), "POST", "/api/folder-note".into(), Some(json!({ "path": "Firma/Faktury", "description": "Invoices, by year" }))).await;
+        // Everyone sees the rules that apply, the farthest first; and in a folder inside, both.
+        let (_, listing) = call(bo.clone(), "GET", "/api/list?path=Firma%2FFaktury%2F2026".into(), None).await;
+        let rules = &listing["note"]["rules"];
+        assert_eq!(rules[0]["rules"], "Never delete anything.");
+        assert_eq!(rules[1]["path"], "Firma/Faktury");
+        assert_eq!(rules[1]["rules"], "Name files YYYY-MM Supplier.pdf.");
+        assert_eq!(listing["note"]["inherited"]["description"], "Invoices, by year");
+        // Rules alone keep a folder's row; with nothing left, it goes.
+        call(ada.clone(), "POST", "/api/folder-note".into(), Some(json!({ "path": "Firma", "agentRules": "" }))).await;
+        let (_, listing) = call(bo.clone(), "GET", "/api/list?path=Firma%2FFaktury".into(), None).await;
+        assert_eq!(listing["note"]["rules"].as_array().unwrap().len(), 1);
+        call(ada.clone(), "POST", "/api/folder-note".into(), Some(json!({ "path": "Firma", "agentRules": "Never delete anything." }))).await;
+
+        // An agent listing its folder: the description, every rule that applies (one set above
+        // its folders without saying where), and the README to read.
+        let list = |path: &'static str| {
+            let request = Request::builder().method("POST").uri("/mcp").header("authorization", format!("Bearer {token}")).header("content-type", "application/json")
+                .body(Body::from(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "list_folder", "arguments": { "path": path } } }).to_string())).unwrap();
+            let response = app.clone().oneshot(request);
+            async move {
+                let reply: serde_json::Value = serde_json::from_slice(&body_bytes(response.await.unwrap()).await).unwrap();
+                serde_json::from_str::<serde_json::Value>(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+            }
+        };
+        let listed = list("Firma/Faktury").await;
+        let about = &listed["folder"];
+        assert_eq!(about["description"], "Invoices, by year", "{listed}");
+        assert_eq!(about["rules"], json!([{ "rules": "Never delete anything." }, { "from": "Firma/Faktury", "rules": "Name files YYYY-MM Supplier.pdf." }]));
+        assert_eq!(about["readme"], "Firma/Faktury/Readme.md");
+        let inside = list("Firma/Faktury/2026").await;
+        assert_eq!(inside["folder"]["partOf"]["path"], "Firma/Faktury");
+        assert!(inside["folder"]["readme"].is_null());
+        assert_eq!(inside["folder"]["rules"].as_array().unwrap().len(), 2);
+        // The agent is told about them when it connects.
+        let request = Request::builder().method("POST").uri("/mcp").header("authorization", format!("Bearer {token}")).header("content-type", "application/json")
+            .body(Body::from(json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }).to_string())).unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&body_bytes(app.clone().oneshot(request).await.unwrap()).await).unwrap();
+        assert!(reply["result"]["instructions"].as_str().unwrap().contains("README.md"));
     }
 }

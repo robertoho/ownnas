@@ -8,6 +8,11 @@
 //! inside a described one need nothing. A folder can be left out of Ask (with everything in it),
 //! for noise or private folders.
 //!
+//! A folder can also have rules for AI agents ("file invoices as YYYY-MM Supplier.pdf"), which
+//! only administrators set: they apply to the folder and everything inside it, and agents are
+//! given them as instructions, unlike what files say. The longer page about a folder is its
+//! README.md, a file in the folder, so it travels with it.
+//!
 //! An SQLite full-text index (trigram, like the words in files) holds each description lower
 //! case and without accents, so any word or part of one finds it, "pozwolen" as well as
 //! "pozwoleń".
@@ -22,6 +27,8 @@ use crate::files::TRASH_DIR;
 
 /// The longest description kept, in characters.
 pub const MAX_DESCRIPTION: usize = 2000;
+/// The longest rules for agents kept, in characters.
+pub const MAX_RULES: usize = 4000;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,6 +36,8 @@ pub struct Note {
     pub path: String,
     pub description: String,
     pub leave_out: bool,
+    /// Rules for AI agents in this folder and below, set by an administrator.
+    pub agent_rules: String,
     pub updated_at: i64,
     pub updated_by: String,
 }
@@ -45,6 +54,11 @@ pub fn ensure(conn: &Connection) -> Result<(), String> {
         );",
     )
     .map_err(|_| "Could not create the folder descriptions".to_string())?;
+    let has_rules: bool = conn.prepare("SELECT 1 FROM pragma_table_info('folder_notes') WHERE name = 'agent_rules'").and_then(|mut stmt| stmt.exists([])).unwrap_or(false);
+    if !has_rules {
+        conn.execute_batch("ALTER TABLE folder_notes ADD COLUMN agent_rules TEXT NOT NULL DEFAULT '';")
+            .map_err(|_| "Could not update the folder descriptions".to_string())?;
+    }
     if fts(conn) {
         reindex_missing(conn)?;
     }
@@ -102,10 +116,10 @@ pub fn fold(text: &str) -> String {
 }
 
 fn note_from(row: &rusqlite::Row) -> rusqlite::Result<Note> {
-    Ok(Note { path: row.get(0)?, description: row.get(1)?, leave_out: row.get::<_, i64>(2)? != 0, updated_at: row.get(3)?, updated_by: row.get(4)? })
+    Ok(Note { path: row.get(0)?, description: row.get(1)?, leave_out: row.get::<_, i64>(2)? != 0, updated_at: row.get(3)?, updated_by: row.get(4)?, agent_rules: row.get(5)? })
 }
 
-const COLUMNS: &str = "path, description, leave_out, updated_at, updated_by";
+const COLUMNS: &str = "path, description, leave_out, updated_at, updated_by, agent_rules";
 
 pub fn get(conn: &Connection, path: &str) -> Result<Option<Note>, String> {
     conn.query_row(&format!("SELECT {COLUMNS} FROM folder_notes WHERE path = ?1"), [path], note_from)
@@ -113,9 +127,9 @@ pub fn get(conn: &Connection, path: &str) -> Result<Option<Note>, String> {
         .map_err(|_| "Could not read the folder description".to_string())
 }
 
-/// Changes a folder's description and/or whether it is left out of Ask (`None` keeps what it
-/// was). A folder with neither is forgotten.
-pub fn set(conn: &Connection, path: &str, description: Option<&str>, leave_out: Option<bool>, by: &str) -> Result<Option<Note>, String> {
+/// Changes a folder's description, whether it is left out of Ask, and its rules for agents
+/// (`None` keeps what it was). A folder with none of them is forgotten.
+pub fn set(conn: &Connection, path: &str, description: Option<&str>, leave_out: Option<bool>, agent_rules: Option<&str>, by: &str) -> Result<Option<Note>, String> {
     if path.is_empty() {
         return Err("Choose a folder inside the library".into());
     }
@@ -125,6 +139,10 @@ pub fn set(conn: &Connection, path: &str, description: Option<&str>, leave_out: 
         None => old.as_ref().map(|note| note.description.clone()).unwrap_or_default(),
     };
     let leave_out = leave_out.unwrap_or_else(|| old.as_ref().is_some_and(|note| note.leave_out));
+    let agent_rules = match agent_rules {
+        Some(text) => clean_text(text, MAX_RULES, "the rules")?,
+        None => old.as_ref().map(|note| note.agent_rules.clone()).unwrap_or_default(),
+    };
     let fail = |_| "Could not save the folder description".to_string();
     let tx = conn.unchecked_transaction().map_err(fail)?;
     let has_fts = fts(&tx);
@@ -133,14 +151,14 @@ pub fn set(conn: &Connection, path: &str, description: Option<&str>, leave_out: 
             tx.execute("DELETE FROM folder_notes_fts WHERE rowid = ?1", [rowid]).map_err(fail)?;
         }
     }
-    if description.is_empty() && !leave_out {
+    if description.is_empty() && !leave_out && agent_rules.is_empty() {
         tx.execute("DELETE FROM folder_notes WHERE path = ?1", [path]).map_err(fail)?;
     } else {
         tx.execute(
-            "INSERT INTO folder_notes(path, description, leave_out, updated_at, updated_by) VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO folder_notes(path, description, leave_out, agent_rules, updated_at, updated_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(path) DO UPDATE SET description = excluded.description, leave_out = excluded.leave_out,
-                 updated_at = excluded.updated_at, updated_by = excluded.updated_by",
-            params![path, description, leave_out as i64, crate::db::now_secs(), by],
+                 agent_rules = excluded.agent_rules, updated_at = excluded.updated_at, updated_by = excluded.updated_by",
+            params![path, description, leave_out as i64, agent_rules, crate::db::now_secs(), by],
         )
         .map_err(fail)?;
         if has_fts && !description.is_empty() {
@@ -156,14 +174,19 @@ pub fn set(conn: &Connection, path: &str, description: Option<&str>, leave_out: 
 
 /// One paragraph: spaces at the ends dropped, line breaks kept, at most `MAX_DESCRIPTION`.
 fn clean(text: &str) -> Result<String, String> {
+    clean_text(text, MAX_DESCRIPTION, "the description")
+}
+
+fn clean_text(text: &str, most: usize, what: &str) -> Result<String, String> {
+    let text = text.replace("\r\n", "\n");
     let text = text.trim();
-    if text.chars().count() > MAX_DESCRIPTION {
-        return Err(format!("Keep the description under {MAX_DESCRIPTION} characters"));
+    if text.chars().count() > most {
+        return Err(format!("Keep {what} under {most} characters"));
     }
     if text.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
-        return Err("The description has characters that cannot be shown".into());
+        return Err(format!("There are characters in {what} that cannot be shown"));
     }
-    Ok(text.replace("\r\n", "\n"))
+    Ok(text.to_string())
 }
 
 /// Notes for these paths (their own only, not inherited).
@@ -212,6 +235,19 @@ pub struct Standing {
     pub inherited: Option<Note>,
     /// The folder (itself or one above) that leaves it out of Ask.
     pub left_out_by: Option<String>,
+    /// Rules for agents that apply here: its own and those of the folders above, the farthest
+    /// first (the nearest is the most specific).
+    pub rules: Vec<Rules>,
+}
+
+/// A folder's rules for agents.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Rules {
+    pub path: String,
+    pub rules: String,
+    pub updated_by: String,
+    pub updated_at: i64,
 }
 
 pub fn standing(conn: &Connection, path: &str) -> Result<Standing, String> {
@@ -224,7 +260,13 @@ pub fn standing(conn: &Connection, path: &str) -> Result<Standing, String> {
         chain.iter().skip(1).find_map(|above| notes.get(above).filter(|note| !note.description.is_empty()).cloned())
     };
     let left_out_by = chain.iter().find(|at| notes.get(at.as_str()).is_some_and(|note| note.leave_out)).cloned();
-    Ok(Standing { own, inherited, left_out_by })
+    let rules = chain
+        .iter()
+        .rev()
+        .filter_map(|at| notes.get(at.as_str()).filter(|note| !note.agent_rules.is_empty()))
+        .map(|note| Rules { path: note.path.clone(), rules: note.agent_rules.clone(), updated_by: note.updated_by.clone(), updated_at: note.updated_at })
+        .collect();
+    Ok(Standing { own, inherited, left_out_by, rules })
 }
 
 /// The described folders and the left-out ones, to tell where a file belongs.
@@ -451,9 +493,9 @@ mod tests {
     #[test]
     fn descriptions_are_found_by_any_part_of_any_word() {
         let conn = conn();
-        set(&conn, "Firma/Urząd/Myjnie", Some("Analiza wydawanych pozwoleń na budowę myjni w okresie 2019-2025"), None, "ana").unwrap();
-        set(&conn, "Firma/Kadry", Some("Umowy o pracę i aneksy"), None, "ana").unwrap();
-        set(&conn, "Home/Car", Some("Car wash receipts"), None, "ana").unwrap();
+        set(&conn, "Firma/Urząd/Myjnie", Some("Analiza wydawanych pozwoleń na budowę myjni w okresie 2019-2025"), None, None, "ana").unwrap();
+        set(&conn, "Firma/Kadry", Some("Umowy o pracę i aneksy"), None, None, "ana").unwrap();
+        set(&conn, "Home/Car", Some("Car wash receipts"), None, None, "ana").unwrap();
         assert_eq!(found(&conn, "", "pozwolen"), ["Firma/Urząd/Myjnie"], "without the accent");
         assert_eq!(found(&conn, "", "POZWOLEŃ"), ["Firma/Urząd/Myjnie"], "any case, with it");
         assert_eq!(found(&conn, "", "myjni 2019"), ["Firma/Urząd/Myjnie"], "every word, anywhere");
@@ -463,20 +505,20 @@ mod tests {
         assert_eq!(found(&conn, "Firma", "an"), ["Firma/Kadry", "Firma/Urząd/Myjnie"], "short words, under a folder");
         assert!(found(&conn, "Home", "umowy").is_empty(), "only under the folder");
         // Changing the description changes what finds it; emptying it forgets the folder.
-        set(&conn, "Home/Car", Some("Insurance"), None, "ana").unwrap();
+        set(&conn, "Home/Car", Some("Insurance"), None, None, "ana").unwrap();
         assert!(found(&conn, "", "wash").is_empty());
         assert_eq!(found(&conn, "", "insur"), ["Home/Car"]);
-        set(&conn, "Home/Car", Some(""), None, "ana").unwrap();
+        set(&conn, "Home/Car", Some(""), None, None, "ana").unwrap();
         assert!(get(&conn, "Home/Car").unwrap().is_none());
         assert!(found(&conn, "", "insur").is_empty());
-        assert!(set(&conn, "Home", Some(&"x".repeat(MAX_DESCRIPTION + 1)), None, "ana").is_err());
+        assert!(set(&conn, "Home", Some(&"x".repeat(MAX_DESCRIPTION + 1)), None, None, "ana").is_err());
     }
 
     #[test]
     fn descriptions_follow_moves_copies_and_the_trash() {
         let conn = conn();
-        set(&conn, "Work/Permits", Some("Car wash permits"), None, "ana").unwrap();
-        set(&conn, "Work/Permits/Drafts", None, Some(true), "ana").unwrap();
+        set(&conn, "Work/Permits", Some("Car wash permits"), None, None, "ana").unwrap();
+        set(&conn, "Work/Permits/Drafts", None, Some(true), None, "ana").unwrap();
         crate::db::rewrite_path_meta(&conn, "Work", "Archive 2025").unwrap();
         assert!(get(&conn, "Work/Permits").unwrap().is_none());
         assert_eq!(get(&conn, "Archive 2025/Permits").unwrap().unwrap().description, "Car wash permits");
@@ -502,9 +544,9 @@ mod tests {
     #[test]
     fn folders_belong_to_the_nearest_described_one_above() {
         let conn = conn();
-        set(&conn, "Firma", Some("Company documents"), None, "ana").unwrap();
-        set(&conn, "Firma/Myjnie", Some("Car wash permits 2019-2025"), None, "ana").unwrap();
-        set(&conn, "Firma/Myjnie/Private", None, Some(true), "ana").unwrap();
+        set(&conn, "Firma", Some("Company documents"), None, None, "ana").unwrap();
+        set(&conn, "Firma/Myjnie", Some("Car wash permits 2019-2025"), None, None, "ana").unwrap();
+        set(&conn, "Firma/Myjnie/Private", None, Some(true), None, "ana").unwrap();
         let standing = standing(&conn, "Firma/Myjnie/2021/Wnioski").unwrap();
         assert!(standing.own.is_none());
         assert_eq!(standing.inherited.unwrap().path, "Firma/Myjnie", "the nearest one, not the top");
@@ -560,5 +602,21 @@ mod tests {
         assert!(draft.contains("Often in file names: myjnia, pozwolenie."), "{draft}");
         assert!(draft.contains("Common words:") && draft.contains("myjni") && draft.contains("samochodowej"), "{draft}");
         assert!(!draft.contains("dokument"), "words every file has are left out: {draft}");
+    }
+
+    #[test]
+    fn rules_apply_inside_and_need_no_description() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        ensure(&conn).unwrap();
+        set(&conn, "Firma", None, None, Some("Never delete anything."), "ana").unwrap();
+        set(&conn, "Firma/Faktury", Some("Invoices"), None, Some("  Name files YYYY-MM Supplier.pdf.\r\n"), "ana").unwrap();
+        let standing = standing(&conn, "Firma/Faktury/2026").unwrap();
+        let rules: Vec<&str> = standing.rules.iter().map(|rules| rules.rules.as_str()).collect();
+        assert_eq!(rules, ["Never delete anything.", "Name files YYYY-MM Supplier.pdf."]);
+        assert!(Map::new(&all(&conn).unwrap()).owner("Firma/Other").is_none(), "rules alone do not describe a folder");
+        assert!(set(&conn, "Firma", None, None, Some(&"x".repeat(MAX_RULES + 1)), "ana").is_err());
+        set(&conn, "Firma", None, None, Some(""), "ana").unwrap();
+        assert!(get(&conn, "Firma").unwrap().is_none(), "nothing left: forgotten");
+        assert_eq!(get(&conn, "Firma/Faktury").unwrap().unwrap().agent_rules, "Name files YYYY-MM Supplier.pdf.");
     }
 }

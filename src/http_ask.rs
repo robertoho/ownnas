@@ -25,15 +25,17 @@ fn describable(state: &AppState, path: &str) -> Result<String, ApiError> {
 }
 
 /// Saves a description and/or the leave-out mark, and has Ask read it.
-pub(super) fn save_description(state: &AppState, user: &User, rel: &str, description: Option<&str>, leave_out: Option<bool>) -> Result<Option<Note>, ApiError> {
+pub(super) fn save_description(state: &AppState, user: &User, rel: &str, description: Option<&str>, leave_out: Option<bool>, agent_rules: Option<&str>) -> Result<Option<Note>, ApiError> {
     let note = {
         let conn = state.db.lock().unwrap_or_else(|err| err.into_inner());
-        folder_notes::set(&conn, rel, description, leave_out, &user.username).map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err))?
+        folder_notes::set(&conn, rel, description, leave_out, agent_rules, &user.username).map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err))?
     };
     state.ask.wake();
-    let what = match (description.is_some(), leave_out) {
-        (_, Some(true)) => "left out of Ask",
-        (_, Some(false)) => "back in Ask",
+    let what = match (description.is_some(), leave_out, agent_rules) {
+        (_, _, Some("")) => "rules for agents removed",
+        (_, _, Some(_)) => "rules for agents set",
+        (_, Some(true), _) => "left out of Ask",
+        (_, Some(false), _) => "back in Ask",
         _ => "described",
     };
     record(state, user, "folder-description", &format!("{rel} ({what})"));
@@ -56,6 +58,12 @@ pub(super) fn note_for(state: &AppState, access: &Access, rel: &str) -> Result<s
     }
     if standing.left_out_by.as_ref().is_some_and(|path| !access.holds(path)) {
         standing.left_out_by = None;
+    }
+    // Rules set above the account's folders still apply there, but where from is not said.
+    for rules in &mut standing.rules {
+        if !access.holds(&rules.path) {
+            rules.path = String::new();
+        }
     }
     Ok(json!(standing))
 }
@@ -141,6 +149,7 @@ pub(super) async fn get_note(State(state): State<Arc<AppState>>, headers: Header
     let mut value = note_for(&state, &access, &rel)?;
     value["path"] = json!(rel);
     value["canEdit"] = json!(!state.readonly && !user.read_only && access.check(&state.root, &rel, Need::Write).is_ok());
+    value["canEditRules"] = json!(value["canEdit"] == true && user.is_admin);
     Ok(Json(value))
 }
 
@@ -150,6 +159,8 @@ pub(super) struct NoteBody {
     path: String,
     description: Option<String>,
     leave_out: Option<bool>,
+    /// Rules for AI agents: administrators only.
+    agent_rules: Option<String>,
 }
 
 pub(super) async fn set_note(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(body): Json<NoteBody>) -> Result<impl IntoResponse, ApiError> {
@@ -158,10 +169,15 @@ pub(super) async fn set_note(State(state): State<Arc<AppState>>, headers: Header
     require_write(&state)?;
     let rel = describable(&state, &body.path)?;
     check_access(&state, &access, &rel, Need::Write)?;
-    save_description(&state, &user, &rel, body.description.as_deref(), body.leave_out)?;
+    // Agents follow these as instructions, so only those who manage agents set them.
+    if body.agent_rules.is_some() && !user.is_admin {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "Only administrators set rules for AI agents"));
+    }
+    save_description(&state, &user, &rel, body.description.as_deref(), body.leave_out, body.agent_rules.as_deref())?;
     let mut value = note_for(&state, &access, &rel)?;
     value["path"] = json!(rel);
     value["canEdit"] = json!(true);
+    value["canEditRules"] = json!(user.is_admin);
     Ok(Json(value))
 }
 

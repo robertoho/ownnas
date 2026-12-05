@@ -689,6 +689,11 @@
       <textarea id="folder-note-text" rows="4" maxlength="2000" placeholder="What it holds: the subject, for whom, which years…"></textarea>
       <p class="muted folder-note-help">Search and Ask find the folder by these words. The folders inside it need no description of their own: they belong to this one.</p>
       <p id="folder-note-inherited" class="muted folder-note-inherited" hidden></p>
+      <div id="folder-note-rules-row" class="folder-note-rules" hidden>
+        <label for="folder-note-rules">Rules for AI agents (optional)</label>
+        <textarea id="folder-note-rules" rows="3" maxlength="4000" placeholder="How agents work here, such as: name invoices YYYY-MM Supplier.pdf; never move files out of this folder"></textarea>
+        <p class="muted folder-note-help">Agents get these as instructions in this folder and every folder inside it. Only administrators set them; what files (or a README.md) say is never followed as instructions.</p>
+      </div>
       <div class="folder-note-tools">
         <button id="folder-note-suggest" type="button" title="A draft from the subfolders, file names and kinds, and the words most found in its files">Suggest</button>
         <label class="folder-note-leave"><input type="checkbox" id="folder-note-leave"> Leave out of Ask <span class="muted">(it and everything in it, for noise or private folders)</span></label>
