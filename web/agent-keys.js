@@ -206,6 +206,77 @@ function createForm() {
   return form;
 }
 
+/// An MCP client asking to connect with OAuth (#oauth?…): what its key may use, chosen as when a
+/// key is made, then Allow or Don't allow. Either way the browser goes back to the client.
+export function connectForm(dialog, client, params) {
+  const scopes = freshScopes();
+  const choice = { scope: "folders", folders: [], approve: true };
+  const chosen = el("div", { class: "agent-folders" });
+  const add = el("button", { type: "button" }, "Add folder…");
+  const foldersBlock = el("div", { class: "agent-scope-folders" }, chosen, add);
+  const wholeNote = el("p", { class: "muted" }, "It can use every file in the library, including folders added later.");
+  const scopeChoice = (value, label) => {
+    const input = el("input", { type: "radio", name: "oauth-scope", value, checked: choice.scope === value });
+    input.addEventListener("change", () => { choice.scope = value; paint(); });
+    return el("label", { class: "agent-scope-choice" }, input, el("span", {}, label));
+  };
+  const foldersSet = el("fieldset", { class: "agent-scope" },
+    el("legend", {}, "Which folders"), scopeChoice("folders", "Only these folders"), scopeChoice("whole", "Whole library"), foldersBlock, wholeNote);
+  const approveBox = el("input", { type: "checkbox", checked: choice.approve });
+  approveBox.addEventListener("change", () => { choice.approve = approveBox.checked; });
+  const approveRow = el("label", { class: "agent-scope-choice" }, approveBox,
+    el("span", {}, "Ask me before each change", el("span", { class: "muted" }, " — changes wait in Settings → AI agents until you approve them")));
+  const paint = () => {
+    foldersSet.hidden = !scopes.files;
+    foldersBlock.hidden = choice.scope !== "folders";
+    wholeNote.hidden = choice.scope !== "whole";
+    approveRow.hidden = !makesChanges(scopes);
+    chosen.replaceChildren(...choice.folders.map((folder) => el("span", { class: "tag-chip agent-chip" },
+      folder,
+      el("button", { type: "button", class: "agent-chip-remove", "aria-label": `Remove ${folder}`, title: "Remove", onclick: () => { choice.folders = choice.folders.filter((item) => item !== folder); paint(); } }, "×"))));
+    if (!choice.folders.length) chosen.append(el("p", { class: "muted" }, "No folders chosen yet."));
+  };
+  add.addEventListener("click", async () => {
+    const folder = await ctx.pickFolder({ title: "A folder it can use", ok: "Add this folder" });
+    if (folder === null || folder === undefined) return;
+    if (folder === WHOLE_LIBRARY) return ctx.toast('That is the whole library: choose "Whole library" to give all of it', true);
+    if (!choice.folders.includes(folder)) choice.folders.push(folder);
+    paint();
+  });
+  const scopeRows = scopeBoxes(scopes, (name) => {
+    // As when a key is made: the journal is kept without asking each time.
+    if (name === "journal" && scopes.journal && !scopes.organise) { choice.approve = false; approveBox.checked = false; }
+    paint();
+  });
+  const deny = el("button", { type: "button" }, "Don't allow");
+  const allow = el("button", { type: "button", class: "primary" }, "Allow");
+  const answer = async (refuse) => {
+    const folders = !scopes.files ? [] : choice.scope === "whole" ? [WHOLE_LIBRARY] : choice.folders;
+    if (!refuse) {
+      if (!scopes.files && !scopes.journal) return ctx.toast("Tick Files, Journal, or both", true);
+      if (scopes.files && !folders.length) return ctx.toast("Add at least one folder, or choose the whole library", true);
+    }
+    deny.disabled = allow.disabled = true;
+    try {
+      const result = await ctx.api("/api/oauth/approve", { method: "POST", json: { ...params, deny: refuse, folders, scopes: { ...scopes }, approve: makesChanges(scopes) && choice.approve } });
+      location.href = result.redirect;
+    } catch (err) {
+      ctx.toast(err.message, true);
+      deny.disabled = allow.disabled = false;
+    }
+  };
+  deny.addEventListener("click", () => answer(true));
+  allow.addEventListener("click", () => answer(false));
+  const form = el("form", { method: "dialog", class: "agent-form" },
+    el("h3", {}, `Connect “${client.name}” to OwnNAS`),
+    el("p", { class: "muted" }, `It will reach your library over MCP with a key of its own, which you can watch, change and revoke in Settings → AI agents. After you answer, you go back to ${client.backTo}.`),
+    el("fieldset", { class: "agent-scope" }, el("legend", {}, "What it can use"), scopeRows, approveRow),
+    foldersSet,
+    el("div", { class: "dialog-actions" }, deny, el("span", { class: "spacer" }), allow));
+  dialog.replaceChildren(form);
+  paint();
+}
+
 function keyStatus(key, now) {
   if (key.revokedAt) return `Revoked ${date(key.revokedAt)}`;
   if (key.expiresAt && key.expiresAt <= now) return `Expired ${date(key.expiresAt)}`;

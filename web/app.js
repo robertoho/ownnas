@@ -320,6 +320,10 @@ function showLogin(message) {
   $("settings").hidden = true;
   $("login-view").hidden = false;
   $("login-error").textContent = message || "";
+  // An MCP client sent the browser here to connect (OAuth): say so.
+  $("login-lede").textContent = location.hash.startsWith("#oauth?")
+    ? "An app is asking to connect to this library. Sign in as an administrator to choose what it may use."
+    : "Sign in to browse this library.";
   state.me = null;
 }
 
@@ -2891,56 +2895,9 @@ async function showOAuthApproval(query) {
     dialog.showModal();
     return;
   }
-  const folders = [];
-  dialog.innerHTML = `<form method="dialog">
-    <h3>Connect “${esc(client.name)}” to OwnNAS</h3>
-    <p class="muted">It will reach your library over MCP as an agent key, which you can watch, limit and revoke in Settings → AI agents. After you answer, you go back to ${esc(client.backTo)}.</p>
-    <fieldset class="agent-scope"><legend>Which folders</legend>
-      <label class="sort-check"><input type="radio" name="oauth-scope" value="folders" checked> Only these folders</label>
-      <div class="oauth-folders" data-oauth="folders"></div>
-      <button type="button" data-oauth="add">Add folder…</button>
-      <label class="sort-check"><input type="radio" name="oauth-scope" value="whole"> The whole library</label>
-    </fieldset>
-    <fieldset class="agent-scope"><legend>What it can do</legend>
-      <label class="sort-check"><input type="radio" name="oauth-level" value="read" checked> Read: list, search, read and look at files</label>
-      <label class="sort-check"><input type="radio" name="oauth-level" value="organise"> Read and organise: also tag, rename, move, sort, Trash and albums</label>
-      <label class="sort-check"><input type="radio" name="oauth-level" value="write"> Read, organise and write: also make and change files</label>
-      <label class="sort-check"><input type="checkbox" data-oauth="approve" checked> Ask me before each change</label>
-    </fieldset>
-    <div class="dialog-actions">
-      <button type="button" data-oauth="deny">Don't allow</button>
-      <span class="spacer"></span>
-      <button type="button" class="primary" data-oauth="allow">Allow</button>
-    </div>
-  </form>`;
-  const field = (name) => dialog.querySelector(`[data-oauth="${name}"]`);
-  const paintFolders = () => {
-    field("folders").innerHTML = folders.length ? folders.map((folder) => `<span class="tag-chip agent-chip">${esc(folder)}</span>`).join(" ") : `<p class="muted">No folders chosen yet.</p>`;
-  };
-  paintFolders();
-  field("add").addEventListener("click", async () => {
-    const folder = await pickFolder({ title: "A folder it can use", ok: "Add this folder" });
-    if (folder === null || folder === undefined || folder === "") return;
-    if (!folders.includes(folder)) folders.push(folder);
-    paintFolders();
-  });
-  const answer = async (deny) => {
-    const scope = dialog.querySelector('input[name="oauth-scope"]:checked').value;
-    const chosen = scope === "whole" ? [""] : folders;
-    if (!deny && !chosen.length) return toast("Add at least one folder, or choose the whole library", true);
-    for (const button of dialog.querySelectorAll("button")) button.disabled = true;
-    try {
-      const level = dialog.querySelector('input[name="oauth-level"]:checked').value;
-      const result = await api("/api/oauth/approve", { method: "POST", json: { ...params, deny, folders: chosen, level, approve: level !== "read" && field("approve").checked } });
-      location.href = result.redirect;
-    } catch (err) {
-      toast(err.message, true);
-      for (const button of dialog.querySelectorAll("button")) button.disabled = false;
-    }
-  };
-  field("deny").addEventListener("click", () => answer(true));
-  field("allow").addEventListener("click", () => answer(false));
+  // The same choices as making a key: Files, Journal, Organise, Write, and which folders.
   dialog.addEventListener("cancel", (event) => event.preventDefault());
+  (await agentKeysModule()).connectForm(dialog, client, params);
   dialog.showModal();
 }
 

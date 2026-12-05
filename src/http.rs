@@ -6920,6 +6920,9 @@ struct OAuthApproveBody {
     folders: Vec<String>,
     #[serde(default = "read_level")]
     level: String,
+    /// Files, Journal, Organise and Write, as when a key is made; `level` is for older pages.
+    #[serde(default)]
+    scopes: Option<crate::agent_keys::Scopes>,
     #[serde(default)]
     approve: bool,
 }
@@ -6945,7 +6948,12 @@ async fn oauth_approve(State(state): State<std::sync::Arc<AppState>>, headers: H
         return Ok(Json(json!({ "redirect": with_params(&body.request.redirect_uri, &[("error", "access_denied"), ("state", &body.request.state), ("iss", &origin)]) })));
     }
     let now = chrono::Utc::now().timestamp();
-    let (key_id, token) = crate::agent_keys::create(&mut conn, &state.root, user.id, &crate::oauth::key_name(&client), &body.level, body.approve, &body.folders, None, now)
+    let name = crate::oauth::key_name(&client);
+    let made = match body.scopes {
+        Some(scopes) => crate::agent_keys::create_scoped(&mut conn, &state.root, user.id, &name, scopes, body.approve, &body.folders, None, now),
+        None => crate::agent_keys::create(&mut conn, &state.root, user.id, &name, &body.level, body.approve, &body.folders, None, now),
+    };
+    let (key_id, token) = made
         .map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err))?;
     let code = crate::oauth::approve(&conn, &body.request, key_id, &token, now).map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err))?;
     drop(conn);
@@ -13378,5 +13386,111 @@ mod tests {
             .body(Body::from(json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }).to_string())).unwrap();
         let reply: serde_json::Value = serde_json::from_slice(&body_bytes(app.clone().oneshot(request).await.unwrap()).await).unwrap();
         assert!(reply["result"]["instructions"].as_str().unwrap().contains("README.md"));
+    }
+
+    #[tokio::test]
+    async fn mcp_clients_connect_with_oauth() {
+        let (root, data) = scratch();
+        let state = Arc::new(new_state(root.clone(), data, false, false, false, false, crate::update::UpdateConfig::default()).unwrap());
+        std::fs::create_dir_all(root.join("Docs")).unwrap();
+        std::fs::write(root.join("Docs/a.txt"), "hello").unwrap();
+        {
+            let conn = state.db.lock().unwrap();
+            db::create_user(&conn, "ada", "longenough").unwrap();
+            db::create_user(&conn, "bo", "longenough2").unwrap();
+            conn.execute("UPDATE users SET is_admin = 0 WHERE username = 'bo'", []).unwrap();
+        }
+        let app = router(state.clone());
+        let send = |request: Request<Body>| {
+            let response = app.clone().oneshot(request);
+            async move {
+                let response = response.await.unwrap();
+                let (status, headers) = (response.status(), response.headers().clone());
+                (status, headers, serde_json::from_slice::<serde_json::Value>(&body_bytes(response).await).unwrap_or_default())
+            }
+        };
+        let sign_in = |username: &'static str, password: &'static str| {
+            let login = Request::builder().method("POST").uri("/api/login").header("content-type", "application/json").header("x-ownnas", "1")
+                .body(Body::from(json!({ "username": username, "password": password }).to_string())).unwrap();
+            let response = app.clone().oneshot(login);
+            async move { response.await.unwrap().headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string() }
+        };
+        let (ada, bo) = (sign_in("ada", "longenough").await, sign_in("bo", "longenough2").await);
+        let mcp = |token: String, method: &'static str| Request::builder().method("POST").uri("/mcp").header("authorization", format!("Bearer {token}")).header("content-type", "application/json")
+            .body(Body::from(json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": {} }).to_string())).unwrap();
+        let form = |body: String| Request::builder().method("POST").uri("/oauth/token").header("content-type", "application/x-www-form-urlencoded").body(Body::from(body)).unwrap();
+        let approve = |cookie: String, body: serde_json::Value| Request::builder().method("POST").uri("/api/oauth/approve").header("cookie", cookie).header("x-ownnas", "1")
+            .header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
+
+        // Without a key, /mcp says where to sign in, and the metadata says how.
+        let (status, headers, _) = send(Request::builder().method("POST").uri("/mcp").header("content-type", "application/json").body(Body::from("{}")).unwrap()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(headers[header::WWW_AUTHENTICATE].to_str().unwrap().contains("/.well-known/oauth-protected-resource"));
+        let (_, _, resource) = send(Request::builder().uri("/.well-known/oauth-protected-resource").body(Body::empty()).unwrap()).await;
+        assert!(resource["resource"].as_str().unwrap().ends_with("/mcp"));
+        let (_, _, server) = send(Request::builder().uri("/.well-known/oauth-authorization-server").body(Body::empty()).unwrap()).await;
+        assert_eq!(server["code_challenge_methods_supported"], json!(["S256"]));
+
+        // The client registers itself, and the browser goes to the approval page.
+        let redirect = "https://claude.ai/api/mcp/auth_callback";
+        let (status, _, client) = send(Request::builder().method("POST").uri("/oauth/register").header("content-type", "application/json")
+            .body(Body::from(json!({ "client_name": "Claude", "redirect_uris": [redirect] }).to_string())).unwrap()).await;
+        assert_eq!(status, StatusCode::CREATED, "{client}");
+        let client_id = client["client_id"].as_str().unwrap().to_string();
+        let verifier = "a-verifier-long-enough-for-pkce-0123456789abcdef";
+        let challenge = crate::oauth::base64url_for_tests(&<sha2::Sha256 as sha2::Digest>::digest(verifier.as_bytes()));
+        let request = json!({ "client_id": client_id, "redirect_uri": redirect, "code_challenge": challenge, "code_challenge_method": "S256", "state": "xyz", "response_type": "code", "scope": "mcp" });
+        let query = with_params("/oauth/authorize", &[("client_id", &client_id), ("redirect_uri", redirect), ("code_challenge", &challenge), ("code_challenge_method", "S256"), ("state", "xyz"), ("response_type", "code")]);
+        let (status, headers, _) = send(Request::builder().uri(&query).body(Body::empty()).unwrap()).await;
+        assert_eq!(status, StatusCode::FOUND);
+        assert!(headers[header::LOCATION].to_str().unwrap().starts_with("/#oauth?"));
+
+        // Only an administrator approves, choosing what its key may use as when a key is made.
+        let mut answer = request.clone();
+        answer["scopes"] = json!({ "files": true, "journal": true });
+        answer["folders"] = json!(["Docs"]);
+        let (status, _, _) = send(approve(bo.clone(), answer.clone())).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _, approved) = send(approve(ada.clone(), answer)).await;
+        assert_eq!(status, StatusCode::OK, "{approved}");
+        let back = approved["redirect"].as_str().unwrap();
+        assert!(back.starts_with(redirect) && back.contains("state=xyz"), "{back}");
+        let code = back.split("code=").nth(1).unwrap().split('&').next().unwrap().to_string();
+
+        // A wrong verifier gets nothing, and the code is then spent.
+        let exchange = |code: &str, verifier: &str| form(format!("grant_type=authorization_code&code={code}&client_id={client_id}&redirect_uri={}&code_verifier={verifier}", with_params("", &[("u", redirect)]).trim_start_matches("?u=")));
+        let (status, _, refused) = send(exchange(&code, "not-the-verifier")).await;
+        assert_eq!((status, refused["error"].clone()), (StatusCode::BAD_REQUEST, json!("invalid_grant")));
+        let (status, _, _) = send(exchange(&code, verifier)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Again, rightly: a token that works on /mcp with the tools of the scopes chosen.
+        let (_, _, approved) = send(approve(ada.clone(), { let mut again = request.clone(); again["scopes"] = json!({ "files": true, "journal": true }); again["folders"] = json!(["Docs"]); again })).await;
+        let code = approved["redirect"].as_str().unwrap().split("code=").nth(1).unwrap().split('&').next().unwrap().to_string();
+        let (status, _, tokens) = send(exchange(&code, verifier)).await;
+        assert_eq!(status, StatusCode::OK, "{tokens}");
+        let access = tokens["access_token"].as_str().unwrap().to_string();
+        let (status, _, tools) = send(mcp(access.clone(), "tools/list")).await;
+        assert_eq!(status, StatusCode::OK);
+        let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().filter_map(|tool| tool["name"].as_str()).collect();
+        assert!(names.contains(&"list_folder") && names.contains(&"journal_log"), "{names:?}");
+        assert!(!names.contains(&"move"), "{names:?}");
+        let keys = crate::agent_keys::list(&state.db.lock().unwrap()).unwrap();
+        let key = keys.iter().find(|key| key.name == "Claude (connected)").unwrap();
+        assert!(key.scopes.files && key.scopes.journal && !key.scopes.organise);
+
+        // A refresh turns the secret over: the new token works, the old one no longer.
+        let refresh = tokens["refresh_token"].as_str().unwrap();
+        let (status, _, renewed) = send(form(format!("grant_type=refresh_token&refresh_token={refresh}&client_id={client_id}"))).await;
+        assert_eq!(status, StatusCode::OK, "{renewed}");
+        assert_eq!(send(mcp(access, "tools/list")).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(send(mcp(renewed["access_token"].as_str().unwrap().to_string(), "tools/list")).await.0, StatusCode::OK);
+
+        // Don't allow: the client hears access_denied, and no key is made.
+        let mut refusal = request.clone();
+        refusal["deny"] = json!(true);
+        let (_, _, denied) = send(approve(ada.clone(), refusal)).await;
+        assert!(denied["redirect"].as_str().unwrap().contains("error=access_denied"));
+        assert_eq!(crate::agent_keys::list(&state.db.lock().unwrap()).unwrap().len(), keys.len());
     }
 }

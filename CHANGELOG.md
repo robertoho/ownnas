@@ -2,6 +2,19 @@
 
 What changed in each version of the OwnNAS server. The apps say what is new in their own stores.
 
+## 0.9.24
+
+AI agents (MCP):
+
+- **Connecting with OAuth chooses like making a key.** The approval page offers Files, Journal,
+  Organise and Write, which folders or the whole library, and asking before each change, so a
+  client connected with OAuth can be given the journal. Before, it offered only the old Read,
+  Organise and Write levels.
+- The sign-in page says when an app is asking to connect, and after signing in the approval
+  opens.
+- The whole OAuth flow (discovery, registration, approval, code with PKCE, token, refresh) is
+  tested end to end, and the README explains how to connect with it.
+
 ## 0.9.23
 
 Folders explain themselves, to people and to AI agents:
