@@ -67,13 +67,13 @@ fn io_err(err: std::io::Error) -> ApiError {
 
 impl Api {
     pub fn account(&self) -> Result<Account, ApiError> {
-        let response = self.request("GET", "/api/me").fetch()?;
+        let response = self.asking("GET", "/api/me").fetch()?;
         response.into_json().map_err(io_err)
     }
 
     /// How large a file on the server is, to confirm an upload arrived whole.
     pub fn file_size(&self, path: &str) -> Result<u64, ApiError> {
-        let response = self.request("GET", "/api/meta").query("path", path).fetch()?;
+        let response = self.asking("GET", "/api/meta").query("path", path).fetch()?;
         let meta: serde_json::Value = response.into_json().map_err(io_err)?;
         meta["size"].as_u64().ok_or_else(|| ApiError::Other("The server did not say how large the file is".into()))
     }
@@ -85,7 +85,7 @@ impl Api {
 
     /// Lists one folder, with hidden files (names starting with a dot) when `hidden`.
     pub fn list_with(&self, path: &str, hidden: bool) -> Result<Folder, ApiError> {
-        let mut request = self.request("GET", "/api/list").query("path", path);
+        let mut request = self.asking("GET", "/api/list").query("path", path);
         if hidden {
             request = request.query("hidden", "1");
         }

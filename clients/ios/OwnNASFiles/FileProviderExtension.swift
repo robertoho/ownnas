@@ -605,31 +605,7 @@ enum ChangeFeed {
                     else { try relistChanges(provider, Anchor(cursor: feed.cursor, tops: [""]), to: observer) }
                     return
                 }
-                let writable = provider.writable()
-                var updated: [NSFileProviderItem] = []
-                var deleted: [NSFileProviderItemIdentifier] = []
-                var skipped = 0
-                for change in feed.changes {
-                    let parent = (change.path as NSString).deletingLastPathComponent
-                    if let folder, parent != folder { continue }
-                    // Only what is in a folder the system has: the rest it lists when opened.
-                    if folder == nil, !change.deleted, !provider.ids.visited(parent) {
-                        skipped += 1
-                        continue
-                    }
-                    if change.deleted {
-                        // Only items the system knows; what was inside a folder goes with it.
-                        if let id = provider.ids.known(change.path) {
-                            deleted.append(id)
-                            provider.ids.removed(change.path)
-                        }
-                    } else {
-                        updated.append(FileItem(path: change.path, name: (change.path as NSString).lastPathComponent, isFolder: change.dir, size: change.size, modified: change.modified, writable: writable, ids: provider.ids))
-                    }
-                }
-                changeLog.notice("told: \(updated.count) updated, \(deleted.count) deleted, \(skipped) in folders not shown yet")
-                if !deleted.isEmpty { observer.didDeleteItems(withIdentifiers: deleted) }
-                if !updated.isEmpty { observer.didUpdate(updated) }
+                tell(provider, feed.changes, in: folder, to: observer)
                 observer.finishEnumeratingChanges(upTo: NSFileProviderSyncAnchor(Data(feed.cursor.utf8)), moreComing: false)
             } catch {
                 changeLog.error("changes failed: \(String(describing: error), privacy: .public)")
@@ -638,63 +614,133 @@ enum ChangeFeed {
         }
     }
 
+    /// Tells the system about `changes` from the feed: everywhere, or (with `folder`) just in
+    /// that folder.
+    private static func tell(_ provider: FileProviderExtension, _ changes: [Change], in folder: String?, to observer: NSFileProviderChangeObserver) {
+        let writable = provider.writable()
+        var updated: [NSFileProviderItem] = []
+        var deleted: [NSFileProviderItemIdentifier] = []
+        var skipped = 0
+        for change in changes {
+            let parent = (change.path as NSString).deletingLastPathComponent
+            if let folder, parent != folder { continue }
+            // Only what is in a folder the system has: the rest it lists when opened.
+            if folder == nil, !change.deleted, !provider.ids.visited(parent) {
+                skipped += 1
+                continue
+            }
+            if change.deleted {
+                // Only items the system knows; what was inside a folder goes with it.
+                if let id = provider.ids.known(change.path) {
+                    deleted.append(id)
+                    provider.ids.removed(change.path)
+                }
+            } else {
+                updated.append(FileItem(path: change.path, name: (change.path as NSString).lastPathComponent, isFolder: change.dir, size: change.size, modified: change.modified, writable: writable, ids: provider.ids))
+            }
+        }
+        changeLog.notice("told: \(updated.count) updated, \(deleted.count) deleted, \(skipped) in folders not shown yet")
+        if !deleted.isEmpty { observer.didDeleteItems(withIdentifiers: deleted) }
+        if !updated.isEmpty { observer.didUpdate(updated) }
+    }
+
+    /// The most feed changes told between two batches of folders listed again (with a batch,
+    /// well under the 20,000 items the system takes at a time).
+    static let feedBetweenBatches = 2_000
+
     /// Tells the system the next batch of what is in the folders `state` lists again, and what it
     /// has there that is gone. Until all are told, the anchor says where that got to and the system
     /// asks again at once; then it moves to the cursor (taken before listing, so a change made
     /// meanwhile comes again next time).
+    ///
+    /// Listing thousands of folders takes minutes, so between batches what the feed says changed
+    /// since the cursor is told too, and the cursor moves on: a file uploaded meanwhile shows
+    /// without waiting for the whole listing.
     private static func relistChanges(_ provider: FileProviderExtension, _ state: Anchor, to observer: NSFileProviderChangeObserver) throws {
+        var cursor = state.cursor
+        if state.from == nil {
+            // Starting: the cursor is taken now, so the feed says what changes while listing.
+            // (A Refresh kept the old one, which may be from before the server last restarted:
+            // it then expired once the listing was done, and everything was listed again.)
+            if let fresh = try? provider.call({ try provider.server().changes(cursor: "", waitSeconds: 0) }).cursor { cursor = fresh }
+        } else if let feed = try? provider.call({ try provider.server().changes(cursor: cursor, waitSeconds: 0) }), !feed.expired, feed.watching || feed.scanning, feed.changes.count <= feedBetweenBatches {
+            changeLog.notice("changes while listing again, from \(cursor, privacy: .public): \(feed.changes.count) to \(feed.cursor, privacy: .public)")
+            if !feed.changes.isEmpty { tell(provider, feed.changes, in: nil, to: observer) }
+            cursor = feed.cursor
+        }
         let next = try relist(provider, under: state.tops ?? [""], from: state.from) { items, gone in
             if !gone.isEmpty { observer.didDeleteItems(withIdentifiers: gone) }
             if !items.isEmpty { observer.didUpdate(items) }
         }
         if let next {
-            observer.finishEnumeratingChanges(upTo: Anchor(cursor: state.cursor, tops: state.tops, from: next).encoded, moreComing: true)
+            observer.finishEnumeratingChanges(upTo: Anchor(cursor: cursor, tops: state.tops, from: next).encoded, moreComing: true)
         } else {
             // Done: what changed after the cursor comes next.
-            observer.finishEnumeratingChanges(upTo: Anchor(cursor: state.cursor).encoded, moreComing: true)
+            observer.finishEnumeratingChanges(upTo: Anchor(cursor: cursor).encoded, moreComing: true)
         }
     }
 
-    /// Lists every folder the system has under `tops` again, a folder at a time, from `from` on:
-    /// what is in it now, and the identifiers of what the system has that is no longer there (a
-    /// folder gone takes what was inside it along). Stops after about `batch` items and returns
-    /// where it got to, or nil when it is done.
+    /// Folders listed at the same time.
+    static let listedTogether = 8
+    /// The longest a batch of folders listed again takes before it ends (and the feed is read).
+    static let batchSeconds: TimeInterval = 20
+
+    /// Lists every folder the system has under `tops` again, from `from` on (several folders at a
+    /// time): what is in it now, and the identifiers of what the system has that is no longer
+    /// there (a folder gone takes what was inside it along). Stops after about `batch` items or
+    /// `batchSeconds` and returns where it got to, or nil when it is done.
     static func relist(_ provider: FileProviderExtension, under tops: [String] = [""], from: Place? = nil, report: ([NSFileProviderItem], [NSFileProviderItemIdentifier]) -> Void) throws -> Place? {
         let writable = provider.writable()
         let started = Date()
         var listed = 0
         var told = 0
         let inside = { (folder: String) in tops.contains { $0.isEmpty || folder == $0 || folder.hasPrefix($0 + "/") } }
-        for folder in provider.ids.visitedFolders() where inside(folder) {
-            // Folders before where the last batch ended were told then (the list is sorted).
-            if let from, folder < from.folder { continue }
-            // Inside a folder found gone a moment ago.
-            if !provider.ids.visited(folder) { continue }
-            let skip = from?.folder == folder ? from?.told ?? 0 : 0
-            if told >= batch {
-                changeLog.notice("Listed \(listed) folders again in \(Date().timeIntervalSince(started), format: .fixed(precision: 1)) s, more to come")
-                return Place(folder: folder, told: skip)
+        // Folders before where the last batch ended were told then (the list is sorted).
+        let folders = provider.ids.visitedFolders().filter { folder in inside(folder) && (from.map { folder >= $0.folder } ?? true) }
+        var start = 0
+        while start < folders.count {
+            let group = Array(folders[start..<min(start + listedTogether, folders.count)])
+            start += group.count
+            // Listed together; told in order, below.
+            var answers = [Result<[Entry], Error>?](repeating: nil, count: group.count)
+            let answersLock = NSLock()
+            DispatchQueue.concurrentPerform(iterations: group.count) { index in
+                // Inside a folder found gone a moment ago: not asked for.
+                guard provider.ids.visited(group[index]) else { return }
+                let answer = Result { try provider.call { try provider.server().list(path: group[index]) }.entries.sorted { $0.name < $1.name } }
+                answersLock.lock()
+                answers[index] = answer
+                answersLock.unlock()
             }
-            let entries: [Entry]
-            do {
-                entries = try provider.call { try provider.server().list(path: folder) }.entries.sorted { $0.name < $1.name }
-            } catch ClientError.NotFound where !folder.isEmpty {
-                let id = provider.ids.known(folder)
-                provider.ids.removed(folder)
-                report([], id.map { [$0] } ?? [])
-                told += 1
-                continue
-            }
-            // What is gone is found once, with the folder's first batch.
-            let gone = skip == 0 ? provider.ids.listed(folder, names: Set(entries.map(\.name))) : []
-            let end = min(entries.count, skip + max(batch - told - gone.count, 0))
-            let items = skip < end ? entries[skip..<end].map { FileItem($0, writable: writable, ids: provider.ids) } : []
-            report(items, gone)
-            told += gone.count + items.count
-            listed += 1
-            if end < entries.count {
-                changeLog.notice("Listed \(listed) folders again in \(Date().timeIntervalSince(started), format: .fixed(precision: 1)) s, more to come")
-                return Place(folder: folder, told: end)
+            for (index, folder) in group.enumerated() {
+                // Inside a folder found gone a moment ago.
+                guard provider.ids.visited(folder), let answer = answers[index] else { continue }
+                let skip = from?.folder == folder ? from?.told ?? 0 : 0
+                if told >= batch || (told > 0 && Date().timeIntervalSince(started) > batchSeconds) {
+                    changeLog.notice("Listed \(listed) folders again in \(Date().timeIntervalSince(started), format: .fixed(precision: 1)) s, more to come")
+                    return Place(folder: folder, told: skip)
+                }
+                let entries: [Entry]
+                do {
+                    entries = try answer.get()
+                } catch ClientError.NotFound where !folder.isEmpty {
+                    let id = provider.ids.known(folder)
+                    provider.ids.removed(folder)
+                    report([], id.map { [$0] } ?? [])
+                    told += 1
+                    continue
+                }
+                // What is gone is found once, with the folder's first batch.
+                let gone = skip == 0 ? provider.ids.listed(folder, names: Set(entries.map(\.name))) : []
+                let end = min(entries.count, skip + max(batch - told - gone.count, 0))
+                let items = skip < end ? entries[skip..<end].map { FileItem($0, writable: writable, ids: provider.ids) } : []
+                report(items, gone)
+                told += gone.count + items.count
+                listed += 1
+                if end < entries.count {
+                    changeLog.notice("Listed \(listed) folders again in \(Date().timeIntervalSince(started), format: .fixed(precision: 1)) s, more to come")
+                    return Place(folder: folder, told: end)
+                }
             }
         }
         changeLog.notice("Listed \(listed) folders again in \(Date().timeIntervalSince(started), format: .fixed(precision: 1)) s")

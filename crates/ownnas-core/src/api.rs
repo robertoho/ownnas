@@ -117,6 +117,9 @@ impl Fetch for ureq::Request {
     }
 }
 
+/// How long a short answer may take: more than the change feed's longest wait (55 s).
+pub(crate) const ANSWER_DEADLINE: Duration = Duration::from_secs(120);
+
 impl Api {
     /// `ca_pem` adds a private CA (such as the one `ownnas tls` generates) to the public roots.
     pub fn new(server: &str, token: Option<String>, ca_pem: Option<&[u8]>) -> Result<Self, String> {
@@ -162,6 +165,14 @@ impl Api {
             }
             other => other,
         }
+    }
+
+    /// [`Api::request`] for a short answer (JSON, a listing, the change feed): it gives up after
+    /// [`ANSWER_DEADLINE`]. ureq drops `timeout_read` from a connection it takes from its pool,
+    /// so without a deadline a reused connection that died quietly (the Mac slept, the network
+    /// changed) waits for ever; this is what stopped the Mac app following the change feed.
+    pub(crate) fn asking(&self, method: &str, path: &str) -> ureq::Request {
+        self.request(method, path).timeout(ANSWER_DEADLINE)
     }
 
     pub(crate) fn request(&self, method: &str, path: &str) -> ureq::Request {

@@ -30,7 +30,7 @@ fn read_json<T: DeserializeOwned>(response: ureq::Response) -> Result<T, ApiErro
 impl Api {
     /// GETs `path` with `query` and reads the JSON answer.
     pub fn get_json<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> Result<T, ApiError> {
-        let mut request = self.request("GET", path);
+        let mut request = self.asking("GET", path);
         for (key, value) in query {
             request = request.query(key, value);
         }
@@ -43,7 +43,7 @@ impl Api {
     /// Sends JSON with `method` (POST, PATCH, DELETE) and reads the JSON answer.
     pub fn send_json<T: DeserializeOwned>(&self, method: &str, path: &str, query: &[(&str, &str)], body: Value) -> Result<T, ApiError> {
         let build = || {
-            let mut request = self.request(method, path);
+            let mut request = self.asking(method, path);
             for (key, value) in query {
                 request = request.query(key, value);
             }

@@ -29,7 +29,12 @@ final class MacHub: ObservableObject {
             #endif
             await syncDomains()
             await checkAllowed()
-            for server in servers where store.token(server.id) != nil { watch(server) }
+            for server in servers {
+                var token = store.token(server.id)
+                if token == nil { token = await domainToken(server.id) }
+                if token?.isEmpty == false { watch(server) }
+                else { feedLog.error("\(server.id, privacy: .public): no token, so the change feed is not followed") }
+            }
             #if DEBUG
             // Tests sign in without the window: OWNNAS_TEST_ADDRESS, _USER and _PASSWORD (and
             // _CODE for an account with two-factor sign-in).
@@ -191,7 +196,10 @@ final class MacHub: ObservableObject {
             while !Task.isCancelled {
                 do {
                     if server == nil {
-                        guard let token = store.token(saved.id) else { throw ClientError.Unauthorized }
+                        // The token Finder's location was given, when the Keychain has none.
+                        var token = store.token(saved.id)
+                        if token == nil { token = await self?.domainToken(saved.id) }
+                        guard let token, !token.isEmpty else { throw ClientError.Unauthorized }
                         server = try Server(address: saved.address, token: token, caPem: saved.caPem.map { Data($0.utf8) }, pinned: saved.pinned, headers: saved.headers)
                     }
                     let connection = server!
@@ -215,14 +223,19 @@ final class MacHub: ObservableObject {
                         self?.tellFinder(saved.id)
                     }
                 } catch ClientError.Unauthorized {
+                    // Kept trying: signing in again in the window starts a new watch, and a token
+                    // that could not be read a moment ago may be readable later.
+                    server = nil
+                    feedLog.error("\(saved.id, privacy: .public): the change feed was refused (signed out?), trying again in 5 minutes")
                     self?.status[saved.id] = "Signed out by the server: sign in again"
-                    return
+                    try? await Task.sleep(for: .seconds(300))
                 } catch ClientError.NotFound {
                     // A server from before the change feed.
                     self?.status[saved.id] = "Connected. Finder looks for changes every minute (update the server for them to show at once)"
                     try? await Task.sleep(for: .seconds(60))
                     self?.tellFinder(saved.id)
                 } catch is CancellationError {
+                    feedLog.notice("\(saved.id, privacy: .public): stopped following the change feed")
                     return
                 } catch {
                     server = nil
@@ -232,6 +245,12 @@ final class MacHub: ObservableObject {
                 }
             }
         }
+    }
+
+    /// The token handed to the server's Finder location (see `syncDomains`).
+    private func domainToken(_ id: String) async -> String? {
+        let domains = (try? await NSFileProviderManager.domains()) ?? []
+        return domains.first { $0.identifier.rawValue == id }?.userInfo?["token"] as? String
     }
 
     /// Lists every folder Finder has of this server again (Refresh in Finder in the menu).
