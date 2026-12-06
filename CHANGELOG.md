@@ -2,6 +2,21 @@
 
 What changed in each version of the OwnNAS server. The apps say what is new in their own stores.
 
+## 0.9.25
+
+Apps:
+
+- **Finder shows new files again without a Refresh.** A connection to the server that died
+  quietly (the Mac slept, the network changed) could leave the Mac app waiting on the change feed
+  for ever, so Finder was never told of changes. Short requests (the change feed, folder
+  listings) now give up after two minutes on every connection, in all the apps.
+- The Mac app keeps following the change feed when the server refuses it for a moment, says so
+  in its log, and uses the token it gave Finder when the Keychain has none.
+- **Refresh in Finder is faster and shows changes meanwhile.** Folders are listed eight at a
+  time, a Refresh starts from a fresh cursor (before, one from before the server last restarted
+  made it list everything twice), and files uploaded during a long Refresh show within about
+  20 seconds instead of after it.
+
 ## 0.9.24
 
 AI agents (MCP):
