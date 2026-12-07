@@ -2,6 +2,15 @@
 
 What changed in each version of the OwnNAS server. The apps say what is new in their own stores.
 
+## 0.9.28
+
+Fixes:
+
+- **Updating from the web page restarts the server again.** After installing an update the
+  server stopped answering but could wait for ever for background work to end, so systemd never
+  started the new version and the server stayed down until it was killed. It now exits within
+  5 seconds.
+
 ## 0.9.27
 
 (0.9.26 was not published: a security advisory for serde_json stopped its build.)
