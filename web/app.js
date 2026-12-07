@@ -2105,6 +2105,7 @@ function smartState(feature, data, stage) {
   if (d && d.downloading) return `Downloading the model… ${Math.floor((d.done / Math.max(1, d.total)) * 100)}%`;
   if (d && d.error) return `Could not download the model: ${d.error}`;
   if (!feature.ready) return "Waiting to download the model…";
+  if (data.counting) return "Counting the photos…";
   const done = stage === "faces" ? data.scanned : data.described;
   const all = stage === "faces" ? data.images : data.photos;
   if (done < all) return `${Number(done).toLocaleString()} of ${Number(all).toLocaleString()} photos done${data.status.analyzing === stage ? "" : " (waiting for the scan and thumbnails)"}`;
