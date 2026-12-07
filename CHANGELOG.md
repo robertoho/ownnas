@@ -2,7 +2,7 @@
 
 What changed in each version of the OwnNAS server. The apps say what is new in their own stores.
 
-## Unreleased
+## 0.9.31
 
 New:
 
