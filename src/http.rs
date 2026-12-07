@@ -425,6 +425,7 @@ pub fn router(state: std::sync::Arc<AppState>) -> Router {
         .route("/api/agent-keys/attention", get(agent_key_attention))
         .route("/api/agent-keys/changes", get(agent_key_changes))
         .route("/api/agent-keys/changes/decide", post(decide_agent_change))
+        .route("/api/agent-keys/changes/offer", get(agent_offer_file))
         .route("/api/agent-keys/changes/undo", post(undo_agent_change))
         .route("/api/agent-keys/changes/undo-since", post(undo_agent_changes_since))
         .route("/api/list", get(list))
@@ -708,6 +709,7 @@ pub async fn serve_https(
         open_url(&format!("https://127.0.0.1:{}", bound.port()));
     }
     start_agent_services(state.clone()).await;
+    crate::mcp_offers::start_expiring(state.clone());
     let handle = axum_server::Handle::new();
     let shutdown_handle = handle.clone();
     let shutdown_state = state.clone();
@@ -766,6 +768,7 @@ where
     }
     print_banner(&state, bound, "http");
     start_agent_services(state.clone()).await;
+    crate::mcp_offers::start_expiring(state.clone());
     if open_browser {
         let url = format!("http://127.0.0.1:{}", bound.port());
         open_url(&url);
@@ -11426,6 +11429,7 @@ struct AgentKeyLogQuery {
 async fn list_agent_keys(State(state): State<std::sync::Arc<AppState>>, headers: HeaderMap) -> Result<impl IntoResponse, ApiError> {
     let (user, _) = require_user(&state, &headers)?;
     require_admin(&user)?;
+    crate::mcp_offers::expire(&state);
     let conn = state.db.lock().unwrap_or_else(|err| err.into_inner());
     let keys = crate::agent_keys::list(&conn).map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err))?;
     let pending = crate::agent_keys::changes(&conn, None, Some("pending"), 1000).map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err))?;
@@ -11528,6 +11532,9 @@ struct AgentKeySettingsBody {
     upload_mb: Option<u32>,
     #[serde(default)]
     read_only: Vec<String>,
+    /// Of `read_only`, the folders the key may offer files to, for a person to accept.
+    #[serde(default)]
+    offers: Vec<String>,
     /// The only file extensions the key may use ("md", ".txt"…); empty or left out for all.
     #[serde(default)]
     extensions: Vec<String>,
@@ -11579,7 +11586,7 @@ async fn set_agent_key_settings(
         }
     }
     let extensions = crate::agent_keys::clean_extensions(&body.extensions).map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err))?;
-    let settings = crate::agent_keys::KeySettings { tools: body.tools, calls_per_minute: body.calls_per_minute, daily_changes: body.daily_changes, read_only: body.read_only, extensions, upload_mb: body.upload_mb };
+    let settings = crate::agent_keys::KeySettings { tools: body.tools, calls_per_minute: body.calls_per_minute, daily_changes: body.daily_changes, read_only: body.read_only, offers: body.offers, extensions, upload_mb: body.upload_mb };
     let changed = {
         let conn = state.db.lock().unwrap_or_else(|err| err.into_inner());
         crate::agent_keys::set_settings(&conn, body.id, &settings).map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err))?
@@ -11726,6 +11733,7 @@ async fn agent_key_changes(
 ) -> Result<impl IntoResponse, ApiError> {
     let (user, _) = require_user(&state, &headers)?;
     require_admin(&user)?;
+    crate::mcp_offers::expire(&state);
     let conn = state.db.lock().unwrap_or_else(|err| err.into_inner());
     let changes = crate::agent_keys::changes(&conn, query.id, query.status.as_deref().filter(|status| !status.is_empty()), query.limit.unwrap_or(200))
         .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err))?;
@@ -11736,6 +11744,32 @@ async fn agent_key_changes(
 struct AgentDecisionBody {
     id: i64,
     approve: bool,
+}
+
+#[derive(Deserialize)]
+struct AgentOfferQuery {
+    id: i64,
+    #[serde(default)]
+    download: bool,
+}
+
+/// The file an agent offered, to look at before accepting or declining it.
+async fn agent_offer_file(
+    State(state): State<std::sync::Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<AgentOfferQuery>,
+) -> Result<Response, ApiError> {
+    let (user, _) = require_user(&state, &headers)?;
+    require_admin(&user)?;
+    let change = {
+        let conn = state.db.lock().unwrap_or_else(|err| err.into_inner());
+        crate::agent_keys::change(&conn, query.id).map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err))?
+    };
+    let found = change.as_ref().and_then(|change| crate::mcp_offers::file_of(&state, change).map(|path| (path, change.arguments["name"].as_str().unwrap_or("file").to_string())));
+    let Some((path, name)) = found else {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "That offer is no longer waiting"));
+    };
+    send_file(&headers, &path, &name, query.download).await
 }
 
 /// Carries out a change an agent asked for, or declines it.
@@ -13200,6 +13234,122 @@ mod tests {
         // before the key is known.
         let request = Request::builder().method("POST").uri("/mcp").header("content-type", "application/json").body(Body::from(vec![b' '; 2 * 1024 * 1024])).unwrap();
         assert_eq!(app.clone().oneshot(request).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn agents_offer_files_for_folders_they_may_only_read() {
+        let (root, data) = scratch();
+        let state = Arc::new(new_state(root.clone(), data, false, false, false, false, crate::update::UpdateConfig::default()).unwrap());
+        for folder in ["Docs", "Signed", "Inbox"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        std::fs::write(root.join("Docs/old.txt"), "old").unwrap();
+        let token = {
+            let mut conn = state.db.lock().unwrap();
+            db::create_user(&conn, "ada", "longenough").unwrap();
+            let ada_id: i64 = conn.query_row("SELECT id FROM users WHERE username = 'ada'", [], |row| row.get(0)).unwrap();
+            let folders = ["Docs".to_string(), "Signed".to_string(), "Inbox".to_string()];
+            let (id, token) = crate::agent_keys::create(&mut conn, &root, ada_id, "offerer", "write", false, &folders, None, chrono::Utc::now().timestamp()).unwrap();
+            let settings = crate::agent_keys::KeySettings {
+                tools: None,
+                calls_per_minute: None,
+                daily_changes: None,
+                read_only: vec!["Docs".into(), "Signed".into()],
+                // Offers only count for a read-only folder: "Inbox" is writable anyway.
+                offers: vec!["Docs".into(), "Inbox".into()],
+                extensions: None,
+                upload_mb: None,
+            };
+            crate::agent_keys::set_settings(&conn, id, &settings).unwrap();
+            token
+        };
+        let app = router(state.clone());
+        let tool = |name: &'static str, arguments: serde_json::Value| {
+            let request = Request::builder().method("POST").uri("/mcp").header("host", "nas.example:8443").header("authorization", format!("Bearer {token}")).header("content-type", "application/json")
+                .body(Body::from(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": arguments } }).to_string())).unwrap();
+            let response = app.clone().oneshot(request);
+            async move {
+                let bytes = body_bytes(response.await.unwrap()).await;
+                let reply: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let text = reply["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string();
+                (reply["result"]["isError"] == true, serde_json::from_str::<serde_json::Value>(&text).unwrap_or(json!(text)))
+            }
+        };
+        let status_of = |request: i64| {
+            let tool = &tool;
+            async move {
+                let (_, listed) = tool("pending_changes", json!({})).await;
+                listed["changes"].as_array().unwrap().iter().find(|change| change["request"] == request).map(|change| change["status"].as_str().unwrap().to_string()).unwrap()
+            }
+        };
+        let offers_dir = crate::mcp_offers::dir(&state);
+
+        // Offered: the folder stays as it is, and the file waits apart.
+        let (error, offered) = tool("upload_file", json!({ "path": "Docs", "name": "contract.pdf", "base64": "JVBERi0=" })).await;
+        assert!(!error, "{offered}");
+        assert_eq!(offered["status"], "pending");
+        assert_eq!(offered["offer"], true);
+        let first = offered["request"].as_i64().unwrap();
+        assert!(!root.join("Docs/contract.pdf").exists());
+        assert_eq!(std::fs::read(offers_dir.join(first.to_string())).unwrap(), b"%PDF-");
+        assert_eq!(status_of(first).await, "pending");
+        // Accepted: put in the folder, and the agent is told so.
+        let accepted = crate::mcp_organise::decide(&state, first, true, "ada").await.unwrap();
+        assert_eq!(accepted.status, "done");
+        assert_eq!(std::fs::read(root.join("Docs/contract.pdf")).unwrap(), b"%PDF-");
+        assert!(!offers_dir.join(first.to_string()).exists());
+        assert_eq!(status_of(first).await, "accepted");
+        let (_, accepted) = tool("pending_changes", json!({ "status": "accepted" })).await;
+        assert_eq!(accepted["changes"].as_array().unwrap().len(), 1);
+
+        // A text file written there is offered too; replacing keeps the old text in its history.
+        let (error, offered) = tool("write_file", json!({ "path": "Docs/old.txt", "text": "new", "replace": true })).await;
+        assert!(!error, "{offered}");
+        let second = offered["request"].as_i64().unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("Docs/old.txt")).unwrap(), "old");
+        crate::mcp_organise::decide(&state, second, true, "ada").await.unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("Docs/old.txt")).unwrap(), "new");
+        // It can be undone like any change.
+        crate::mcp_organise::undo(&state, second, "ada").await.unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("Docs/old.txt")).unwrap(), "old");
+
+        // Declined: its file is deleted.
+        let (_, offered) = tool("upload_file", json!({ "path": "Docs", "name": "draft.pdf", "base64": "JVBERi0=" })).await;
+        let third = offered["request"].as_i64().unwrap();
+        crate::mcp_organise::decide(&state, third, false, "ada").await.unwrap();
+        assert!(!root.join("Docs/draft.pdf").exists());
+        assert!(!offers_dir.join(third.to_string()).exists());
+        assert_eq!(status_of(third).await, "declined");
+
+        // Left too long: expired, and its file deleted.
+        let (_, offered) = tool("upload_file", json!({ "path": "Docs", "name": "late.pdf", "base64": "JVBERi0=" })).await;
+        let fourth = offered["request"].as_i64().unwrap();
+        let long_ago = chrono::Utc::now().timestamp() - (crate::mcp_offers::OFFER_DAYS + 1) * 86_400;
+        state.db.lock().unwrap().execute("UPDATE agent_changes SET at = ?2 WHERE id = ?1", rusqlite::params![fourth, long_ago]).unwrap();
+        assert_eq!(status_of(fourth).await, "expired");
+        assert!(!offers_dir.join(fourth.to_string()).exists());
+        assert!(crate::mcp_organise::decide(&state, fourth, true, "ada").await.is_err(), "too late to accept");
+
+        // A big file offered by link waits the same way.
+        let (error, link) = tool("upload_link", json!({ "path": "Docs", "name": "scan.bin" })).await;
+        assert!(!error, "{link}");
+        assert_eq!(link["offer"], true);
+        let upload = link["url"].as_str().unwrap().strip_prefix("http://nas.example:8443").unwrap().to_string();
+        let response = app.clone().oneshot(Request::builder().method("PUT").uri(upload).body(Body::from(vec![7u8; 4096])).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let answer: serde_json::Value = serde_json::from_slice(&body_bytes(response).await).unwrap();
+        assert_eq!(answer["offer"], true);
+        let fifth = answer["request"].as_i64().unwrap();
+        assert!(!root.join("Docs/scan.bin").exists());
+        crate::mcp_organise::decide(&state, fifth, true, "ada").await.unwrap();
+        assert_eq!(std::fs::read(root.join("Docs/scan.bin")).unwrap(), vec![7u8; 4096]);
+
+        // Read-only without offers is refused as before, and a writable folder is written at once.
+        let (error, _) = tool("upload_file", json!({ "path": "Signed", "name": "x.pdf", "base64": "JVBERi0=" })).await;
+        assert!(error);
+        let (error, made) = tool("upload_file", json!({ "path": "Inbox", "name": "x.pdf", "base64": "JVBERi0=" })).await;
+        assert!(!error, "{made}");
+        assert!(root.join("Inbox/x.pdf").exists());
     }
 
     #[tokio::test]

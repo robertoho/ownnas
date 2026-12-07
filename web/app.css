@@ -4811,6 +4811,7 @@ a.archive-entry-name:hover { text-decoration: underline; }
 .agent-scope { border: 0; margin: 0; padding: 0; display: grid; gap: 0.45rem; }
 .agent-scope legend { padding: 0; margin-bottom: 0.3rem; }
 .agent-scope-choice { display: flex; align-items: center; gap: 0.5rem; }
+.agent-offer-choice { margin-left: 1.6rem; font-size: 0.9em; }
 .agent-scope-folders { display: grid; gap: 0.5rem; justify-items: start; margin-left: 1.5rem; }
 .agent-scope-folders[hidden], .agent-log[hidden] { display: none; }
 .agent-scope > .muted { margin: 0 0 0 1.5rem; }

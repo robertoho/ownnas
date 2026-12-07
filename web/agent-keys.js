@@ -39,7 +39,10 @@ const endpoint = () => `${location.origin}/mcp`;
 // What the form holds survives a refresh of the list.
 const freshScopes = () => ({ files: true, journal: false, organise: false, write: false });
 const draft = { name: "", scope: "folders", folders: [], expires: "", scopes: freshScopes(), approve: true };
-const STATUSES = { pending: "Waiting for you", done: "Made", declined: "Declined", failed: "Failed", undone: "Undone" };
+const STATUSES = { pending: "Waiting for you", done: "Made", declined: "Declined", failed: "Failed", undone: "Undone", expired: "Expired" };
+/// The same for a file an agent offered for a folder it may only read.
+const OFFER_STATUSES = { pending: "Offered", done: "Accepted", declined: "Declined", failed: "Failed", undone: "Accepted, then undone", expired: "Expired" };
+const isOffer = (change) => !!(change.arguments && change.arguments.offer);
 // What each scope lets a key do, for the checkboxes on making and changing a key.
 const SCOPES = [
   ["files", "Files", "list, search, read and look at files in the folders chosen"],
@@ -321,11 +324,15 @@ async function paintChanges(key, host) {
     changes.length
       ? el("ul", { class: "agent-log-list agent-changes" }, changes.map((change) => el("li", { class: `agent-change agent-change-${change.status}` },
         el("span", { class: "muted" }, dateTime(change.at)), " ",
-        el("strong", {}, `${STATUSES[change.status] || change.status}:`), el("span", {}, change.summary),
+        el("strong", {}, `${(isOffer(change) ? OFFER_STATUSES : STATUSES)[change.status] || change.status}:`), el("span", {}, change.summary),
+        isOffer(change) && change.status === "pending" ? el("span", { class: "agent-change-actions" },
+          el("a", { href: `/api/agent-keys/changes/offer?id=${change.id}`, target: "_blank", rel: "noopener" }, "Look"), " ",
+          el("a", { href: `/api/agent-keys/changes/offer?id=${change.id}&download=true` }, "Download")) : null,
+        change.status === "expired" && change.result ? el("span", { class: "muted" }, ` — ${change.result}`) : null,
         change.status === "failed" && change.result ? el("span", { class: "muted" }, ` — ${change.result}`) : null,
         change.decidedBy && change.status !== "done" ? el("span", { class: "muted" }, ` (${change.decidedBy})`) : null,
         change.status === "pending" ? el("span", { class: "agent-change-actions" },
-          el("button", { type: "button", class: "primary", onclick: () => act("/api/agent-keys/changes/decide", { id: change.id, approve: true }) }, "Approve"),
+          el("button", { type: "button", class: "primary", onclick: () => act("/api/agent-keys/changes/decide", { id: change.id, approve: true }) }, isOffer(change) ? "Accept" : "Approve"),
           el("button", { type: "button", onclick: () => act("/api/agent-keys/changes/decide", { id: change.id, approve: false }) }, "Decline")) : null,
         change.canUndo ? el("span", { class: "agent-change-actions" },
           el("button", { type: "button", onclick: () => act("/api/agent-keys/changes/undo", { id: change.id }) }, "Undo")) : null)))
@@ -361,7 +368,12 @@ async function settingsDialog(key) {
     })));
   const readOnly = !makesChanges(scopes) ? [] : key.folders.map((folder) => {
     const box = el("input", { type: "checkbox", value: folder, checked: (key.readOnly || []).includes(folder) });
-    return { box, node: el("label", { class: "agent-scope-choice" }, box, el("span", {}, "Only read ", el("strong", {}, folderLabel(folder)))) };
+    // Only for a key that can write files: what it would have made waits for you to accept.
+    const offers = scopes.write ? el("input", { type: "checkbox", value: folder, checked: (key.offers || []).includes(folder), disabled: !box.checked }) : null;
+    if (offers) box.addEventListener("change", () => { offers.disabled = !box.checked; });
+    return { box, offers, node: el("div", {},
+      el("label", { class: "agent-scope-choice" }, box, el("span", {}, "Only read ", el("strong", {}, folderLabel(folder)))),
+      offers ? el("label", { class: "agent-scope-choice agent-offer-choice" }, offers, el("span", {}, "but take the files it offers, for you to accept")) : null) };
   });
   const extensions = el("input", { type: "text", spellcheck: "false", autocomplete: "off", value: (key.extensions || []).join(", "), placeholder: "Every file", "aria-label": "Only these file extensions" });
   const number = (value, fallback) => el("input", { type: "number", min: "0", step: "1", value: value ?? "", placeholder: String(fallback) });
@@ -375,6 +387,7 @@ async function settingsDialog(key) {
     groups,
     readOnly.length ? el("fieldset", { class: "agent-scope" }, el("legend", {}, "Folders it may only read"),
       el("p", { class: "muted" }, "It can still look in them, but not change anything there. A folder of its own inside one stays writable."),
+      scopes.write ? el("p", { class: "muted" }, "Taking offers: a file it uploads or writes there is kept apart, and waits here under its changes for you to look at and accept or decline. Ones no one decides on are deleted after 30 days. It is told what became of each.") : null,
       readOnly.map((item) => item.node)) : null,
     el("label", { class: "agent-field" }, el("span", {}, "Only these file extensions"), extensions),
     el("p", { class: "muted" }, "Such as md, txt, pdf. It then sees and changes only files ending in them (folders can still be browsed), makes only such files, and leaves alone folders holding other kinds. Empty: every file."),
@@ -394,6 +407,7 @@ async function settingsDialog(key) {
       dailyChanges: changes.value === "" ? null : Number(changes.value),
       uploadMb: upload.value === "" ? null : Number(upload.value),
       readOnly: readOnly.filter((item) => item.box.checked).map((item) => item.box.value),
+      offers: readOnly.filter((item) => item.box.checked && item.offers && item.offers.checked).map((item) => item.box.value),
       extensions: extensions.value.split(/[\s,;]+/).map((ext) => ext.trim()).filter(Boolean),
     };
     save.disabled = true;
@@ -537,7 +551,7 @@ function keyCard(key, now, waiting, open, probing) {
   const active = !key.revokedAt && !(key.expiresAt && key.expiresAt <= now);
   const logHost = el("div", { class: "agent-log", hidden: true });
   const scope = key.folders.length
-    ? key.folders.map((folder) => el("span", { class: `tag-chip mini agent-chip${folder === WHOLE_LIBRARY ? " agent-chip-whole" : ""}` }, folderLabel(folder), (key.readOnly || []).includes(folder) ? " (read only)" : ""))
+    ? key.folders.map((folder) => el("span", { class: `tag-chip mini agent-chip${folder === WHOLE_LIBRARY ? " agent-chip-whole" : ""}` }, folderLabel(folder), (key.offers || []).includes(folder) ? " (read only, takes offers)" : (key.readOnly || []).includes(folder) ? " (read only)" : ""))
     : el("span", { class: "muted" }, "Its folders are gone, so it can read nothing.");
   const excluded = (key.excluded || []).length
     ? el("div", { class: "agent-folders agent-excluded" }, el("span", { class: "muted" }, "Excluded:"),

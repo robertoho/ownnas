@@ -33,6 +33,8 @@ pub struct AgentKey {
     pub excluded: Vec<String>,
     /// Of `folders`, the ones it may only read (a key that can change things).
     pub read_only: Vec<String>,
+    /// Of `read_only`, the ones it may offer files to, for a person to accept (`mcp_offers.rs`).
+    pub offers: Vec<String>,
     /// The tools it may use; `None` for all its level allows.
     pub tools: Option<Vec<String>>,
     pub calls_per_minute: u32,
@@ -166,6 +168,13 @@ impl AgentKey {
         closest.is_some_and(|folder| !self.read_only.contains(folder))
     }
 
+    /// Whether it may offer a file at `rel` (a library path) instead of making it: the most
+    /// specific of its folders holding it is read-only and takes offers.
+    pub fn may_offer(&self, rel: &str) -> bool {
+        let closest = self.folders.iter().filter(|folder| within(folder, rel)).max_by_key(|folder| folder.len());
+        closest.is_some_and(|folder| self.read_only.contains(folder) && self.offers.contains(folder))
+    }
+
     /// Whether it may use the file tools: list, search, read, photos, notes.
     pub fn can_files(&self) -> bool {
         self.scopes.files
@@ -259,6 +268,7 @@ pub struct KeyInfo {
     /// Its own exclusions (those for every key are listed apart).
     pub excluded: Vec<String>,
     pub read_only: Vec<String>,
+    pub offers: Vec<String>,
     pub tools: Option<Vec<String>>,
     pub calls_per_minute: Option<u32>,
     pub daily_changes: Option<i64>,
@@ -366,13 +376,13 @@ pub fn set_folders(conn: &mut Connection, root: &Path, id: i64, folders: &[Strin
     if !exists {
         return Ok(false);
     }
-    let read_only = read_only_of(conn, id)?;
+    let (read_only, offers) = (read_only_of(conn, id)?, offers_of(conn, id)?);
     let tx = conn.transaction().map_err(fail)?;
     tx.execute("DELETE FROM agent_key_folders WHERE key_id = ?1", [id]).map_err(fail)?;
     for folder in &stored {
         tx.execute(
-            "INSERT INTO agent_key_folders(key_id, path, read_only) VALUES (?1, ?2, ?3)",
-            params![id, folder, read_only.contains(folder)],
+            "INSERT INTO agent_key_folders(key_id, path, read_only, offers) VALUES (?1, ?2, ?3, ?4)",
+            params![id, folder, read_only.contains(folder), offers.contains(folder)],
         )
         .map_err(fail)?;
     }
@@ -447,6 +457,14 @@ fn folders_of(conn: &Connection, id: i64) -> Result<Vec<String>, String> {
 
 fn read_only_of(conn: &Connection, id: i64) -> Result<Vec<String>, String> {
     Ok(folders_with_modes(conn, id)?.into_iter().filter(|(_, read_only)| *read_only).map(|(path, _)| path).collect())
+}
+
+/// Of its read-only folders, the ones that take offers.
+fn offers_of(conn: &Connection, id: i64) -> Result<Vec<String>, String> {
+    let fail = |_| "Could not read the key".to_string();
+    let mut statement = conn.prepare("SELECT path FROM agent_key_folders WHERE key_id = ?1 AND read_only AND offers ORDER BY path").map_err(fail)?;
+    let rows = statement.query_map([id], |row| row.get(0)).map_err(fail)?;
+    rows.collect::<Result<_, _>>().map_err(fail)
 }
 
 fn folders_with_modes(conn: &Connection, id: i64) -> Result<Vec<(String, bool)>, String> {
@@ -743,6 +761,8 @@ pub struct KeySettings {
     pub calls_per_minute: Option<u32>,
     pub daily_changes: Option<i64>,
     pub read_only: Vec<String>,
+    /// Of `read_only`, the ones it may offer files to.
+    pub offers: Vec<String>,
     /// The only file extensions it may use; `None` for all.
     pub extensions: Option<Vec<String>>,
     /// The largest file it may upload, in MB; `None` for no limit.
@@ -777,8 +797,8 @@ pub fn set_settings(conn: &Connection, id: i64, settings: &KeySettings) -> Resul
         .map_err(fail)?;
     for folder in &folders {
         conn.execute(
-            "UPDATE agent_key_folders SET read_only = ?3 WHERE key_id = ?1 AND path = ?2",
-            params![id, folder, settings.read_only.contains(folder)],
+            "UPDATE agent_key_folders SET read_only = ?3, offers = ?4 WHERE key_id = ?1 AND path = ?2",
+            params![id, folder, settings.read_only.contains(folder), settings.read_only.contains(folder) && settings.offers.contains(folder)],
         )
         .map_err(fail)?;
     }
@@ -829,6 +849,7 @@ fn find(conn: &Connection, which: &str, value: &str, now: i64) -> Result<Option<
         folders: folders_of(conn, id)?,
         excluded: excluded_of(conn, id, true)?,
         read_only: read_only_of(conn, id)?,
+        offers: offers_of(conn, id)?,
         tools: tools_from(tools),
         calls_per_minute: calls.unwrap_or(CALLS_PER_MINUTE),
         daily_changes: changes.unwrap_or(DAILY_CHANGES),
@@ -943,6 +964,7 @@ pub fn list(conn: &Connection) -> Result<Vec<KeyInfo>, String> {
                 extensions: tools_from(row.get(12)?),
                 upload_mb: row.get(17)?,
                 read_only: Vec::new(),
+                offers: Vec::new(),
             })
         })
         .map_err(fail)?;
@@ -951,6 +973,7 @@ pub fn list(conn: &Connection) -> Result<Vec<KeyInfo>, String> {
         key.folders = folders_of(conn, key.id)?;
         key.excluded = excluded_of(conn, key.id, false)?;
         key.read_only = read_only_of(conn, key.id)?;
+        key.offers = offers_of(conn, key.id)?;
     }
     Ok(keys)
 }
@@ -978,7 +1001,8 @@ pub struct Change {
     pub tool: String,
     pub arguments: serde_json::Value,
     pub summary: String,
-    /// "pending", "done", "declined", "failed" or "undone".
+    /// "pending", "done", "declined", "failed", "undone", or "expired" (an offer no one decided
+    /// on in time, `mcp_offers.rs`).
     pub status: String,
     pub result: String,
     pub decided_by: String,
@@ -1262,9 +1286,10 @@ mod tests {
             name: "k".into(),
             scopes: Scopes::from_level(WRITE).unwrap(),
             approve: false,
-            folders: vec!["Archive".into(), "Archive/Inbox".into(), "Work".into()],
+            folders: vec!["Archive".into(), "Archive/Inbox".into(), "Work".into(), "Work/Signed".into()],
             excluded: Vec::new(),
-            read_only: vec!["Archive".into()],
+            read_only: vec!["Archive".into(), "Work/Signed".into()],
+            offers: vec!["Archive".into(), "Work".into()],
             tools: Some(vec!["read_text".into()]),
             calls_per_minute: CALLS_PER_MINUTE,
             daily_changes: DAILY_CHANGES,
@@ -1276,6 +1301,12 @@ mod tests {
         assert!(key.may_change("Archive/Inbox/new.txt"), "a writable folder inside a read-only one");
         assert!(key.may_change("Work/a.txt"));
         assert!(!key.may_change("Archived/a.txt"), "not one of its folders");
+        assert!(!key.may_change("Work/Signed/a.pdf"));
+        assert!(key.may_offer("Archive/new.pdf"), "read-only, and takes offers");
+        assert!(!key.may_offer("Archive/Inbox/new.pdf"), "writable: no need to offer");
+        assert!(!key.may_offer("Work/a.txt"), "writable, whatever is stored for it");
+        assert!(!key.may_offer("Work/Signed/a.pdf"), "read-only without offers");
+        assert!(!key.may_offer("Elsewhere/a.pdf"));
         assert!(key.may_use("read_text"));
         assert!(!key.may_use("search"));
     }

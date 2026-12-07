@@ -898,6 +898,13 @@ fn migrate(conn: &Connection) -> Result<(), String> {
         conn.execute("ALTER TABLE agent_keys ADD COLUMN extensions TEXT", [])
             .map_err(|_| "Could not update the agent keys".to_string())?;
     }
+    let has_offers: bool = conn.prepare("SELECT 1 FROM pragma_table_info('agent_key_folders') WHERE name = 'offers'").and_then(|mut stmt| stmt.exists([])).unwrap_or(false);
+    if !has_offers {
+        // A folder a key may only read can still take its files as offers, for a person to
+        // accept or decline (`mcp_offers.rs`).
+        conn.execute("ALTER TABLE agent_key_folders ADD COLUMN offers INTEGER NOT NULL DEFAULT 0", [])
+            .map_err(|_| "Could not update the agent keys".to_string())?;
+    }
     let has_approve: bool = conn.prepare("SELECT 1 FROM pragma_table_info('agent_keys') WHERE name = 'approve'").and_then(|mut stmt| stmt.exists([])).unwrap_or(false);
     if !has_approve {
         // Organising keys can wait for a person to approve each change.

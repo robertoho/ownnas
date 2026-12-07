@@ -25,7 +25,7 @@ pub fn tools() -> Vec<Value> {
         json!({
             "name": "write_file",
             "title": "Write a text file",
-            "description": "Makes a new text file (Markdown, plain text, CSV, JSON, code…) with the given text. To replace a file that is there, pass replace: true; what it held is kept in its history.",
+            "description": "Makes a new text file (Markdown, plain text, CSV, JSON, code…) with the given text. To replace a file that is there, pass replace: true; what it held is kept in its history. In a folder that is read-only for this key but takes offers, nothing is written there: the file waits as an offer for the user to accept or decline (see pending_changes).",
             "inputSchema": { "type": "object", "required": ["path", "text"], "properties": {
                 "path": path("The file to write, with its folder and name, such as Notes/summary.md."),
                 "text": { "type": "string", "description": "Everything the file should hold." },
@@ -113,7 +113,7 @@ pub fn tools() -> Vec<Value> {
         json!({
             "name": "upload_file",
             "title": "Upload a file",
-            "description": "Saves a file of any kind (a picture, PDF, spreadsheet…) from base64, in a folder (the key may set a largest size). A name already taken gets a number added, unless replace is true; what a replaced file held is kept in its history.",
+            "description": "Saves a file of any kind (a picture, PDF, spreadsheet…) from base64, in a folder (the key may set a largest size). A name already taken gets a number added, unless replace is true; what a replaced file held is kept in its history. In a folder that is read-only for this key but takes offers, nothing is written there: the file waits as an offer for the user to accept or decline (see pending_changes).",
             "inputSchema": { "type": "object", "required": ["path", "name", "base64"], "properties": {
                 "path": path("The folder to save it in."),
                 "name": { "type": "string", "description": "The file's name, with its extension." },
@@ -204,13 +204,19 @@ async fn overwrite(state: &Arc<AppState>, key: &AgentKey, found: &agent_keys::Al
     Ok(version)
 }
 
-async fn write_file(state: &Arc<AppState>, key: &AgentKey, path: &str, text: &str, replace: bool) -> Result<Done, Stop> {
+/// What `write_file` may write.
+pub(crate) fn check_text(text: &str) -> Result<(), Stop> {
     if text.len() > MOST_TEXT {
         return failed("That is too much text for one file here (5 MB at most).");
     }
     if text.contains('\0') {
         return failed("Only text can be written.");
     }
+    Ok(())
+}
+
+async fn write_file(state: &Arc<AppState>, key: &AgentKey, path: &str, text: &str, replace: bool) -> Result<Done, Stop> {
+    check_text(text)?;
     let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
     let name = name.trim();
     if name.is_empty() || name.starts_with('.') || name == ".." {
@@ -541,6 +547,17 @@ async fn add_paragraphs(state: &Arc<AppState>, key: &AgentKey, path: &str, parag
     done(json!({ "path": found.rel, "added": paragraphs.len() }), json!({ "kind": "version", "path": found.rel, "version": version }))
 }
 
+/// An upload's bytes from its base64, within the key's largest upload.
+pub(crate) fn decode_upload(key: &AgentKey, encoded: &str) -> Result<Vec<u8>, Stop> {
+    if let Some(mb) = key.upload_mb {
+        if encoded.len() > (mb as usize).saturating_mul(1024 * 1024).div_ceil(3).saturating_mul(4) + 8 {
+            return failed(&format!("That file is too large for this key ({mb} MB at most)."));
+        }
+    }
+    let compact: String = encoded.chars().filter(|c| !c.is_whitespace()).collect();
+    crate::http::base64_decode(&compact).map_err(|()| Stop::Failed("That is not base64.".to_string()))
+}
+
 async fn upload_file(state: &Arc<AppState>, key: &AgentKey, folder: &str, name: &str, encoded: &str, replace: bool) -> Result<Done, Stop> {
     let name = name.trim();
     if name.is_empty() || name.starts_with('.') || name.contains('/') || name.contains('\\') {
@@ -549,13 +566,7 @@ async fn upload_file(state: &Arc<AppState>, key: &AgentKey, folder: &str, name: 
     if !key.allows_name(name) {
         return failed("This key can only make files with certain extensions.");
     }
-    if let Some(mb) = key.upload_mb {
-        if encoded.len() > (mb as usize).saturating_mul(1024 * 1024).div_ceil(3).saturating_mul(4) + 8 {
-            return failed(&format!("That file is too large for this key ({mb} MB at most)."));
-        }
-    }
-    let compact: String = encoded.chars().filter(|c| !c.is_whitespace()).collect();
-    let bytes = crate::http::base64_decode(&compact).map_err(|()| Stop::Failed("That is not base64.".to_string()))?;
+    let bytes = decode_upload(key, encoded)?;
     let place = allowed(state, key, folder).await?;
     if !place.full.is_dir() {
         return failed("Upload it into a folder.");

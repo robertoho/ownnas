@@ -48,6 +48,7 @@ mod mcp_notes;
 mod mcp_ask;
 mod mcp_links;
 mod mcp_import;
+mod mcp_offers;
 mod notes;
 mod oauth;
 mod drives;

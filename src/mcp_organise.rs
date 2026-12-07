@@ -129,9 +129,9 @@ pub fn tools() -> Vec<Value> {
         json!({
             "name": "pending_changes",
             "title": "Changes waiting for approval",
-            "description": "Lists this key's latest changes and what became of them: waiting for the user to approve, made, declined, failed, or undone by the user.",
+            "description": "Lists this key's latest changes and what became of them: waiting for the user to approve, made, declined, failed, or undone by the user. Files offered for a read-only folder show as offers: pending, accepted (put in the folder), declined, or expired (no one decided in time).",
             "inputSchema": { "type": "object", "properties": {
-                "status": { "type": "string", "enum": ["pending", "done", "declined", "failed", "undone"], "description": "Only changes in this state." },
+                "status": { "type": "string", "enum": ["pending", "done", "accepted", "declined", "failed", "undone", "expired"], "description": "Only changes in this state (accepted: offers put in their folder)." },
             } },
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
         }),
@@ -186,10 +186,19 @@ pub(crate) async fn call(state: &Arc<AppState>, key: &AgentKey, name: &str, args
     if state.readonly {
         return Some(failed("This OwnNAS server is read-only."));
     }
+    // A new file for a folder it may only read, but that takes offers: kept for a person to
+    // accept, whether or not the key asks first.
+    if let Some(place) = crate::mcp_offers::folder_to_offer(state, key, name, args).await {
+        return Some(if name == "upload_link" {
+            crate::mcp_links::upload_link(state, key, args, true).await
+        } else {
+            crate::mcp_offers::offer(state, key, name, args, place).await
+        });
+    }
     // A link to upload by: the upload itself is the change, recorded when the file comes.
     if name == "upload_link" {
         return Some(match may_change_now(state, key, "upload_file", args).await {
-            Ok(()) => crate::mcp_links::upload_link(state, key, args).await,
+            Ok(()) => crate::mcp_links::upload_link(state, key, args, false).await,
             Err(stop) => Err(stop),
         });
     }
@@ -387,10 +396,26 @@ async fn ask(state: &Arc<AppState>, key: &AgentKey, name: &str, args: &Args<'_>,
 }
 
 fn pending_changes(state: &AppState, key: &AgentKey, status: &str) -> Result<Vec<Value>, Stop> {
+    crate::mcp_offers::expire(state);
     let conn = state.db.lock().unwrap_or_else(|err| err.into_inner());
-    let status = (!status.is_empty()).then_some(status);
-    let found = agent_keys::changes(&conn, Some(key.id), status, 50).map_err(Stop::Failed)?;
-    let shown: Vec<Value> = found.iter().map(|change| json!({ "request": change.id, "change": change.summary, "status": change.status, "result": change.result })).collect();
+    // An offer that was made is shown as "accepted"; it is stored as "done", like other changes.
+    let stored = match status {
+        "" => None,
+        "accepted" => Some("done"),
+        other => Some(other),
+    };
+    let found = agent_keys::changes(&conn, Some(key.id), stored, 50).map_err(Stop::Failed)?;
+    let shown: Vec<Value> = found
+        .iter()
+        .filter(|change| status != "accepted" || crate::mcp_offers::is_offer(change))
+        .map(|change| {
+            let mut shown = json!({ "request": change.id, "change": change.summary, "status": crate::mcp_offers::shown_status(change), "result": change.result });
+            if crate::mcp_offers::is_offer(change) {
+                shown["offer"] = json!(true);
+            }
+            shown
+        })
+        .collect();
     Ok(as_text(&json!({ "changes": shown })))
 }
 
@@ -405,10 +430,15 @@ pub(crate) async fn decide(state: &Arc<AppState>, id: i64, approve: bool, by_use
         let key = agent_keys::usable(&conn, change.key_id, now())?;
         (change, key)
     };
+    let offer = crate::mcp_offers::is_offer(&change);
     let (status, undo, result) = match key {
         _ if !approve => ("declined", None, String::new()),
         None => ("declined", None, "The key was revoked or has expired.".to_string()),
         Some(_) if state.readonly => return Err("This OwnNAS server is read-only".into()),
+        Some(key) if offer => {
+            let (made, undo) = crate::mcp_offers::accept(state, &key, &change).await?;
+            ("done", Some(undo), made.to_string())
+        }
         Some(key) => match run(state, &key, &change.tool, &Args(&change.arguments)).await {
             Ok(made) => ("done", made.undo, made.content.first().and_then(|first| first["text"].as_str()).unwrap_or_default().to_string()),
             Err(Stop::Refused) => ("failed", None, REFUSED.to_string()),
@@ -417,6 +447,9 @@ pub(crate) async fn decide(state: &Arc<AppState>, id: i64, approve: bool, by_use
     };
     let conn = state.db.lock().unwrap_or_else(|err| err.into_inner());
     agent_keys::settle_change(&conn, id, status, undo.as_ref(), &result, by_user, now())?;
+    if offer && status != "done" {
+        crate::mcp_offers::discard(state, id);
+    }
     let _ = db::log_event(&conn, None, by_user, if approve { "agent-approve" } else { "agent-decline" }, &change.summary);
     agent_keys::change(&conn, id)?.ok_or_else(|| "That change is no longer there".to_string())
 }

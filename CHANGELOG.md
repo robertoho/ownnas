@@ -2,6 +2,18 @@
 
 What changed in each version of the OwnNAS server. The apps say what is new in their own stores.
 
+## Unreleased
+
+New:
+
+- **Agents can offer files for folders they may only read.** In Settings → Agents → Limits &
+  tools, a folder a key may only read can also take the files it offers. A file the agent uploads
+  or writes there (`upload_file`, `write_file`, `upload_link`) is kept apart, and waits under the
+  key's changes for you to look at, download, and accept or decline. Accepted, it goes into the
+  folder like any upload (and can be undone); declined, or left for 30 days, it is deleted. The
+  agent sees what became of each offer with `pending_changes`: pending, accepted, declined or
+  expired.
+
 ## 0.9.30
 
 Fixes:

@@ -34,7 +34,8 @@ tokio::task_local! {
 }
 
 enum Kind {
-    Upload { folder: String, name: String, replace: bool },
+    /// `offer`: kept as an offer for a person to accept (`mcp_offers.rs`), not put in the folder.
+    Upload { folder: String, name: String, replace: bool, offer: bool },
     Download { rel: String },
 }
 
@@ -79,7 +80,7 @@ pub fn write_tool() -> Value {
     json!({
         "name": "upload_link",
         "title": "Get a link to upload a file",
-        "description": "For a file of any size on your disk: gives a link to send its raw bytes to with an HTTP PUT, for example: curl -T FILE 'LINK'. It needs no key (only the extra headers you send this MCP server, if any, such as for a reverse proxy), works once and lasts 15 minutes; the answer to the PUT says where it was saved. A name already taken gets a number added, unless replace is true; what a replaced file held is kept in its history. Better than upload_file whenever you can make HTTP requests: nothing is sent as base64.",
+        "description": "For a file of any size on your disk: gives a link to send its raw bytes to with an HTTP PUT, for example: curl -T FILE 'LINK'. It needs no key (only the extra headers you send this MCP server, if any, such as for a reverse proxy), works once and lasts 15 minutes; the answer to the PUT says where it was saved. A name already taken gets a number added, unless replace is true; what a replaced file held is kept in its history. Better than upload_file whenever you can make HTTP requests: nothing is sent as base64. In a folder that is read-only for this key but takes offers, nothing is written there: the file waits as an offer for the user to accept or decline (see pending_changes).",
         "inputSchema": { "type": "object", "required": ["path", "name"], "properties": {
             "path": { "type": "string", "description": "The folder to save it in." },
             "name": { "type": "string", "description": "The file's name, with its extension." },
@@ -122,8 +123,9 @@ pub(crate) fn check_name(key: &AgentKey, name: &str) -> Result<(), Stop> {
     Ok(())
 }
 
-/// Called once `mcp_organise` has checked the key may write there without asking first.
-pub(crate) async fn upload_link(state: &Arc<AppState>, key: &AgentKey, args: &Args<'_>) -> Result<Vec<Value>, Stop> {
+/// Called once `mcp_organise` has checked the key may write there without asking first, or
+/// that the folder takes offers (`offer`).
+pub(crate) async fn upload_link(state: &Arc<AppState>, key: &AgentKey, args: &Args<'_>, offer: bool) -> Result<Vec<Value>, Stop> {
     let name = args.text("name").trim().to_string();
     check_name(key, &name)?;
     let place = allowed(state, key, &args.path()).await?;
@@ -131,12 +133,16 @@ pub(crate) async fn upload_link(state: &Arc<AppState>, key: &AgentKey, args: &Ar
         return failed("Upload it into a folder.");
     }
     let replace = args.raw().get("replace").and_then(Value::as_bool).unwrap_or(false);
-    let token = issue(key.id, Kind::Upload { folder: place.rel.clone(), name, replace });
+    let token = issue(key.id, Kind::Upload { folder: place.rel.clone(), name, replace, offer });
     let url = link(&format!("/mcp/upload/{token}"));
     let example = format!("curl -T {} '{url}'", quoted(&args.text("name")));
     let mut answer = json!({ "url": url, "method": "PUT", "expiresInSeconds": expires(), "example": example, "note": SAME_HEADERS });
     if let Some(mb) = key.upload_mb {
         answer["mostMegabytes"] = json!(mb);
+    }
+    if offer {
+        answer["offer"] = json!(true);
+        answer["note"] = json!(format!("The folder is read-only for this key: the file sent will wait as an offer for the user to accept or decline in OwnNAS. Use pending_changes to see what became of it. {SAME_HEADERS}"));
     }
     Ok(as_text(&answer))
 }
@@ -184,7 +190,7 @@ pub async fn receive(State(state): State<Arc<AppState>>, Path(token): Path<Strin
             _ => None,
         }
     };
-    let Some(Ticket { key_id, kind: Kind::Upload { folder, name, replace }, .. }) = ticket else {
+    let Some(Ticket { key_id, kind: Kind::Upload { folder, name, replace, offer }, .. }) = ticket else {
         return refused(StatusCode::NOT_FOUND, GONE);
     };
     if state.readonly {
@@ -193,13 +199,13 @@ pub async fn receive(State(state): State<Arc<AppState>>, Path(token): Path<Strin
     let Some(key) = key_of(&state, key_id).filter(AgentKey::can_write) else {
         return refused(StatusCode::FORBIDDEN, "This key may no longer write files.");
     };
-    match store(&state, &key, &folder, &name, replace, body).await {
+    match store(&state, &key, &folder, &name, replace, offer, body).await {
         Ok(answer) => Json(answer).into_response(),
         Err((status, why)) => refused(status, &why),
     }
 }
 
-async fn store(state: &Arc<AppState>, key: &AgentKey, folder: &str, name: &str, replace: bool, body: Body) -> Result<Value, (StatusCode, String)> {
+async fn store(state: &Arc<AppState>, key: &AgentKey, folder: &str, name: &str, replace: bool, offer: bool, body: Body) -> Result<Value, (StatusCode, String)> {
     let stopped = |stop: Stop| match stop {
         Stop::Refused => (StatusCode::FORBIDDEN, "This key may no longer write there.".to_string()),
         Stop::Failed(why) => (StatusCode::BAD_REQUEST, why),
@@ -208,13 +214,20 @@ async fn store(state: &Arc<AppState>, key: &AgentKey, folder: &str, name: &str, 
     let args_value = json!({ "path": folder, "name": name, "replace": replace });
     let args = Args(&args_value);
     check_name(key, name).map_err(stopped)?;
-    crate::mcp_organise::may_change_now(state, key, "upload_file", &args).await.map_err(stopped)?;
-    let place = allowed(state, key, folder).await.map_err(stopped)?;
+    let place = if offer {
+        crate::mcp_offers::folder_to_offer(state, key, "upload_file", &args).await.ok_or_else(|| stopped(Stop::Refused))?
+    } else {
+        crate::mcp_organise::may_change_now(state, key, "upload_file", &args).await.map_err(stopped)?;
+        allowed(state, key, folder).await.map_err(stopped)?
+    };
     if !place.full.is_dir() {
         return Err((StatusCode::BAD_REQUEST, "That folder is not there any more.".to_string()));
     }
     let most = key.upload_mb.map(|mb| u64::from(mb) * 1024 * 1024);
-    let temp = crate::files::upload_temp(&place.full.join(name));
+    let temp = if offer { crate::mcp_offers::part_path(state) } else { crate::files::upload_temp(&place.full.join(name)) };
+    if offer {
+        let _ = tokio::fs::create_dir_all(crate::mcp_offers::dir(state)).await;
+    }
     let failed_store = || (StatusCode::INTERNAL_SERVER_ERROR, "Could not save the file.".to_string());
     let written = async {
         let mut out = tokio::fs::File::create(&temp).await.map_err(|_| failed_store())?;
@@ -241,6 +254,10 @@ async fn store(state: &Arc<AppState>, key: &AgentKey, folder: &str, name: &str, 
             return Err(err);
         }
     };
+    if offer {
+        let id = crate::mcp_offers::record(state, key, "upload_link", &place.rel, name, replace, &temp, size, " (by link)").map_err(|why| (StatusCode::INTERNAL_SERVER_ERROR, why))?;
+        return Ok(json!({ "status": "pending", "request": id, "offer": true, "size": size }));
+    }
     let target = place.full.join(name);
     let rel_of = |file: &str| if place.rel.is_empty() { file.to_string() } else { format!("{}/{file}", place.rel) };
     let (rel, undo, replaced) = if replace && target.is_file() {
