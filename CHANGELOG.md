@@ -2,7 +2,19 @@
 
 What changed in each version of the OwnNAS server. The apps say what is new in their own stores.
 
-## 0.9.26
+## 0.9.27
+
+(0.9.26 was not published: a security advisory for serde_json stopped its build.)
+
+Security:
+
+- serde_json is updated to 1.0.157 (RUSTSEC-2026-0649 and RUSTSEC-2026-0650).
+
+Fixes:
+
+- The text index no longer stops on an ebook with an `&` shortly before letters such as ż or ó:
+  it crashed there and indexed nothing more until the server restarted.
+
 
 Gallery:
 
