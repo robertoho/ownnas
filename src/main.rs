@@ -543,6 +543,10 @@ fn serve(args: ServeArgs) -> Result<(), String> {
             _ => http::serve(state.clone(), &args.addr, args.open).await,
         }
     });
+    // Dropping the runtime would wait for every blocking task, and some never end (a long scan,
+    // a request still being served): the server then stopped listening but never exited, and
+    // systemd did not start the updated binary.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(5));
     if state.restart_requested.load(std::sync::atomic::Ordering::SeqCst) {
         if state.supervisor_restart {
             return server_result;
