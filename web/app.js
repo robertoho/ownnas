@@ -1308,6 +1308,8 @@ const MENU_ICONS = {
   newWorkspace: "M2 3.5h5v4H2z M9 3.5h5v4H9z M2 9.5h5v4H2z M11.5 9.5v4 M9.5 11.5h4",
   findSimilar: "M7 2.75a4.25 4.25 0 1 1 0 8.5a4.25 4.25 0 1 1 0-8.5z M10.25 10.25 13.5 13.5 M5.5 7h3 M7 5.5v3",
   addToAlbum: "M1.5 4.5h9a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1z M3.5 2.5h9.5a1 1 0 0 1 1 1V10 M6 7v4 M4 9h4",
+  lowQuality: "M2.5 2.5h11v11h-11z M2.5 10.5l3-3 2.5 2.5 M9 9l1.5-1.5 3 3 M10.5 4.5l1 1 M11.5 4.5l-1 1",
+  album: "M1.5 4.5h9a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1z M3.5 2.5h9.5a1 1 0 0 1 1 1V10 M1.5 11l2.75-2.75 2 2 1.5-1.5 2.75 2.75",
   newAlbum: "M1.5 4.5h9a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1z M3.5 2.5h9.5a1 1 0 0 1 1 1V10 M6 7v4 M4 9h4",
   removeFromAlbum: "M1.5 4.5h9a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1z M3.5 2.5h9.5a1 1 0 0 1 1 1V10 M4 9h4",
   cover: "M2.5 3h11a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z M1.5 10.5l3.5-3.5 3 3 2-2 4.5 4 M10.5 5.5h.01",
@@ -1921,6 +1923,8 @@ function closePreview(force = false) {
   $("preview-body").innerHTML = "";
   $("preview-path").hidden = true;
   $("preview-path").textContent = "";
+  renderAlbumBadge([]);
+  $("preview-low-quality").hidden = true;
   $("preview-edit-image").hidden = true;
   $("preview-notes").hidden = true;
   $("notes-changed").hidden = true;
@@ -3322,7 +3326,9 @@ async function openEntry(entry) {
   $("preview-title").textContent = entry.name;
   $("preview-path").hidden = false;
   $("preview-path").textContent = libraryPath(entry.path);
-  $("preview-path").title = libraryPath(entry.path);
+  $("preview-path").title = `Show in folder: ${libraryPath(entry.path)}`;
+  renderAlbumBadge([]);
+  $("preview-low-quality").hidden = true;
   $("preview-meta").textContent = `${formatSize(entry.size, false)} · ${formatDate(entry.modified)}`;
   $("preview-hash").textContent = "SHA-256";
   $("preview-download").href = `/api/raw?download=1&path=${encodeURIComponent(entry.path)}`;
@@ -3867,6 +3873,8 @@ function renderAnnotations(data) {
     `<a class="tag-chip album-chip" href="#gallery/albums/${album.id}">${esc(album.name)}</a>`).join("")
     || `<span class="notes-empty">Not in any album</span>`;
   $("preview-add-album").hidden = !write || !["image", "video", "svg"].includes(state.current && state.current.kind);
+  renderAlbumBadge(albums);
+  renderLowQuality(write, !!data.lowQuality);
   renderVersions(data.versions);
   $("preview-comments").innerHTML = comments.length
     ? comments.map((item) => `<article class="comment-item" data-comment-id="${item.id}">
@@ -3877,6 +3885,30 @@ function renderAnnotations(data) {
         <div class="comment-body">${esc(item.body)}</div>
       </article>`).join("")
     : `<span class="notes-empty">No comments yet</span>`;
+}
+
+/// The viewer's Low quality button: marks the photo (left out of Photos, listed under Low
+/// quality) or clears the mark.
+function renderLowQuality(write, marked) {
+  const button = $("preview-low-quality");
+  const media = state.current && ["image", "video", "svg"].includes(state.current.kind) && !inTrashPath(state.current.path);
+  button.hidden = !write || !media;
+  button.marked = marked;
+  button.textContent = marked ? "Not low quality" : "Mark as low quality";
+  button.setAttribute("aria-pressed", String(marked));
+  button.title = marked ? "Marked as low quality. Click to show it in Photos again" : "Mark as low quality: left out of Photos, listed under Low quality";
+}
+
+/// The album badge in the preview's head: how many albums the file is in, listed on a click.
+function renderAlbumBadge(albums) {
+  const badge = $("preview-album-badge");
+  badge.albums = albums;
+  badge.hidden = !albums.length;
+  if (!albums.length) return badge.replaceChildren();
+  const label = albums.length === 1 ? "In 1 album" : `In ${albums.length} albums`;
+  badge.title = label;
+  badge.setAttribute("aria-label", label);
+  badge.replaceChildren(menuIcon("album"), Object.assign(document.createElement("span"), { textContent: String(albums.length) }));
 }
 
 /// Which photo this one was made from, and the smaller copies made from it (by SHA-256).
@@ -7412,6 +7444,45 @@ document.addEventListener("click", (event) => {
     && !event.target.closest(".more")
     && !event.target.closest("#fab-menu")
   ) closeMenu();
+});
+
+$("preview-album-badge").addEventListener("click", (event) => {
+  event.stopPropagation();
+  const albums = event.currentTarget.albums || [];
+  if (!$("menu").hidden) return closeMenu();
+  const rect = event.currentTarget.getBoundingClientRect();
+  const html = `<div class="menu-label">${albums.length === 1 ? "In this album" : `In these ${albums.length} albums`}</div>`
+    + albums.map((album) => `<button type="button" data-menu="album" data-album-id="${album.id}">${esc(album.name)}</button>`).join("");
+  openCustomMenu(rect.left, rect.bottom + 6, html, (_action, button) => {
+    if (!closePreview()) return;
+    location.hash = `#gallery/albums/${button.dataset.albumId}`;
+  });
+});
+
+$("preview-low-quality").addEventListener("click", async (event) => {
+  if (!state.current) return;
+  const path = state.current.path;
+  const on = !event.currentTarget.marked;
+  try {
+    await api("/api/gallery/low-quality", { method: "POST", json: { paths: [path], lowQuality: on } });
+    toast(on ? "Marked as low quality. It is left out of Photos; see Low quality." : "No longer low quality");
+    if (state.current && state.current.path === path) renderLowQuality(true, on);
+    if (galleryOpen()) galleryApi?.lowQualityChanged([path], on);
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+// The path under the name: its folder in Files, with the file selected.
+$("preview-path").addEventListener("click", () => {
+  if (!state.current) return;
+  const path = state.current.path;
+  const folder = parentPath(path);
+  if (state.editor && state.editor.dirty && !window.confirm("You have unsaved edits. Discard them?")) return;
+  if (state.editor) state.editor.dirty = false;
+  state.reveal = path;
+  // Reloaded even when it is the folder shown, so the selection is made once it is listed.
+  go(folder).catch((err) => toast(err.message, true));
 });
 
 $("preview-close").addEventListener("click", () => {

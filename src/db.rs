@@ -788,6 +788,13 @@ fn migrate(conn: &Connection) -> Result<(), String> {
             hidden_at INTEGER NOT NULL,
             hidden_by TEXT NOT NULL DEFAULT ''
         );
+        -- Photos marked as low quality in the Gallery: left out like hidden ones, and listed
+        -- under Low quality. Here, not in the rebuildable photo index, so a rescan keeps them.
+        CREATE TABLE IF NOT EXISTS low_quality (
+            path TEXT PRIMARY KEY,
+            marked_at INTEGER NOT NULL,
+            marked_by TEXT NOT NULL DEFAULT ''
+        );
         -- Dates set by hand in the Gallery (photo_dates.rs): a wall clock kept as UTC, which wins
         -- over the camera's and the file name's. Here, not in the rebuildable photo index.
         CREATE TABLE IF NOT EXISTS photo_dates (
@@ -1936,7 +1943,7 @@ pub fn rewrite_path_meta(conn: &Connection, from: &str, to: &str) -> Result<(), 
         );
     }
     // Albums keep the photos they hold, wherever they move (into the Trash and back too).
-    for (table, column) in [("album_items", "path"), ("albums", "cover_path"), ("media_index", "path"), ("timeline_hidden", "path"), ("photo_dates", "path"), ("image_vectors", "path"), ("face_scans", "path"), ("faces", "path"), ("file_hashes", "path"), ("content_text", "path"), ("file_versions", "path"), ("workspace_folders", "folder"), ("workspace_items", "path"), ("folder_notes", "path")] {
+    for (table, column) in [("album_items", "path"), ("albums", "cover_path"), ("media_index", "path"), ("timeline_hidden", "path"), ("low_quality", "path"), ("photo_dates", "path"), ("image_vectors", "path"), ("face_scans", "path"), ("faces", "path"), ("file_hashes", "path"), ("content_text", "path"), ("file_versions", "path"), ("workspace_folders", "folder"), ("workspace_items", "path"), ("folder_notes", "path")] {
         conn.execute(
             &format!(
                 "UPDATE OR REPLACE {table} SET {column} = CASE WHEN {column} = ?1 THEN ?2 ELSE ?2 || substr({column}, length(?1) + 1) END
@@ -2274,7 +2281,7 @@ pub fn delete_path_meta(conn: &Connection, path: &str) -> Result<(), String> {
         params![path],
     )
     .map_err(|_| "Could not remove recent files".to_string())?;
-    for (table, column) in [("album_items", "path"), ("media_index", "path"), ("timeline_hidden", "path"), ("photo_dates", "path"), ("image_vectors", "path"), ("face_scans", "path"), ("faces", "path"), ("file_hashes", "path"), ("content_text", "path"), ("file_versions", "path"), ("workspace_folders", "folder"), ("workspace_items", "path")] {
+    for (table, column) in [("album_items", "path"), ("media_index", "path"), ("timeline_hidden", "path"), ("low_quality", "path"), ("photo_dates", "path"), ("image_vectors", "path"), ("face_scans", "path"), ("faces", "path"), ("file_hashes", "path"), ("content_text", "path"), ("file_versions", "path"), ("workspace_folders", "folder"), ("workspace_items", "path")] {
         conn.execute(
             &format!("DELETE FROM {table} WHERE {column} = ?1 OR ({column} >= ?1 || '/' AND {column} < ?1 || '0')"),
             params![path],

@@ -280,7 +280,8 @@ pub fn details(db: &std::sync::Mutex<Connection>, rel: &str, full: &Path) -> Val
     let tags = crate::db::list_tags(conn, rel).unwrap_or_default();
     let faces = crate::smart::faces_in(conn, rel).unwrap_or_default();
     let hidden: bool = conn.query_row("SELECT 1 FROM timeline_hidden WHERE path = ?1", [rel], |_| Ok(())).is_ok();
-    library.push(row("In Photos", if hidden { "Hidden from Photos" } else { "Shown" }));
+    let low_quality = crate::albums::is_low_quality(conn, rel).unwrap_or(false);
+    library.push(row("In Photos", if low_quality { "Low quality" } else if hidden { "Hidden from Photos" } else { "Shown" }));
     library.push(row("Albums", if albums.is_empty() { "None".to_string() } else { albums.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>().join(", ") }));
     library.push(row("Tags", if tags.is_empty() { "None".to_string() } else { tags.join(", ") }));
     if !faces.is_empty() {

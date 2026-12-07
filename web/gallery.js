@@ -116,6 +116,7 @@ export function mountGallery(root, ctx) {
   let anchor = ""; // the path a Shift-click selects from
   let focusPath = ""; // the photo the arrow keys move from
   let hiddenCount = 0; // photos left out of the timeline
+  let lowCount = 0; // photos marked as low quality
   let statusTimer = 0;
   let generation = 0;
   let current = null; // the album shown, if any
@@ -210,7 +211,10 @@ export function mountGallery(root, ctx) {
       }, { once: true });
       const thumb = el("div", { class: "gallery-thumb" }, img, el("span", { class: "gallery-fallback" }, nameOf(item.path)));
       if (item.kind === "video") thumb.append(el("span", { class: "gallery-badge", "aria-label": "Video" }, "▶"));
-      if (item.hidden && route.tab !== "hidden") {
+      if (item.lowQuality && route.tab !== "lowQuality") {
+        node.classList.add("is-hidden");
+        thumb.append(el("span", { class: "gallery-hidden-badge", title: "Marked as low quality: left out of Photos, still here and in its folder" }, "Low quality"));
+      } else if (item.hidden && route.tab !== "hidden") {
         node.classList.add("is-hidden");
         thumb.append(el("span", { class: "gallery-hidden-badge", title: "Hidden from Photos: it still shows here and in its folder" }, "Hidden"));
       }
@@ -476,6 +480,8 @@ export function mountGallery(root, ctx) {
       present.length === 1 ? button("Show in folder", () => ctx.showInFolder(present[0])) : null,
       write && picked.some((item) => !item.hidden) && route.tab !== "hidden" ? button("Hide from Photos", () => setHidden(picked.filter((item) => !item.hidden).map((item) => item.path), true)) : null,
       write && picked.some((item) => item.hidden) ? button("Show in Photos", () => setHidden(picked.filter((item) => item.hidden).map((item) => item.path), false)) : null,
+      write && picked.some((item) => !item.lowQuality && !item.missing) ? button("Mark as low quality", () => setLowQuality(picked.filter((item) => !item.lowQuality && !item.missing).map((item) => item.path), true), { title: "Mark as low quality: left out of Photos, listed under Low quality" }) : null,
+      write && picked.some((item) => item.lowQuality) ? button("Not low quality", () => setLowQuality(picked.filter((item) => item.lowQuality).map((item) => item.path), false)) : null,
       write && current && picked.length === 1 && !picked[0].missing ? button("Use as cover", () => setCover(picked[0].path)) : null,
       write && current ? button("Remove from album", () => removeFromAlbum(picked.map((item) => item.path)), { class: "danger" }) : null,
       write && present.length ? button("Delete, never back up again…", () => deleteAndBlock(present), { class: "danger" }) : null,
@@ -632,6 +638,7 @@ export function mountGallery(root, ctx) {
     if (stale(mine)) return;
     showStatus(data.status);
     hiddenCount = data.hidden || 0;
+    lowCount = data.lowQuality || 0;
     renderHiddenButton();
     if (!data.days.length) {
       const space = workspaces.find((entry) => entry.id === workspace);
@@ -685,8 +692,9 @@ export function mountGallery(root, ctx) {
 
   function renderHiddenButton() {
     actions.querySelector(".gallery-hidden-link")?.remove();
-    if (!hiddenCount) return;
-    actions.prepend(el("a", { class: "button gallery-hidden-link", href: `${home()}/hidden`, title: "Photos left out of the timeline" }, `Hidden · ${number(hiddenCount)}`));
+    actions.querySelector(".gallery-low-link")?.remove();
+    if (lowCount) actions.prepend(el("a", { class: "button gallery-low-link", href: `${home()}/low-quality`, title: "Photos marked as low quality" }, `Low quality · ${number(lowCount)}`));
+    if (hiddenCount) actions.prepend(el("a", { class: "button gallery-hidden-link", href: `${home()}/hidden`, title: "Photos left out of the timeline" }, `Hidden · ${number(hiddenCount)}`));
   }
 
   /// Hides photos from the timeline (or shows them again). The files are not touched.
@@ -725,6 +733,35 @@ export function mountGallery(root, ctx) {
       }
     } catch (err) {
       ctx.toast(err.message, true);
+    }
+  }
+
+  /// Marks photos as low quality (or clears the mark). The files are not touched.
+  async function setLowQuality(paths, on) {
+    if (!paths.length) return;
+    try {
+      const data = await api("/api/gallery/low-quality", { method: "POST", json: { paths, lowQuality: on } });
+      ctx.toast(on
+        ? `Marked ${plural(data.changed, "photo")} as low quality. ${data.changed === 1 ? "It is" : "They are"} left out of Photos; see Low quality.`
+        : `${plural(data.changed, "photo")} no longer low quality`);
+      for (const path of paths) selected.delete(path);
+      lowQualityChanged(paths, on, data.changed);
+    } catch (err) {
+      ctx.toast(err.message, true);
+    }
+  }
+
+  /// After photos are marked (or unmarked) here or in the viewer: out of the timeline in place,
+  /// elsewhere shown again with their mark.
+  function lowQualityChanged(paths, on, changed) {
+    if (root.hidden) return;
+    if (route.tab === "photos" && on) {
+      removeFromTimeline(paths);
+      lowCount += changed;
+      renderHiddenButton();
+      paintSelection();
+    } else {
+      show(location.hash);
     }
   }
 
@@ -772,6 +809,27 @@ export function mountGallery(root, ctx) {
       return false;
     });
     scheduleScrubber();
+  }
+
+  // ---- Low quality: photos marked as such, left out of the timeline ----
+
+  async function showLowQuality() {
+    const mine = ++generation;
+    actions.replaceChildren();
+    body.replaceChildren(loading("Loading…"));
+    try {
+      const data = await api("/api/gallery/low-quality");
+      if (stale(mine)) return;
+      items = data.items;
+      status.textContent = plural(items.length, "low quality photo");
+      body.replaceChildren(
+        el("nav", { class: "gallery-crumbs" }, el("a", { href: home() }, "Photos"), el("span", { "aria-hidden": "true" }, "›"), el("strong", {}, "Low quality")),
+        el("p", { class: "muted gallery-note" }, "Photos marked as low quality are left out of Photos, Places and Memories. They are not moved or changed, and they still show in their folders, albums, and tags. Select some and choose Not low quality to bring them back."),
+        items.length ? grid(items) : el("p", { class: "muted gallery-message" }, "No photo is marked as low quality."),
+      );
+    } catch (err) {
+      if (!stale(mine)) body.replaceChildren(el("p", { class: "muted gallery-message" }, err.message));
+    }
   }
 
   // ---- Hidden: photos left out of the timeline ----
@@ -1260,6 +1318,16 @@ export function mountGallery(root, ctx) {
         icon: "toggleHidden",
         run: () => setHidden(picked.filter((entry) => entry.hidden).map((entry) => entry.path), false),
       },
+      write && picked.some((entry) => !entry.lowQuality && !entry.missing) && {
+        label: picked.length === 1 ? "Mark as low quality" : `Mark ${number(picked.length)} as low quality`,
+        icon: "lowQuality",
+        run: () => setLowQuality(picked.filter((entry) => !entry.lowQuality && !entry.missing).map((entry) => entry.path), true),
+      },
+      write && picked.some((entry) => entry.lowQuality) && {
+        label: "Not low quality",
+        icon: "lowQuality",
+        run: () => setLowQuality(picked.filter((entry) => entry.lowQuality).map((entry) => entry.path), false),
+      },
       !one || selected.has(one.path) ? { label: "Clear selection", icon: "close", run: clearSelection } : { label: "Select", icon: "check", run: () => { selected.add(one.path); paintSelection(); } },
       write && current && one && !one.missing && { label: "Use as album cover", icon: "cover", run: () => setCover(one.path) },
       write && current && { label: picked.length === 1 ? "Remove from album" : `Remove ${number(picked.length)} from album`, icon: "removeFromAlbum", danger: true, run: () => removeFromAlbum(picked.map((entry) => entry.path)) },
@@ -1335,6 +1403,7 @@ export function mountGallery(root, ctx) {
       selected.size && { label: "Clear selection", icon: "close", run: clearSelection },
       { label: "Rescan the library", icon: "restore", run: rescan },
       hiddenCount && { label: `Hidden photos (${number(hiddenCount)})`, icon: "hide", run: () => { location.hash = `${home()}/hidden`; } },
+      lowCount && { label: `Low quality photos (${number(lowCount)})`, icon: "lowQuality", run: () => { location.hash = `${home()}/low-quality`; } },
     ]);
   }
 
@@ -2268,6 +2337,7 @@ export function mountGallery(root, ctx) {
     if (parts[0] === "albums") return { tab: "albums", id: parts[1] ? Number(parts[1]) : null };
     if (parts[0] === "tags") return { tab: "tags", tag: parts[1] || "" };
     if (parts[0] === "hidden") return { tab: "hidden" };
+    if (parts[0] === "low-quality") return { tab: "lowQuality" };
     if (parts[0] === "places") return { tab: "places" };
     if (parts[0] === "memories" && parts[1]) return { tab: "memories", year: Number(parts[1]) };
     if (parts[0] === "search") return { tab: "search", query: parts.slice(1).join("/") };
@@ -2335,13 +2405,14 @@ export function mountGallery(root, ctx) {
     status.textContent = "";
     scrubber.hidden = true;
     applySize(Number(size.value));
-    const tab = { hidden: "photos", search: "photos", similar: "photos", memories: "photos", person: "people" }[route.tab] || route.tab;
+    const tab = { hidden: "photos", lowQuality: "photos", search: "photos", similar: "photos", memories: "photos", person: "people" }[route.tab] || route.tab;
     if (route.tab !== "search") searchBox.value = "";
     for (const link of tabs.children) link.setAttribute("aria-current", link.dataset.tab === tab ? "page" : "false");
     scroller.scrollTop = 0;
     if (route.tab === "albums") showAlbums(route.id);
     else if (route.tab === "tags") showTags(route.tag);
     else if (route.tab === "hidden") showHidden();
+    else if (route.tab === "lowQuality") showLowQuality();
     else if (route.tab === "search") showSearch(route.query);
     else if (route.tab === "similar") showSimilar(route.path);
     else if (route.tab === "people") showPeople(!!route.hidden);
@@ -2403,6 +2474,8 @@ export function mountGallery(root, ctx) {
     showFoldersInWorkspaces,
     handleKey,
     uploadPhotos,
+    /// Photos marked (or unmarked) as low quality in the viewer.
+    lowQualityChanged: (paths, on) => lowQualityChanged(paths, on, paths.length),
     /// The album the page shows, so changes elsewhere can refresh it.
     refresh() {
       if (!root.hidden) show(location.hash);

@@ -352,6 +352,8 @@ pub struct MediaItem {
     pub size: Option<i64>,
     /// Left out of the Photos timeline (it still shows in folders, albums, and tags).
     pub hidden: bool,
+    /// Marked as low quality: left out like a hidden one, and listed under Low quality.
+    pub low_quality: bool,
 }
 
 fn media_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaItem> {
@@ -364,15 +366,21 @@ fn media_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaItem> {
         height: row.get(5)?,
         size: row.get(6)?,
         hidden: row.get(7)?,
+        low_quality: row.get(8)?,
     })
 }
 
 const MEDIA_COLUMNS: &str = "m.kind, m.taken_at, m.date_source, m.width, m.height, m.size";
 /// The "hidden from the timeline" flag of the row's path (`p`).
 fn hidden_column(alias: &str) -> String {
-    format!("EXISTS(SELECT 1 FROM timeline_hidden h WHERE h.path = {alias}.path)")
+    format!("EXISTS(SELECT 1 FROM timeline_hidden h WHERE h.path = {alias}.path), {}", low_quality_column(alias))
 }
-const NOT_HIDDEN: &str = "NOT EXISTS(SELECT 1 FROM timeline_hidden h WHERE h.path = m.path)";
+/// The "low quality" flag of the row's path.
+fn low_quality_column(alias: &str) -> String {
+    format!("EXISTS(SELECT 1 FROM low_quality q WHERE q.path = {alias}.path)")
+}
+/// Neither hidden from Photos nor marked as low quality.
+const NOT_HIDDEN: &str = "NOT EXISTS(SELECT 1 FROM timeline_hidden h WHERE h.path = m.path) AND NOT EXISTS(SELECT 1 FROM low_quality q WHERE q.path = m.path)";
 
 /// The photos added to an album itself (those inside the view's folders), newest first by the
 /// date they were taken.
@@ -409,7 +417,7 @@ pub fn timeline(conn: &Connection, before: Option<(i64, String)>, limit: usize, 
     let in_workspace = crate::workspaces::filter(view, "m.path");
     let (at, path) = before.unwrap_or((i64::MAX, String::new()));
     let mut stmt = conn.prepare(&format!(
-        "SELECT m.path, {MEDIA_COLUMNS}, 0 FROM media_index m
+        "SELECT m.path, {MEDIA_COLUMNS}, 0, 0 FROM media_index m
          WHERE (m.taken_at < ?1 OR (m.taken_at = ?1 AND m.path < ?2 AND ?2 <> ''))
            AND substr(m.path, 1, 14) <> '.ownnas-trash/' AND substr(m.path, 1, 6) <> 'Trash/' AND {NOT_HIDDEN} AND {in_workspace}
          ORDER BY m.taken_at DESC, m.path DESC LIMIT ?3"
@@ -434,7 +442,7 @@ pub fn days(conn: &Connection, view: &crate::workspaces::View) -> Result<Vec<(St
 pub fn taken_between(conn: &Connection, from: i64, to: i64, limit: usize, view: &crate::workspaces::View) -> Result<Vec<MediaItem>> {
     let in_workspace = crate::workspaces::filter(view, "m.path");
     let mut stmt = conn.prepare(&format!(
-        "SELECT m.path, {MEDIA_COLUMNS}, 0 FROM media_index m
+        "SELECT m.path, {MEDIA_COLUMNS}, 0, 0 FROM media_index m
          WHERE m.taken_at >= ?1 AND m.taken_at < ?2
            AND substr(m.path, 1, 14) <> '.ownnas-trash/' AND substr(m.path, 1, 6) <> 'Trash/' AND {NOT_HIDDEN} AND {in_workspace}
          ORDER BY m.taken_at DESC, m.path DESC LIMIT ?3"
@@ -474,7 +482,7 @@ fn geotagged(conn: &Connection, bounds: Option<Bounds>, view: &crate::workspaces
     let b = bounds.unwrap_or(Bounds { west: -180.0, south: -90.0, east: 180.0, north: 90.0 });
     // A box over the date line has its west east of its east.
     let mut stmt = conn.prepare(&format!(
-        "SELECT m.lat, m.lon, m.path, {MEDIA_COLUMNS}, 0 FROM media_index m
+        "SELECT m.lat, m.lon, m.path, {MEDIA_COLUMNS}, 0, 0 FROM media_index m
          WHERE m.lat IS NOT NULL AND m.lon IS NOT NULL AND m.lat BETWEEN ?2 AND ?4
            AND (CASE WHEN ?1 <= ?3 THEN m.lon BETWEEN ?1 AND ?3 ELSE m.lon >= ?1 OR m.lon <= ?3 END)
            AND substr(m.path, 1, 14) <> '.ownnas-trash/' AND substr(m.path, 1, 6) <> 'Trash/' AND {NOT_HIDDEN} AND {in_workspace}
@@ -490,6 +498,7 @@ fn geotagged(conn: &Connection, bounds: Option<Bounds>, view: &crate::workspaces
             height: row.get(7)?,
             size: row.get(8)?,
             hidden: row.get(9)?,
+            low_quality: row.get(10)?,
         };
         Ok((row.get(0)?, row.get(1)?, item))
     })?;
@@ -549,13 +558,13 @@ pub fn place_extent(conn: &Connection, view: &crate::workspaces::View) -> Result
 pub fn on_this_day(conn: &Connection, month: u32, day: u32, year: i32, per_year: usize, view: &crate::workspaces::View) -> Result<Vec<(i32, usize, Vec<MediaItem>)>> {
     let in_workspace = crate::workspaces::filter(view, "m.path");
     let mut stmt = conn.prepare(&format!(
-        "SELECT m.path, {MEDIA_COLUMNS}, 0, CAST(strftime('%Y', m.taken_at, 'unixepoch') AS INTEGER) AS year FROM media_index m
+        "SELECT m.path, {MEDIA_COLUMNS}, 0, 0, CAST(strftime('%Y', m.taken_at, 'unixepoch') AS INTEGER) AS year FROM media_index m
          WHERE strftime('%m-%d', m.taken_at, 'unixepoch') = ?1 AND m.date_source <> 'file'
            AND CAST(strftime('%Y', m.taken_at, 'unixepoch') AS INTEGER) < ?2
            AND substr(m.path, 1, 14) <> '.ownnas-trash/' AND substr(m.path, 1, 6) <> 'Trash/' AND {NOT_HIDDEN} AND {in_workspace}
          ORDER BY year DESC, m.taken_at, m.path"
     ))?;
-    let rows = stmt.query_map(params![format!("{month:02}-{day:02}"), year], |row| Ok((row.get::<_, i32>(8)?, media_item(row)?)))?;
+    let rows = stmt.query_map(params![format!("{month:02}-{day:02}"), year], |row| Ok((row.get::<_, i32>(9)?, media_item(row)?)))?;
     let mut years: Vec<(i32, usize, Vec<MediaItem>)> = Vec::new();
     for row in rows {
         let (year, item) = row?;
@@ -576,7 +585,8 @@ pub fn on_this_day(conn: &Connection, month: u32, day: u32, year: i32, per_year:
 pub fn media_items(conn: &Connection, paths: &[String]) -> Result<Vec<MediaItem>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT ?1, m.kind, m.taken_at, m.date_source, m.width, m.height, m.size,
-                EXISTS(SELECT 1 FROM timeline_hidden h WHERE h.path = ?1)
+                EXISTS(SELECT 1 FROM timeline_hidden h WHERE h.path = ?1),
+                EXISTS(SELECT 1 FROM low_quality q WHERE q.path = ?1)
          FROM (SELECT 1) LEFT JOIN media_index m ON m.path = ?1"
     ))?;
     let mut out = Vec::with_capacity(paths.len());
@@ -612,9 +622,10 @@ pub fn set_hidden(conn: &Connection, paths: &[String], hidden: bool, by: &str) -
 pub fn hidden(conn: &Connection, view: &crate::workspaces::View) -> Result<Vec<MediaItem>> {
     let in_workspace = crate::workspaces::filter(view, "h.path");
     let mut stmt = conn.prepare(&format!(
-        "SELECT h.path, {MEDIA_COLUMNS}, 1 FROM timeline_hidden h LEFT JOIN media_index m ON m.path = h.path
+        "SELECT h.path, {MEDIA_COLUMNS}, 1, {} FROM timeline_hidden h LEFT JOIN media_index m ON m.path = h.path
          WHERE substr(h.path, 1, 14) <> '.ownnas-trash/' AND substr(h.path, 1, 6) <> 'Trash/' AND {in_workspace}
-         ORDER BY coalesce(m.taken_at, h.hidden_at) DESC, h.path DESC"
+         ORDER BY coalesce(m.taken_at, h.hidden_at) DESC, h.path DESC",
+        low_quality_column("h")
     ))?;
     let rows = stmt.query_map([], media_item)?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
@@ -625,6 +636,57 @@ pub fn hidden_count(conn: &Connection, view: &crate::workspaces::View) -> Result
         &format!(
             "SELECT count(*) FROM timeline_hidden h WHERE substr(h.path, 1, 14) <> '.ownnas-trash/' AND substr(h.path, 1, 6) <> 'Trash/' AND {}",
             crate::workspaces::filter(view, "h.path")
+        ),
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+/// Marks photos as low quality (or clears the mark); returns how many changed.
+pub fn set_low_quality(conn: &Connection, paths: &[String], low: bool, by: &str) -> Result<usize> {
+    if paths.len() > MAX_ITEMS_PER_CHANGE {
+        return Err(AlbumError::Invalid(format!("Choose up to {MAX_ITEMS_PER_CHANGE} photos at a time")));
+    }
+    let now = now_secs();
+    let tx = conn.unchecked_transaction()?;
+    let mut changed = 0;
+    for path in paths {
+        changed += if low {
+            tx.execute(
+                "INSERT INTO low_quality(path, marked_at, marked_by) VALUES(?1, ?2, ?3) ON CONFLICT(path) DO NOTHING",
+                params![path, now, by],
+            )?
+        } else {
+            tx.execute("DELETE FROM low_quality WHERE path = ?1", [path])?
+        };
+    }
+    tx.commit()?;
+    Ok(changed)
+}
+
+/// Whether a photo is marked as low quality.
+pub fn is_low_quality(conn: &Connection, path: &str) -> Result<bool> {
+    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM low_quality WHERE path = ?1)", [path], |row| row.get(0))?)
+}
+
+/// The photos marked as low quality, newest first.
+pub fn low_quality(conn: &Connection, view: &crate::workspaces::View) -> Result<Vec<MediaItem>> {
+    let in_workspace = crate::workspaces::filter(view, "q.path");
+    let mut stmt = conn.prepare(&format!(
+        "SELECT q.path, {MEDIA_COLUMNS}, EXISTS(SELECT 1 FROM timeline_hidden h WHERE h.path = q.path), 1
+         FROM low_quality q LEFT JOIN media_index m ON m.path = q.path
+         WHERE substr(q.path, 1, 14) <> '.ownnas-trash/' AND substr(q.path, 1, 6) <> 'Trash/' AND {in_workspace}
+         ORDER BY coalesce(m.taken_at, q.marked_at) DESC, q.path DESC"
+    ))?;
+    let rows = stmt.query_map([], media_item)?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+pub fn low_quality_count(conn: &Connection, view: &crate::workspaces::View) -> Result<i64> {
+    Ok(conn.query_row(
+        &format!(
+            "SELECT count(*) FROM low_quality q WHERE substr(q.path, 1, 14) <> '.ownnas-trash/' AND substr(q.path, 1, 6) <> 'Trash/' AND {}",
+            crate::workspaces::filter(view, "q.path")
         ),
         [],
         |row| row.get(0),
@@ -802,5 +864,51 @@ mod tests {
         assert_eq!(beach.iter().map(|i| (i.path.as_str(), i.hidden)).collect::<Vec<_>>(), [("b.jpg", true), ("a.jpg", false)]);
         assert_eq!(set_hidden(&conn, &["b.jpg".into()], false, "ana").unwrap(), 1);
         assert_eq!(hidden_count(&conn, &crate::workspaces::View::every()).unwrap(), 0);
+    }
+
+    #[test]
+    fn low_quality_photos_leave_photos_and_keep_their_mark() {
+        let every = crate::workspaces::View::every();
+        let conn = conn();
+        for (path, at) in [("a.jpg", 10), ("b.jpg", 30), ("c.jpg", 20)] {
+            index(&conn, path, at);
+        }
+        let paths = |items: Vec<MediaItem>| items.into_iter().map(|i| (i.path, i.low_quality)).collect::<Vec<_>>();
+        assert_eq!(set_low_quality(&conn, &["b.jpg".into()], true, "ana").unwrap(), 1);
+        assert_eq!(set_low_quality(&conn, &["b.jpg".into()], true, "ana").unwrap(), 0, "marked once");
+        assert!(is_low_quality(&conn, "b.jpg").unwrap() && !is_low_quality(&conn, "a.jpg").unwrap());
+
+        // Out of the timeline and its day counts; listed under Low quality.
+        assert_eq!(paths(timeline(&conn, None, 10, &every).unwrap()), [("c.jpg".into(), false), ("a.jpg".into(), false)]);
+        assert_eq!(days(&conn, &every).unwrap(), vec![("1970-01-01".into(), 2)]);
+        assert_eq!(paths(taken_between(&conn, 0, 100, 10, &every).unwrap()).len(), 2);
+        assert_eq!(paths(low_quality(&conn, &every).unwrap()), [("b.jpg".into(), true)]);
+        assert_eq!(low_quality_count(&conn, &every).unwrap(), 1);
+        assert_eq!(hidden_count(&conn, &every).unwrap(), 0, "not the same as hidden");
+
+        // Albums and tags still show it, with its mark.
+        let album = create(&conn, None, "Trip", None).unwrap();
+        change_items(&conn, album, &["a.jpg".into(), "b.jpg".into()], true, "ana").unwrap();
+        assert_eq!(paths(items(&conn, album, &every).unwrap()), [("b.jpg".into(), true), ("a.jpg".into(), false)]);
+        db::add_tag(&conn, "b.jpg", "Beach").unwrap();
+        assert_eq!(paths(tagged(&conn, "Beach", &every).unwrap()), [("b.jpg".into(), true)]);
+        assert_eq!(paths(media_items(&conn, &["b.jpg".into()]).unwrap()), [("b.jpg".into(), true)]);
+
+        // A rescan rebuilds the photo index; the mark is kept apart from it.
+        conn.execute("DELETE FROM media_index", []).unwrap();
+        for (path, at) in [("a.jpg", 10), ("b.jpg", 30), ("c.jpg", 20)] {
+            index(&conn, path, at);
+        }
+        assert_eq!(paths(low_quality(&conn, &every).unwrap()), [("b.jpg".into(), true)]);
+        assert_eq!(timeline(&conn, None, 10, &every).unwrap().len(), 2);
+
+        // It follows the file when moved, goes with it when deleted, and can be cleared.
+        db::rewrite_path_meta(&conn, "b.jpg", "moved/b.jpg").unwrap();
+        assert_eq!(paths(low_quality(&conn, &every).unwrap()), [("moved/b.jpg".into(), true)]);
+        assert_eq!(set_low_quality(&conn, &["moved/b.jpg".into()], false, "ana").unwrap(), 1);
+        assert_eq!(low_quality_count(&conn, &every).unwrap(), 0);
+        set_low_quality(&conn, &["c.jpg".into()], true, "ana").unwrap();
+        db::delete_path_meta(&conn, "c.jpg").unwrap();
+        assert_eq!(low_quality_count(&conn, &every).unwrap(), 0);
     }
 }

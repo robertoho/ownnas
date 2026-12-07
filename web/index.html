@@ -560,10 +560,11 @@
     <div class="preview-head">
       <div class="preview-info">
         <h2 id="preview-title"></h2>
-        <p id="preview-path" class="preview-path muted" hidden></p>
+        <button id="preview-path" class="preview-path muted" type="button" hidden></button>
         <p id="preview-meta" class="preview-meta muted"></p>
       </div>
       <div class="preview-bar-actions">
+        <button id="preview-album-badge" class="preview-album-badge" type="button" aria-haspopup="menu" hidden></button>
         <button id="preview-expand" class="icon-btn" type="button" title="Expand preview" aria-label="Expand preview" aria-pressed="false">
           <svg class="preview-expand-icon" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
             <path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
@@ -639,6 +640,7 @@
       <button id="preview-next" type="button" hidden>Next</button>
       <button id="preview-edit-image" type="button" hidden>Edit image</button>
       <button id="preview-similar" type="button" hidden>Find similar</button>
+      <button id="preview-low-quality" type="button" aria-pressed="false" hidden>Mark as low quality</button>
       <a id="preview-download" class="button" href="#">Download</a>
       <button id="preview-hash" type="button">SHA-256</button>
       <button id="preview-duplicate" type="button">Duplicate</button>

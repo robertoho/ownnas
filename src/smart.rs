@@ -333,7 +333,8 @@ pub fn person_photos(conn: &Connection, id: i64) -> Result<Vec<(crate::albums::M
 pub fn person_photos_in(conn: &Connection, id: i64, view: &crate::workspaces::View) -> Result<Vec<(crate::albums::MediaItem, i64)>, String> {
     let mut stmt = sql(conn.prepare(&format!(
         "SELECT f.path, m.kind, m.taken_at, m.date_source, m.width, m.height, m.size,
-                EXISTS(SELECT 1 FROM timeline_hidden h WHERE h.path = f.path), min(f.id)
+                EXISTS(SELECT 1 FROM timeline_hidden h WHERE h.path = f.path),
+                EXISTS(SELECT 1 FROM low_quality q WHERE q.path = f.path), min(f.id)
          FROM faces f LEFT JOIN media_index m ON m.path = f.path
          WHERE f.person_id = ?1 AND {} AND {}
          GROUP BY f.path ORDER BY m.taken_at DESC, f.path DESC",
@@ -351,8 +352,9 @@ pub fn person_photos_in(conn: &Connection, id: i64, view: &crate::workspaces::Vi
                 height: row.get(5)?,
                 size: row.get(6)?,
                 hidden: row.get(7)?,
+                low_quality: row.get(8)?,
             },
-            row.get(8)?,
+            row.get(9)?,
         ))
     }))?;
     sql(rows.collect())

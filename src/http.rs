@@ -578,6 +578,7 @@ pub fn router(state: std::sync::Arc<AppState>) -> Router {
         .route("/api/faces/in", get(faces_in_photo))
         .route("/api/gallery/settings", get(gallery_settings).post(set_gallery_settings))
         .route("/api/gallery/hidden", get(gallery_hidden).post(set_gallery_hidden).layer(DefaultBodyLimit::max(8 * 1024 * 1024)))
+        .route("/api/gallery/low-quality", get(gallery_low_quality).post(set_gallery_low_quality).layer(DefaultBodyLimit::max(8 * 1024 * 1024)))
         .route("/api/gallery/dates", post(set_gallery_dates).layer(DefaultBodyLimit::max(8 * 1024 * 1024)))
         .route("/api/gallery/tag", get(gallery_tag))
         .route("/api/albums", get(get_album).post(create_album).patch(update_album).delete(delete_album))
@@ -2576,14 +2577,15 @@ async fn gallery_days(
     Query(scope): Query<WorkspaceQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let (_, access) = require_access(&state, &headers)?;
-    let (days, hidden) = {
+    let (days, hidden, low_quality) = {
         let conn = state.db.lock().unwrap_or_else(|err| err.into_inner());
         let workspace = scope.check(&conn, &access)?;
-        (crate::albums::days(&conn, &workspace)?, crate::albums::hidden_count(&conn, &workspace)?)
+        (crate::albums::days(&conn, &workspace)?, crate::albums::hidden_count(&conn, &workspace)?, crate::albums::low_quality_count(&conn, &workspace)?)
     };
     Ok(Json(json!({
         "days": days.into_iter().map(|(day, count)| json!({ "day": day, "count": count })).collect::<Vec<_>>(),
         "hidden": hidden,
+        "lowQuality": low_quality,
         "status": state.media.status(),
     })))
 }
@@ -3663,6 +3665,57 @@ async fn set_gallery_hidden(
         crate::albums::set_hidden(&conn, &paths, body.hidden, &user.username)?
     };
     record(&state, &user, if body.hidden { "photos-hide" } else { "photos-show" }, &format!("{changed} photos"));
+    Ok(Json(json!({ "changed": changed })))
+}
+
+async fn gallery_low_quality(
+    State(state): State<std::sync::Arc<AppState>>,
+    headers: HeaderMap,
+    Query(scope): Query<WorkspaceQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let (_, access) = require_access(&state, &headers)?;
+    let items = {
+        let conn = state.db.lock().unwrap_or_else(|err| err.into_inner());
+        let workspace = scope.check(&conn, &access)?;
+        crate::albums::low_quality(&conn, &workspace)?
+    };
+    Ok(Json(json!({ "items": gallery_items(&state, items, true) })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LowQualityBody {
+    paths: Vec<String>,
+    low_quality: bool,
+}
+
+/// Marks photos as low quality, or clears the mark. The files are not touched.
+async fn set_gallery_low_quality(
+    State(state): State<std::sync::Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<LowQualityBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    check_csrf(&headers)?;
+    let (user, _) = require_user(&state, &headers)?;
+    require_write(&state)?;
+    let mut paths = Vec::new();
+    for raw in &body.paths {
+        let path = raw.trim().trim_start_matches('/').to_string();
+        if body.low_quality {
+            let target = files::resolve(&state.root, &path)?;
+            if !target.full.is_file() || !matches!(files::kind_of(&target.rel), "image" | "video" | "svg") {
+                return Err(ApiError::new(StatusCode::BAD_REQUEST, "Only photos and videos can be marked as low quality"));
+            }
+            paths.push(target.rel);
+        } else {
+            paths.push(path);
+        }
+    }
+    let changed = {
+        let conn = state.db.lock().unwrap_or_else(|err| err.into_inner());
+        crate::albums::set_low_quality(&conn, &paths, body.low_quality, &user.username)?
+    };
+    record(&state, &user, if body.low_quality { "photos-low-quality" } else { "photos-good-quality" }, &format!("{changed} photos"));
     Ok(Json(json!({ "changed": changed })))
 }
 
@@ -10955,6 +11008,7 @@ async fn get_annotations(
         .into_iter()
         .map(|(id, name)| json!({ "id": id, "name": name }))
         .collect::<Vec<_>>());
+    notes["lowQuality"] = json!(crate::albums::is_low_quality(&conn, &path)?);
     notes["versions"] = versions_of(&conn, &state, &path);
     Ok(Json(notes))
 }
@@ -12241,6 +12295,12 @@ mod tests {
         assert_eq!(status(send(&bo, "GET", &format!("/api/albums?id={}", mixed + 1), None).await.unwrap()), StatusCode::NOT_FOUND);
         let tree = json_of(send(&bo, "GET", "/api/albums/tree", None).await.unwrap()).await;
         assert_eq!(tree["albums"].as_array().unwrap().len(), 1);
+        // The viewer's album badge: the albums a photo is in, and nothing for a photo outside.
+        let notes = json_of(send(&bo, "GET", "/api/annotations?path=Family%2FPhotos%2Fa.jpg", None).await.unwrap()).await;
+        assert_eq!(notes["albums"], json!([{ "id": mixed, "name": "Mixed" }]));
+        let notes = json_of(send(&bo, "GET", "/api/annotations?path=Family%2FPhotos%2Fb.jpg", None).await.unwrap()).await;
+        assert_eq!(notes["albums"], json!([]));
+        assert_eq!(status(send(&bo, "GET", "/api/annotations?path=Other%2Fsecret.jpg", None).await.unwrap()), StatusCode::NOT_FOUND);
         let workspaces = json_of(send(&bo, "GET", "/api/workspaces", None).await.unwrap()).await;
         assert_eq!(workspaces["workspaces"].as_array().unwrap().len(), 1, "{workspaces}");
         assert_eq!((workspaces["workspaces"][0]["folders"].clone(), workspaces["workspaces"][0]["photos"].as_i64()), (json!(["Family/Photos"]), Some(2)));
@@ -12250,6 +12310,22 @@ mod tests {
         assert_eq!(status(send(&bo, "GET", "/api/gallery/details?path=Other%2Fsecret.jpg", None).await.unwrap()), StatusCode::NOT_FOUND);
         assert_eq!(status(send(&bo, "GET", "/api/gallery/similar?path=Other%2Fsecret.jpg", None).await.unwrap()), StatusCode::NOT_FOUND);
         assert_eq!(status(send(&bo, "POST", "/api/gallery/hidden", Some(json!({ "paths": ["Other/secret.jpg"], "hidden": true }))).await.unwrap()), StatusCode::NOT_FOUND);
+        // Low quality: marked in its folders only, left out of Photos, listed only within them.
+        let low = |path: &str, on: bool| json!({ "paths": [path], "lowQuality": on });
+        assert_eq!(status(send(&bo, "POST", "/api/gallery/low-quality", Some(low("Other/secret.jpg", true))).await.unwrap()), StatusCode::NOT_FOUND);
+        assert_eq!(status(send(&bo, "POST", "/api/gallery/low-quality", Some(low("Family/Photos/2024", true))).await.unwrap()), StatusCode::BAD_REQUEST);
+        assert_eq!(json_of(send(&ada, "POST", "/api/gallery/low-quality", Some(low("Other/secret.jpg", true))).await.unwrap()).await["changed"], 1);
+        assert_eq!(json_of(send(&bo, "POST", "/api/gallery/low-quality", Some(low("Family/Photos/b.jpg", true))).await.unwrap()).await["changed"], 1);
+        let marked = json_of(send(&bo, "GET", "/api/gallery/low-quality", None).await.unwrap()).await;
+        assert_eq!(paths_of(&marked["items"]), ["Family/Photos/b.jpg"]);
+        assert_eq!(marked["items"][0]["lowQuality"], true);
+        let timeline = json_of(send(&bo, "GET", "/api/gallery/timeline", None).await.unwrap()).await;
+        assert_eq!(paths_of(&timeline["items"]), ["Family/Photos/a.jpg"]);
+        assert_eq!(json_of(send(&bo, "GET", "/api/gallery/days", None).await.unwrap()).await["lowQuality"], 1);
+        assert_eq!(json_of(send(&bo, "GET", "/api/annotations?path=Family%2FPhotos%2Fb.jpg", None).await.unwrap()).await["lowQuality"], true);
+        assert_eq!(json_of(send(&ada, "GET", "/api/gallery/low-quality", None).await.unwrap()).await["items"].as_array().unwrap().len(), 2);
+        assert_eq!(json_of(send(&bo, "POST", "/api/gallery/low-quality", Some(low("Family/Photos/b.jpg", false))).await.unwrap()).await["changed"], 1);
+        assert_eq!(json_of(send(&bo, "GET", "/api/gallery/timeline", None).await.unwrap()).await["items"].as_array().unwrap().len(), 2);
         // Dates set by hand: in its read-write folders only.
         let date = |path: &str| json!({ "paths": [path], "at": "2021-02-01T13:45" });
         assert_eq!(status(send(&bo, "POST", "/api/gallery/dates", Some(date("Other/secret.jpg"))).await.unwrap()), StatusCode::NOT_FOUND);
