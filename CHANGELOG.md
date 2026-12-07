@@ -2,6 +2,20 @@
 
 What changed in each version of the OwnNAS server. The apps say what is new in their own stores.
 
+## 0.9.26
+
+Gallery:
+
+- **The photo viewer shows which albums a photo is in.** An album icon with a number appears
+  next to the photo's name when it is in one or more albums; click it to see them and open one.
+- **The path under a photo's name opens its folder.** Click it to go to that folder in Files,
+  with the photo selected.
+- **Mark photos as low quality.** Use Mark as low quality in the photo viewer, in the bar for
+  selected photos, or on the right-click menu. Marked photos leave Photos, Places and Memories.
+  They are listed under Low quality, where Not low quality brings them back. Albums, tags and
+  folders still show them, with a mark. The mark is kept on the server, so every device sees it
+  and a rescan keeps it.
+
 ## 0.9.25
 
 Apps:
