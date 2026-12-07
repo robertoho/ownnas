@@ -2,6 +2,15 @@
 
 What changed in each version of the OwnNAS server. The apps say what is new in their own stores.
 
+## 0.9.30
+
+Fixes:
+
+- **The Gallery's search shows at once again.** In 0.9.29 the first look at the smart features
+  after the server started waited for the photos to be counted, which takes minutes on a large
+  library on a slow disk, and the Gallery showed its search only after that. The counts are
+  now made behind, and Settings says "Counting the photos…" until they are ready.
+
 ## 0.9.29
 
 Fixes:
