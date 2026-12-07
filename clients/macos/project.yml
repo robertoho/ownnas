@@ -129,6 +129,9 @@ targets:
             - NSExtensionFileProviderActionIdentifier: app.ownnas.keep-online-only
               NSExtensionFileProviderActionName: Keep Online Only
               NSExtensionFileProviderActionActivationRule: "fileproviderItems.@count > 0"
+            - NSExtensionFileProviderActionIdentifier: app.ownnas.refresh
+              NSExtensionFileProviderActionName: Refresh
+              NSExtensionFileProviderActionActivationRule: "fileproviderItems.@count > 0"
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.ownnas.mac.files
