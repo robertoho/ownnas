@@ -100,6 +100,11 @@ pub struct AppState {
     pub ocr: bool,
     pub update: crate::update::UpdateConfig,
     pub update_status: Mutex<Option<serde_json::Value>>,
+    /// The smart features' counts (photos, described, scanned for faces, photos without videos)
+    /// and when they were counted: counting takes minutes on a large library on a slow disk.
+    pub ml_progress: Mutex<Option<(std::time::Instant, (i64, i64, i64, i64))>>,
+    /// Set while the counts above are being counted again.
+    pub ml_counting: std::sync::atomic::AtomicBool,
     pub restart_notify: tokio::sync::Notify,
     pub restart_requested: std::sync::atomic::AtomicBool,
     pub supervisor_restart: bool,
@@ -273,6 +278,8 @@ pub fn new_state(
         ocr,
         update,
         update_status: Mutex::new(None),
+        ml_progress: Mutex::new(None),
+        ml_counting: std::sync::atomic::AtomicBool::new(false),
         restart_notify: tokio::sync::Notify::new(),
         restart_requested: std::sync::atomic::AtomicBool::new(false),
         supervisor_restart: false,
@@ -2710,6 +2717,48 @@ fn ml_feature_on(state: &AppState, feature: crate::ml::Feature) -> bool {
     setting(state, feature.setting()).as_deref() == Some("1")
 }
 
+/// How long the smart features' counts are kept before they are counted again.
+#[cfg(ownnas_ml)]
+const ML_PROGRESS_KEPT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// The smart features' counts. They are counted on a connection of their own, off the shared
+/// one: on a large library on a slow disk counting took over a minute, and every other request
+/// waited for it. Counts older than `ML_PROGRESS_KEPT` are shown while new ones are counted.
+#[cfg(ownnas_ml)]
+async fn ml_progress(state: &std::sync::Arc<AppState>) -> (i64, i64, i64, i64) {
+    use std::sync::atomic::Ordering;
+    let kept = *state.ml_progress.lock().unwrap_or_else(|err| err.into_inner());
+    if let Some((at, counts)) = kept {
+        if at.elapsed() < ML_PROGRESS_KEPT {
+            return counts;
+        }
+    }
+    let count = {
+        let state = state.clone();
+        move || {
+            let counts = db::open(&state.db_path)
+                .and_then(|conn| crate::smart::progress_with_photos(&conn))
+                .unwrap_or_default();
+            *state.ml_progress.lock().unwrap_or_else(|err| err.into_inner()) = Some((std::time::Instant::now(), counts));
+            state.ml_counting.store(false, Ordering::SeqCst);
+            counts
+        }
+    };
+    match kept {
+        // Old counts: shown now, new ones counted behind (once at a time).
+        Some((_, counts)) => {
+            if !state.ml_counting.swap(true, Ordering::SeqCst) {
+                tokio::task::spawn_blocking(count);
+            }
+            counts
+        }
+        None => {
+            state.ml_counting.store(true, Ordering::SeqCst);
+            tokio::task::spawn_blocking(count).await.unwrap_or_default()
+        }
+    }
+}
+
 /// What the smart features are doing, for Settings and the Gallery.
 async fn ml_status(State(state): State<std::sync::Arc<AppState>>, headers: HeaderMap) -> Result<impl IntoResponse, ApiError> {
     require_user(&state, &headers)?;
@@ -2720,10 +2769,7 @@ async fn ml_status(State(state): State<std::sync::Arc<AppState>>, headers: Heade
     #[cfg(ownnas_ml)]
     {
         use crate::ml::Feature;
-        let progress = {
-            let conn = state.db.lock().unwrap_or_else(|err| err.into_inner());
-            crate::smart::progress_with_photos(&conn).unwrap_or_default()
-        };
+        let progress = ml_progress(&state).await;
         let feature = |feature: Feature| {
             json!({
                 "enabled": ml_feature_on(&state, feature),
@@ -2802,6 +2848,8 @@ async fn forget_faces(State(state): State<std::sync::Arc<AppState>>, headers: He
     }
     #[cfg(ownnas_ml)]
     state.models.remove(crate::ml::Feature::Faces);
+    // The faces count is now 0: counted again next time.
+    *state.ml_progress.lock().unwrap_or_else(|err| err.into_inner()) = None;
     let _ = std::fs::remove_dir_all(state.thumbs.join("faces"));
     record(&state, &user, "faces-forget", "all faces and people");
     Ok(Json(json!({ "ok": true })))
@@ -11886,6 +11934,43 @@ mod tests {
             .await
             .unwrap()
             .to_vec()
+    }
+
+    #[cfg(ownnas_ml)]
+    #[tokio::test]
+    async fn smart_counts_are_kept_and_not_counted_on_the_shared_connection() {
+        let (root, data) = scratch();
+        let state = Arc::new(new_state(root, data, false, false, false, false, crate::update::UpdateConfig::default()).unwrap());
+        let add = |path: &str| {
+            let conn = state.db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO media_index(path, kind, size, mtime, taken_at, date_source, indexed_at) VALUES(?1, 'image', 1, 1, 1, 'file', 1)",
+                [path],
+            )
+            .unwrap();
+        };
+        add("a.jpg");
+        assert_eq!(ml_progress(&state).await.0, 1);
+        // Counted while another request holds the shared connection: it is not waited for.
+        add("b.jpg");
+        *state.ml_progress.lock().unwrap() = None;
+        let held = state.db.lock().unwrap();
+        let counted = tokio::time::timeout(std::time::Duration::from_secs(10), ml_progress(&state)).await;
+        drop(held);
+        assert_eq!(counted.expect("counted without the shared connection").0, 2);
+        // Kept: a photo added now shows once the counts are old.
+        add("c.jpg");
+        assert_eq!(ml_progress(&state).await.0, 2);
+        let old = std::time::Instant::now() - ML_PROGRESS_KEPT - std::time::Duration::from_secs(1);
+        state.ml_progress.lock().unwrap().as_mut().unwrap().0 = old;
+        assert_eq!(ml_progress(&state).await.0, 2, "the old counts are shown while new ones are counted");
+        for _ in 0..100 {
+            if !state.ml_counting.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(ml_progress(&state).await.0, 3);
     }
 
     #[tokio::test]
