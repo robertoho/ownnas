@@ -2,6 +2,16 @@
 
 What changed in each version of the OwnNAS server. The apps say what is new in their own stores.
 
+## 0.9.29
+
+Fixes:
+
+- **The server no longer stalls for a minute while the Gallery or Settings is open.** Showing
+  how far smart search and face finding have got counted every photo's description, on the
+  connection every other request shares; on a large library on a slow disk that took over a
+  minute, and the whole server waited. The counts are now made on a connection of their own and
+  kept for five minutes.
+
 ## 0.9.28
 
 Fixes:
