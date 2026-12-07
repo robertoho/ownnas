@@ -343,7 +343,8 @@ fn decode_entities(text: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         rest = &rest[amp..];
-        let Some(semi) = rest[..rest.len().min(12)].find(';') else {
+        // Looked for in bytes: the 12th byte can fall inside a letter such as 'ż'.
+        let Some(semi) = rest.as_bytes()[..rest.len().min(12)].iter().position(|&byte| byte == b';') else {
             out.push('&');
             rest = &rest[1..];
             continue;
@@ -458,6 +459,13 @@ pub fn djvu_page(path: &Path, index: usize, width: u32) -> Result<Vec<u8>, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_ampersand_before_letters_beyond_ascii_is_kept() {
+        // The 12th byte after '&' falls inside 'ż': this panicked the text index.
+        assert_eq!(decode_entities("Tom & Jery żółw"), "Tom & Jery żółw");
+        assert_eq!(decode_entities("&amp;żż &lt;"), "&żż <");
+    }
 
     #[test]
     fn html_becomes_blocks() {
