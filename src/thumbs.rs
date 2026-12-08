@@ -16,6 +16,8 @@ const SIZE: u32 = 480;
 const JPEG_QUALITY: u8 = 80;
 /// The cache's own folder inside `thumbs/`: a new one when the format changes.
 pub const CACHE_VERSION: &str = "v2";
+/// Changes when video thumbnails are chosen differently, so only those are made again.
+const VIDEO_FRAME_VERSION: &str = "f2";
 
 static LOW_PRIORITY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -94,7 +96,12 @@ pub fn converter_available() -> bool {
 /// The cached thumbnail for `source`, made now if there is none yet.
 pub fn ensure(source: &Path, cache_root: &Path, video: bool) -> Result<PathBuf, String> {
     let meta = std::fs::metadata(source).map_err(|_| "Could not read the file".to_string())?;
-    let base = cache_base(cache_root, source, &meta);
+    let mut base = cache_base(cache_root, source, &meta);
+    if video {
+        // Kept apart from frames made before dark ones were skipped, so those are made again.
+        let name = base.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        base.set_file_name(format!("{name}-{VIDEO_FRAME_VERSION}"));
+    }
     if let Some(found) = cached(&base) {
         return Ok(found);
     }
@@ -188,20 +195,58 @@ enum Encoded {
 /// Writes a JPEG to `dest`, or a PNG (still at `dest`) when the picture has transparency.
 fn render_image(source: &Path, dest: &Path) -> Result<Encoded, String> {
     let orientation = read_orientation(source);
-    let image = decode(source)?;
-    let thumb = apply_orientation(image, orientation).thumbnail(SIZE, SIZE);
-    write_thumbnail(&thumb, dest)
+    match decode(source) {
+        // Made small before turning upright, so a huge photo is never copied at full size.
+        Ok(image) => write_thumbnail(&apply_orientation(image.thumbnail(SIZE, SIZE), orientation), dest),
+        // Too big for OwnNAS to open, or a file the image library finds fault with: ffmpeg
+        // reads it in a process of its own.
+        Err(err) if ffmpeg_available() => render_image_with_ffmpeg(source, dest, orientation).map_err(|_| err),
+        Err(err) => Err(err),
+    }
 }
 
+fn render_image_with_ffmpeg(source: &Path, dest: &Path, orientation: u32) -> Result<Encoded, String> {
+    let out = dest.with_extension("ffmpeg.jpg");
+    let result = run(tool("ffmpeg")
+        // The photo's sideways turn is applied below, the same way as for every other photo.
+        .args(["-y", "-hide_banner", "-loglevel", "error", "-noautorotate", "-i"])
+        .arg(source)
+        .args(["-frames:v", "1", "-vf", &format!("scale={SIZE}:{SIZE}:force_original_aspect_ratio=decrease"), "-q:v", "2"])
+        .arg(&out))
+    .and_then(|()| decode(&out))
+    .and_then(|thumb| write_thumbnail(&apply_orientation(thumb, orientation), dest));
+    let _ = std::fs::remove_file(&out);
+    result
+}
+
+/// Pictures that need more memory than this to open are opened one at a time.
+const SMALL_PICTURE: u64 = 256 * 1024 * 1024;
+/// Pictures that need more memory than this are not opened at all (ffmpeg may still read them).
+const BIG_PICTURE: u64 = 1024 * 1024 * 1024;
+
 fn decode(source: &Path) -> Result<image::DynamicImage, String> {
+    static ONE_BIG_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let reader = || -> Result<image::ImageReader<std::io::BufReader<File>>, String> {
+        image::ImageReader::open(source)
+            .map_err(|_| "Could not open the image".to_string())?
+            .with_guessed_format()
+            .map_err(|_| "Could not recognize the image".to_string())
+    };
+    // What the picture needs once open, read from its header without opening it.
+    let needs = reader()?
+        .into_decoder()
+        .map(|decoder| image::ImageDecoder::total_bytes(&decoder))
+        .map_err(|_| "Could not decode the image".to_string())?;
+    if needs > BIG_PICTURE {
+        return Err("The image is too big to open".into());
+    }
+    let _turn = (needs > SMALL_PICTURE).then(|| ONE_BIG_AT_A_TIME.lock().unwrap_or_else(|err| err.into_inner()));
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(25_000);
-    limits.max_image_height = Some(25_000);
-    limits.max_alloc = Some(256 * 1024 * 1024);
-    let mut reader = image::ImageReader::open(source)
-        .map_err(|_| "Could not open the image".to_string())?
-        .with_guessed_format()
-        .map_err(|_| "Could not recognize the image".to_string())?;
+    limits.max_image_width = Some(65_535);
+    limits.max_image_height = Some(65_535);
+    // Room for what the decoder needs besides the picture itself.
+    limits.max_alloc = Some(needs.max(SMALL_PICTURE) + needs / 2);
+    let mut reader = reader()?;
     reader.limits(limits);
     let image = reader.decode().map_err(|_| "Could not decode the image".to_string())?;
     if image.width() == 0 || image.height() == 0 {
@@ -280,8 +325,8 @@ pub fn decode_for_analysis(source: &Path, max: u32) -> Result<image::DynamicImag
     if crate::photo_formats::handles(&extension) {
         return Ok(shrink(crate::photo_formats::decode(source)?, max));
     }
-    let image = apply_orientation(decode(source)?, read_orientation(source));
-    Ok(shrink(image, max))
+    // Made small before turning upright, so a huge photo is never copied at full size.
+    Ok(apply_orientation(shrink(decode(source)?, max), read_orientation(source)))
 }
 
 /// A HEIC, HEIF or AVIF photo saved as a full-size JPEG at `dest`, through the system's tool
@@ -408,11 +453,45 @@ pub fn motion_clip(photo: &Path, cache_root: &Path) -> Result<PathBuf, String> {
     placed.map(|()| dest)
 }
 
+/// A frame from the start of the video, looking further in when it is dark: many videos open
+/// on black, or fade in.
 fn render_video(source: &Path, dest: &Path) -> Result<(), String> {
-    if render_video_at(source, dest, "1").is_ok() {
-        return Ok(());
+    let mut best: Option<(f32, PathBuf)> = None;
+    for (index, seek) in ["1", "5", "15", "45"].into_iter().enumerate() {
+        let out = dest.with_extension(format!("at{index}.jpg"));
+        if render_video_at(source, &out, seek).is_err() {
+            // Shorter than that: what was found so far is the best there is.
+            let _ = std::fs::remove_file(&out);
+            break;
+        }
+        let brightness = brightness(&out);
+        if best.as_ref().is_none_or(|(kept, _)| brightness > *kept) {
+            if let Some((_, older)) = best.replace((brightness, out)) {
+                let _ = std::fs::remove_file(older);
+            }
+        } else {
+            let _ = std::fs::remove_file(&out);
+        }
+        if best.as_ref().is_some_and(|(kept, _)| *kept >= BRIGHT_ENOUGH) {
+            break;
+        }
     }
-    render_video_at(source, dest, "0")
+    match best {
+        Some((_, found)) => std::fs::rename(&found, dest).map_err(|_| "Could not store the thumbnail".to_string()),
+        // A video too short to seek one second into.
+        None => render_video_at(source, dest, "0"),
+    }
+}
+
+/// How bright a frame must be, on average out of 255, not to look black.
+const BRIGHT_ENOUGH: f32 = 24.0;
+
+/// A frame's average brightness, 0 to 255; 0 when it cannot be read.
+fn brightness(frame: &Path) -> f32 {
+    let Ok(image) = image::open(frame) else { return 0.0 };
+    let gray = image.to_luma8();
+    let count = gray.pixels().len().max(1);
+    gray.pixels().map(|pixel| f32::from(pixel[0])).sum::<f32>() / count as f32
 }
 
 fn render_video_at(source: &Path, dest: &Path, seek: &str) -> Result<(), String> {

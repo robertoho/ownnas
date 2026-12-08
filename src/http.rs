@@ -2608,6 +2608,8 @@ struct PlacesQuery {
     east: Option<f64>,
     north: Option<f64>,
     limit: Option<usize>,
+    /// "extent": only the box around them all, for the map to fit before it asks for places.
+    only: Option<String>,
 }
 
 impl PlacesQuery {
@@ -2629,8 +2631,10 @@ async fn gallery_places(
     let workspace = scope.check(&conn, &access)?;
     let zoom = query.zoom.unwrap_or(2);
     let bounds = query.bounds();
+    let extent_only = query.only.as_deref() == Some("extent");
     let (places, extent) = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
-        Ok((crate::albums::places(&conn, zoom, bounds, 72.0, &workspace)?, crate::albums::place_extent(&conn, &workspace)?))
+        let places = if extent_only { Vec::new() } else { crate::albums::places(&conn, zoom, bounds, 72.0, &workspace)? };
+        Ok((places, crate::albums::place_extent(&conn, &workspace)?))
     })
     .await
     .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "Could not read the places"))??;

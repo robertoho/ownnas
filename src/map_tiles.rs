@@ -11,11 +11,16 @@ const SOURCE: &str = "https://tile.openstreetmap.org";
 const KEEP: Duration = Duration::from_secs(30 * 24 * 3600);
 const MAX_ZOOM: u32 = 19;
 
-fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(15))
-        .user_agent(concat!("OwnNAS/", env!("CARGO_PKG_VERSION"), " (self-hosted file server; +https://github.com/robertoho/ownnas)"))
-        .build()
+/// One agent for every tile, so its connections to the map server are reused: a new secure
+/// connection for each tile made a map that needs dozens of them slow.
+fn agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(15))
+            .user_agent(concat!("OwnNAS/", env!("CARGO_PKG_VERSION"), " (self-hosted file server; +https://github.com/robertoho/ownnas)"))
+            .build()
+    })
 }
 
 /// Where tile `z/x/y` is kept, if those are a tile that exists.

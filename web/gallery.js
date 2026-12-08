@@ -101,7 +101,7 @@ function sizeText(bytes) {
 }
 
 function thumbUrl(item) {
-  return `/api/thumb?path=${encodeURIComponent(item.path)}&v=${item.takenAt || 0}-${item.size || 0}`;
+  return `/api/thumb?path=${encodeURIComponent(item.path)}&v=${item.takenAt || 0}-${item.size || 0}-2`;
 }
 
 export function mountGallery(root, ctx) {
@@ -1927,7 +1927,7 @@ export function mountGallery(root, ctx) {
     let viewers;
     let data;
     try {
-      [viewers, data] = await Promise.all([import("/assets/viewers.js"), api("/api/gallery/places?zoom=2")]);
+      [viewers, data] = await Promise.all([import("/assets/viewers.js"), api("/api/gallery/places?only=extent")]);
     } catch (err) {
       if (!stale(mine)) body.replaceChildren(el("p", { class: "muted gallery-message" }, err.message));
       return;
@@ -1938,45 +1938,82 @@ export function mountGallery(root, ctx) {
       body.replaceChildren(el("p", { class: "muted gallery-message" }, "No photos with a location yet. Photos and videos taken with location on (most phones do) show up here on a map."));
       return;
     }
-    const byZoom = new Map([[2, data.places]]);
-    let places = data.places;
-    let shownZoom = 2;
+    // The places shown, and the zoom and box they were fetched for. Far out, the whole world
+    // is a handful of places; close up there can be one per photo, so only those near the
+    // screen are fetched.
+    let places = [];
+    let fetched = null;
+    let fetching = "";
+    const markers = new Map(); // a marker per place, kept while the map moves
     const here = el("p", { class: "muted gallery-places-count" });
     const list = el("div", { class: "gallery-places-list" });
+    const lonIn = (lon, west, east) => west <= east ? lon >= west && lon <= east : lon >= west || lon <= east;
+    const wrapLon = (lon) => ((lon + 540) % 360) - 180;
+    function covers(box, view) {
+      if (!box) return true;
+      return view.north <= box.north && view.south >= box.south && lonIn(view.west, box.west, box.east) && lonIn(view.east, box.west, box.east);
+    }
+    // The view and as much again on every side, so moving a little needs nothing new.
+    function around(view) {
+      const lonSpan = view.east >= view.west ? view.east - view.west : view.east + 360 - view.west;
+      const latSpan = view.north - view.south;
+      if (view.zoom <= 6 || lonSpan * 3 >= 360) return null;
+      return { west: wrapLon(view.west - lonSpan), east: wrapLon(view.east + lonSpan), south: Math.max(-85, view.south - latSpan), north: Math.min(85, view.north + latSpan) };
+    }
+    async function placesFor(view) {
+      if (fetched && fetched.zoom === view.zoom && covers(fetched.box, view)) return;
+      const box = around(view);
+      const query = `zoom=${view.zoom}${box ? `&west=${box.west}&south=${box.south}&east=${box.east}&north=${box.north}` : ""}`;
+      if (query === fetching) return;
+      fetching = query;
+      let found;
+      try {
+        found = (await api(`/api/gallery/places?${query}`)).places;
+      } catch {
+        if (fetching === query) fetching = "";
+        return;
+      }
+      if (stale(mine) || fetching !== query) return;
+      fetching = "";
+      fetched = { zoom: view.zoom, box };
+      places = found;
+      // Markers of places that changed go; the rest are reused.
+      const keep = new Set(places.map(markerKey));
+      for (const key of markers.keys()) if (!keep.has(key)) markers.delete(key);
+      map.redraw();
+    }
+    const markerKey = (place) => `${place.lat},${place.lon},${place.count},${place.newest.path}`;
+    function marker(place) {
+      const key = markerKey(place);
+      let node = markers.get(key);
+      if (node) return node;
+      node = el("button", { type: "button", class: "map-marker", title: place.count === 1 ? nameOf(place.newest.path) : `${plural(place.count, "photo")} here` },
+        el("img", { src: thumbUrl(place.newest), alt: "", draggable: "false" }),
+        place.count > 1 ? el("span", { class: "map-marker-count" }, number(place.count)) : null);
+      node.addEventListener("click", () => {
+        if (place.count > 1 && map.zoom < 16) map.show(place.lat, place.lon, map.zoom + 2);
+        else ctx.openPreview(place.newest, [place.newest]);
+      });
+      markers.set(key, node);
+      return node;
+    }
     const map = viewers.createMap({
       maxZoom: 18,
       paint({ layer, at, width, height }) {
+        // Until this zoom's places come, the last zoom's show (grouped as they were).
         // The biggest groups last, so they show on top of smaller ones nearby.
-        for (const place of [...places].reverse()) {
+        for (let index = places.length - 1; index >= 0; index -= 1) {
+          const place = places[index];
           const [x, y] = at(place.lat, place.lon);
           if (x < -40 || y < -40 || x > width + 40 || y > height + 40) continue;
-          const marker = el("button", { type: "button", class: "map-marker", title: place.count === 1 ? nameOf(place.newest.path) : `${plural(place.count, "photo")} here` },
-            el("img", { src: thumbUrl(place.newest), alt: "", draggable: "false" }),
-            place.count > 1 ? el("span", { class: "map-marker-count" }, number(place.count)) : null);
-          marker.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
-          marker.addEventListener("click", () => {
-            if (place.count > 1 && map.zoom < 16) map.show(place.lat, place.lon, map.zoom + 2);
-            else ctx.openPreview(place.newest, [place.newest]);
-          });
-          layer.append(marker);
+          const node = marker(place);
+          node.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
+          layer.append(node);
         }
       },
       async moved(view) {
         if (stale(mine)) return;
-        // Places group differently at each zoom: fetch them once per zoom.
-        if (view.zoom !== shownZoom) {
-          shownZoom = view.zoom;
-          if (!byZoom.has(view.zoom)) {
-            try {
-              byZoom.set(view.zoom, (await api(`/api/gallery/places?zoom=${view.zoom}`)).places);
-            } catch {
-              return;
-            }
-          }
-          if (stale(mine) || shownZoom !== view.zoom) return;
-          places = byZoom.get(view.zoom);
-          map.redraw();
-        }
+        placesFor(view);
         listHere(view);
       },
     });

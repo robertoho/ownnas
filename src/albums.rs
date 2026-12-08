@@ -477,7 +477,8 @@ fn mercator_y(lat: f64) -> f64 {
     (1.0 - (lat.tan() + 1.0 / lat.cos()).ln() / std::f64::consts::PI) / 2.0
 }
 
-fn geotagged(conn: &Connection, bounds: Option<Bounds>, view: &crate::workspaces::View) -> Result<Vec<(f64, f64, MediaItem)>> {
+/// The photos with a place within `bounds`, newest first, at most `limit` of them.
+fn geotagged(conn: &Connection, bounds: Option<Bounds>, limit: Option<usize>, view: &crate::workspaces::View) -> Result<Vec<(f64, f64, MediaItem)>> {
     let in_workspace = crate::workspaces::filter(view, "m.path");
     let b = bounds.unwrap_or(Bounds { west: -180.0, south: -90.0, east: 180.0, north: 90.0 });
     // A box over the date line has its west east of its east.
@@ -486,9 +487,10 @@ fn geotagged(conn: &Connection, bounds: Option<Bounds>, view: &crate::workspaces
          WHERE m.lat IS NOT NULL AND m.lon IS NOT NULL AND m.lat BETWEEN ?2 AND ?4
            AND (CASE WHEN ?1 <= ?3 THEN m.lon BETWEEN ?1 AND ?3 ELSE m.lon >= ?1 OR m.lon <= ?3 END)
            AND substr(m.path, 1, 14) <> '.ownnas-trash/' AND substr(m.path, 1, 6) <> 'Trash/' AND {NOT_HIDDEN} AND {in_workspace}
-         ORDER BY m.taken_at DESC, m.path DESC"
+         ORDER BY m.taken_at DESC, m.path DESC LIMIT ?5"
     ))?;
-    let rows = stmt.query_map(params![b.west, b.south, b.east, b.north], |row| {
+    let limit = limit.map_or(-1, |limit| limit as i64);
+    let rows = stmt.query_map(params![b.west, b.south, b.east, b.north, limit], |row| {
         let item = MediaItem {
             path: row.get(2)?,
             kind: row.get(3)?,
@@ -510,7 +512,7 @@ pub fn places(conn: &Connection, zoom: u8, bounds: Option<Bounds>, cell: f64, vi
     let world = 256.0 * 2f64.powi(i32::from(zoom.min(22)));
     let mut cells: std::collections::HashMap<(i64, i64), (f64, f64, u64, Option<MediaItem>)> = std::collections::HashMap::new();
     // Newest first, so a cell's first photo is its newest.
-    for (lat, lon, item) in geotagged(conn, bounds, view)? {
+    for (lat, lon, item) in geotagged(conn, bounds, None, view)? {
         let x = ((lon + 180.0) / 360.0 * world / cell).floor() as i64;
         let y = (mercator_y(lat) * world / cell).floor() as i64;
         let entry = cells.entry((x, y)).or_insert((0.0, 0.0, 0, None));
@@ -529,9 +531,26 @@ pub fn places(conn: &Connection, zoom: u8, bounds: Option<Bounds>, cell: f64, vi
 
 /// The photos with a place within `bounds`, newest first, and how many there are.
 pub fn placed_items(conn: &Connection, bounds: Bounds, limit: usize, view: &crate::workspaces::View) -> Result<(Vec<MediaItem>, usize)> {
-    let all = geotagged(conn, Some(bounds), view)?;
-    let total = all.len();
-    Ok((all.into_iter().take(limit).map(|(_, _, item)| item).collect(), total))
+    let items = geotagged(conn, Some(bounds), Some(limit), view)?;
+    let total = if items.len() < limit { items.len() } else { placed_count(conn, bounds, view)? };
+    Ok((items.into_iter().map(|(_, _, item)| item).collect(), total))
+}
+
+/// How many photos with a place there are within `bounds`.
+fn placed_count(conn: &Connection, bounds: Bounds, view: &crate::workspaces::View) -> Result<usize> {
+    let in_workspace = crate::workspaces::filter(view, "m.path");
+    let b = bounds;
+    let count: i64 = conn.query_row(
+        &format!(
+            "SELECT count(*) FROM media_index m
+             WHERE m.lat IS NOT NULL AND m.lon IS NOT NULL AND m.lat BETWEEN ?2 AND ?4
+               AND (CASE WHEN ?1 <= ?3 THEN m.lon BETWEEN ?1 AND ?3 ELSE m.lon >= ?1 OR m.lon <= ?3 END)
+               AND substr(m.path, 1, 14) <> '.ownnas-trash/' AND substr(m.path, 1, 6) <> 'Trash/' AND {NOT_HIDDEN} AND {in_workspace}"
+        ),
+        params![b.west, b.south, b.east, b.north],
+        |row| row.get(0),
+    )?;
+    Ok(count as usize)
 }
 
 /// The box around every photo with a place, and how many there are.
@@ -755,6 +774,8 @@ mod tests {
         assert_eq!(places(&conn, 16, None, 72.0, &crate::workspaces::View::every()).unwrap().len(), 3, "and two places close up");
         let europe = Bounds { west: -10.0, south: 35.0, east: 30.0, north: 60.0 };
         assert_eq!(placed_items(&conn, europe, 10, &crate::workspaces::View::every()).unwrap().1, 2);
+        let (newest, total) = placed_items(&conn, europe, 1, &crate::workspaces::View::every()).unwrap();
+        assert_eq!((newest.len(), newest[0].path.as_str(), total), (1, "paris/a.jpg", 2), "the newest, and how many in all");
         // Across the date line.
         let pacific = Bounds { west: 150.0, south: -40.0, east: -170.0, north: 0.0 };
         assert_eq!(placed_items(&conn, pacific, 10, &crate::workspaces::View::every()).unwrap().0[0].path, "sydney.jpg");
@@ -912,3 +933,5 @@ mod tests {
         assert_eq!(low_quality_count(&conn, &every).unwrap(), 0);
     }
 }
+
+
