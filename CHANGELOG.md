@@ -2,6 +2,13 @@
 
 What changed in each version of the OwnNAS server. The apps say what is new in their own stores.
 
+## 0.9.32
+
+Fixed:
+- The Gallery shows thumbnails for very big photos (over about 85 megapixels) instead of an empty tile. They are opened one at a time, so they don't use too much memory, and ffmpeg reads the ones OwnNAS can't open itself.
+- Videos that start on black frames, or fade in, get a thumbnail from further in. Video thumbnails are made again once.
+- The Gallery's Places map loads faster. Close up, it fetches only the photos near the screen instead of every one in the world (megabytes with a big library). Panning reuses the markers instead of making them again on every frame, and map pictures are downloaded over one kept connection.
+
 ## 0.9.31
 
 New:
