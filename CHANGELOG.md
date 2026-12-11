@@ -2,7 +2,7 @@
 
 What changed in each version of the OwnNAS server. The apps say what is new in their own stores.
 
-## Unreleased
+## 0.9.34
 
 New:
 - Type to filter in the Gallery: start typing anywhere in it (or use the filter button) and only what matches stays. Photos match their file name and folder; albums, people, and tags their names. Photos can also be narrowed to photos or videos, and to a year or a month. In Photos the server filters the whole timeline, not only the months loaded so far. Escape clears it, and Enter moves on to the photos left.
