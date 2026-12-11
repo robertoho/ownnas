@@ -575,6 +575,9 @@ fn index_schema(conn: &Connection) -> Result<(), String> {
             vector BLOB NOT NULL,
             indexed_at INTEGER NOT NULL
         );
+        -- Counting the photos described (smart.rs) reads these, not every description.
+        CREATE INDEX IF NOT EXISTS idx.image_vectors_current ON image_vectors(path, size, mtime);
+        CREATE INDEX IF NOT EXISTS idx.media_index_current ON media_index(path, size, mtime);
         CREATE TABLE IF NOT EXISTS idx.file_hashes (
             path TEXT PRIMARY KEY,
             size INTEGER NOT NULL,
@@ -759,6 +762,7 @@ fn migrate(conn: &Connection) -> Result<(), String> {
             faces INTEGER NOT NULL,
             scanned_at INTEGER NOT NULL
         );
+        CREATE INDEX IF NOT EXISTS face_scans_current ON face_scans(path, size, mtime);
         CREATE TABLE IF NOT EXISTS people (
             id INTEGER PRIMARY KEY,
             name TEXT,

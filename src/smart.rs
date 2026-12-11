@@ -690,3 +690,4 @@ mod tests {
         assert_eq!(pending_faces(&conn, 10).unwrap().len(), 1);
     }
 }
+
