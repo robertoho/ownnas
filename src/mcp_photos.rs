@@ -259,7 +259,7 @@ async fn photos_taken(state: &Arc<AppState>, key: &AgentKey, from: &str, to: &st
     blocking(move || {
         let items = {
             let conn = worker.db.lock().unwrap_or_else(|err| err.into_inner());
-            crate::albums::taken_between(&conn, start, end + 86_399, TAKEN_SCAN, &crate::workspaces::View::every()).map_err(|_| Stop::Failed("Could not list the photos.".to_string()))?
+            crate::albums::taken_between(&conn, start, end + 86_399, TAKEN_SCAN, &crate::workspaces::View::every(), &crate::albums::MediaFilter::default()).map_err(|_| Stop::Failed("Could not list the photos.".to_string()))?
         };
         let items: Vec<MediaItem> = items.into_iter().filter(|item| under(&folders, &item.path)).collect();
         // Checking every photo is slow for a large range: only the ones on this page.

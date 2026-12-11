@@ -353,6 +353,7 @@ pub fn person_photos_in(conn: &Connection, id: i64, view: &crate::workspaces::Vi
                 size: row.get(6)?,
                 hidden: row.get(7)?,
                 low_quality: row.get(8)?,
+                added_at: None,
             },
             row.get(9)?,
         ))

@@ -2581,16 +2581,34 @@ fn gallery_items(state: &AppState, items: Vec<crate::albums::MediaItem>, check_m
         .collect()
 }
 
+/// The Gallery's filter, for the timeline: `q` words in the path, `kind` image or video, and
+/// taken in `[since, until)`.
+#[derive(Deserialize)]
+struct MediaFilterQuery {
+    q: Option<String>,
+    kind: Option<String>,
+    since: Option<i64>,
+    until: Option<i64>,
+}
+
+impl MediaFilterQuery {
+    fn filter(&self) -> crate::albums::MediaFilter {
+        crate::albums::MediaFilter::new(self.q.as_deref().unwrap_or(""), self.kind.as_deref().unwrap_or(""), self.since, self.until)
+    }
+}
+
 async fn gallery_days(
     State(state): State<std::sync::Arc<AppState>>,
     headers: HeaderMap,
     Query(scope): Query<WorkspaceQuery>,
+    Query(filter): Query<MediaFilterQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let (_, access) = require_access(&state, &headers)?;
+    let filter = filter.filter();
     let (days, hidden, low_quality) = {
         let conn = state.db.lock().unwrap_or_else(|err| err.into_inner());
         let workspace = scope.check(&conn, &access)?;
-        (crate::albums::days(&conn, &workspace)?, crate::albums::hidden_count(&conn, &workspace)?, crate::albums::low_quality_count(&conn, &workspace)?)
+        (crate::albums::days(&conn, &workspace, &filter)?, crate::albums::hidden_count(&conn, &workspace)?, crate::albums::low_quality_count(&conn, &workspace)?)
     };
     Ok(Json(json!({
         "days": days.into_iter().map(|(day, count)| json!({ "day": day, "count": count })).collect::<Vec<_>>(),
@@ -3860,8 +3878,10 @@ async fn gallery_timeline(
     headers: HeaderMap,
     Query(query): Query<TimelineQuery>,
     Query(scope): Query<WorkspaceQuery>,
+    Query(filter): Query<MediaFilterQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let (_, access) = require_access(&state, &headers)?;
+    let filter = filter.filter();
     let ranged = query.from.zip(query.to);
     let limit = query.limit.unwrap_or(200).clamp(1, if ranged.is_some() { 50_000 } else { 1000 });
     let before = query.before.map(|at| (at, query.before_path.unwrap_or_default()));
@@ -3869,7 +3889,7 @@ async fn gallery_timeline(
         let conn = state.db.lock().unwrap_or_else(|err| err.into_inner());
         let workspace = scope.check(&conn, &access)?;
         match ranged {
-            Some((from, to)) => crate::albums::taken_between(&conn, from, to, limit, &workspace)?,
+            Some((from, to)) => crate::albums::taken_between(&conn, from, to, limit, &workspace, &filter)?,
             None => crate::albums::timeline(&conn, before, limit, &workspace)?,
         }
     };

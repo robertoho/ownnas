@@ -4527,6 +4527,15 @@ body.is-notes .app > .explorer-status-bar { display: none; }
 .smart-state:empty { display: none; }
 
 .gallery-search { flex: 1 1 14rem; max-width: 26rem; min-width: 0; }
+.gallery-filter { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; flex: 1 1 22rem; min-width: 0; }
+.gallery-filter[hidden], .gallery-filter select[hidden], .gallery-filter-button[hidden] { display: none; }
+.gallery-filter input { flex: 1 1 8rem; min-width: 6rem; }
+.gallery-filter select { flex: 0 1 auto; max-width: 11rem; }
+.gallery-filter-clear { padding: 0.2rem 0.55rem; }
+.gallery-filter-button { display: inline-flex; align-items: center; justify-content: center; padding: 0.35rem 0.5rem; }
+.gallery-filter-button.is-active { color: var(--accent); }
+.gallery-filter-count { font-size: 0.85rem; white-space: nowrap; }
+.gallery-body .is-filtered { display: none !important; }
 .gallery.is-drop-target .gallery-viewport { outline: 2px dashed var(--accent); outline-offset: -6px; }
 .gallery-sample { display: flex; align-items: center; gap: 0.9rem; margin: 0.6rem 0 1rem; }
 .gallery-sample p { margin: 0.2rem 0 0; overflow-wrap: anywhere; }

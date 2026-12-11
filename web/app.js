@@ -5489,7 +5489,16 @@ function conflictNote(item, info) {
   return `${here}. ${incoming}. ${which}`;
 }
 
+/// The conflict dialog is one element, so uploads running at the same time take turns with it.
+let uploadConflictTurn = Promise.resolve();
+
 function askUploadConflict(item, info) {
+  const turn = uploadConflictTurn.then(() => showUploadConflict(item, info));
+  uploadConflictTurn = turn.catch(() => {});
+  return turn;
+}
+
+function showUploadConflict(item, info) {
   const label = item.name;
   $("conflict-copy").textContent = info.dir
     ? `A folder named “${label}” already exists.`
@@ -5590,6 +5599,27 @@ function choiceFits(choice, info) {
   return choice === "keep" || choice === "ignore";
 }
 
+/// "Use this choice for the remaining files" for one upload: one answer for files and one for
+/// folders, since a folder can only be kept beside or left alone. An answer that suits both covers
+/// both; one that does not (such as Replace) covers files, and the first folder asks once more.
+function uploadChoiceMemory() {
+  const kept = { file: null, dir: null };
+  return {
+    get(info) {
+      return (info.dir ? kept.dir : kept.file) || null;
+    },
+    remember(choice, info) {
+      if (info.dir) {
+        kept.dir = choice;
+        kept.file ??= choice;
+      } else {
+        kept.file = choice;
+        if (choiceFits(choice, { dir: true })) kept.dir ??= choice;
+      }
+    },
+  };
+}
+
 /// The server takes this many names a request (it refuses lists over 5000).
 const UPLOAD_CHECK_CHUNK = 1000;
 
@@ -5625,7 +5655,18 @@ async function sendUploads(files, destination = state.path) {
   } catch (err) {
     planError = err;
   }
-  let restChoice = null;
+  const rest = uploadChoiceMemory();
+  // The remembered answer when there is one, else the person's, remembered when they say so.
+  // Asked again after the dialog closes, since another file's answer may have come meanwhile.
+  const decide = async (item, info) => {
+    if (item.choice && choiceFits(item.choice, info)) return item.choice;
+    if (rest.get(info)) return rest.get(info);
+    hideStatus();
+    const answer = await askUploadConflict(item, info);
+    if (!answer) throw cancelledError();
+    if (answer.rest) rest.remember(answer.choice, info);
+    return answer.choice;
+  };
   let saved = 0;
   let skipped = 0;
   const failures = [];
@@ -5721,17 +5762,7 @@ async function sendUploads(files, destination = state.path) {
       }
       const info = byName.get(item.name);
       let choice = null;
-      if (info && info.exists) {
-        if (item.choice && choiceFits(item.choice, info)) choice = item.choice;
-        else if (restChoice && choiceFits(restChoice, info)) choice = restChoice;
-        else {
-          hideStatus();
-          const answer = await askUploadConflict(item, info);
-          if (!answer) throw cancelledError();
-          choice = answer.choice;
-          if (answer.rest) restChoice = choice;
-        }
-      }
+      if (info && info.exists) choice = await decide(item, info);
       // Decided here when it can be, so a large file is not sent only to be thrown away.
       if (choice === "ignore" || (choice === "keep-newer" && info.modified >= Math.floor(item.file.lastModified / 1000))) {
         skip(index, item);
@@ -5740,13 +5771,11 @@ async function sendUploads(files, destination = state.path) {
       try {
         updateProgress(item, index, 0);
         let posted = await postFile(item, choice, (loaded) => updateProgress(item, index, loaded), destination);
+        // Found by the server instead: something with the name arrived after the check (another
+        // upload, a sync). The remembered answer counts here too.
         if (posted.exists) {
-          hideStatus();
-          const answer = await askUploadConflict(item, posted);
-          if (!answer) throw cancelledError();
-          choice = answer.choice;
-          if (answer.rest) restChoice = choice;
-          if (choice === "ignore") {
+          choice = await decide({ ...item, choice: null }, posted);
+          if (choice === "ignore" || (choice === "keep-newer" && posted.modified >= Math.floor(item.file.lastModified / 1000))) {
             skip(index, item);
             continue;
           }

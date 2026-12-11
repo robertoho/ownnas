@@ -2,6 +2,16 @@
 
 What changed in each version of the OwnNAS server. The apps say what is new in their own stores.
 
+## Unreleased
+
+New:
+- Type to filter in the Gallery: start typing anywhere in it (or use the filter button) and only what matches stays. Photos match their file name and folder; albums, people, and tags their names. Photos can also be narrowed to photos or videos, and to a year or a month. In Photos the server filters the whole timeline, not only the months loaded so far. Escape clears it, and Enter moves on to the photos left.
+- Sort an album's photos by date taken (newest or oldest first), by when they were added, or by name. The choice is kept in the browser for every album.
+- Keys for selected photos in the Gallery: A adds them to an album, T tags them, H hides them from Photos (or shows them again), L marks them as low quality (or not), D downloads them, and O shows one in its folder. Each button shows its key. With nothing selected, typing filters instead.
+
+Fixed:
+- Uploads: "Use this choice for the remaining files" now covers the whole upload. It was forgotten when the server found the name taken after the upload had checked (for example while another upload to the same folder was running), so it asked again for every file. A choice that can't apply to a folder (such as Replace) still asks once for folders, and that answer is kept too. Two uploads at once now take turns with the question instead of sharing one dialog.
+
 ## 0.9.33
 
 Fixed:

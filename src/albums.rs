@@ -354,6 +354,9 @@ pub struct MediaItem {
     pub hidden: bool,
     /// Marked as low quality: left out like a hidden one, and listed under Low quality.
     pub low_quality: bool,
+    /// When it was added to the album, for photos listed in one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub added_at: Option<i64>,
 }
 
 fn media_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaItem> {
@@ -367,6 +370,7 @@ fn media_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaItem> {
         size: row.get(6)?,
         hidden: row.get(7)?,
         low_quality: row.get(8)?,
+        added_at: None,
     })
 }
 
@@ -387,12 +391,12 @@ const NOT_HIDDEN: &str = "NOT EXISTS(SELECT 1 FROM timeline_hidden h WHERE h.pat
 pub fn items(conn: &Connection, id: i64, view: &crate::workspaces::View) -> Result<Vec<MediaItem>> {
     let inside = view.folders.as_deref().map_or_else(|| "1".to_string(), |folders| crate::access::folders_sql(folders, "i.path"));
     let mut stmt = conn.prepare(&format!(
-        "SELECT i.path, {MEDIA_COLUMNS}, {} FROM album_items i LEFT JOIN media_index m ON m.path = i.path
+        "SELECT i.path, {MEDIA_COLUMNS}, {}, i.added_at FROM album_items i LEFT JOIN media_index m ON m.path = i.path
          WHERE i.album_id = ?1 AND substr(i.path, 1, 14) <> '.ownnas-trash/' AND substr(i.path, 1, 6) <> 'Trash/' AND {inside}
          ORDER BY coalesce(m.taken_at, i.added_at) DESC, i.path DESC",
         hidden_column("i")
     ))?;
-    let rows = stmt.query_map([id], media_item)?;
+    let rows = stmt.query_map([id], |row| Ok(MediaItem { added_at: row.get(9)?, ..media_item(row)? }))?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
@@ -426,24 +430,69 @@ pub fn timeline(conn: &Connection, before: Option<(i64, String)>, limit: usize, 
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
+/// What the Gallery's filter asks for: words in the path (name or folder), photos or videos
+/// only, and when they were taken (`[from, to)`, Unix times).
+#[derive(Clone, Debug, Default)]
+pub struct MediaFilter {
+    pub words: Vec<String>,
+    pub kind: Option<&'static str>,
+    pub from: Option<i64>,
+    pub to: Option<i64>,
+}
+
+impl MediaFilter {
+    pub fn new(text: &str, kind: &str, from: Option<i64>, to: Option<i64>) -> Self {
+        let kind = match kind {
+            "image" => Some("image"),
+            "video" => Some("video"),
+            _ => None,
+        };
+        let words = text.split_whitespace().take(8).map(str::to_string).collect();
+        MediaFilter { words, kind, from, to }
+    }
+
+    /// The filter as SQL on `m` (media_index). Words go in as quoted text: SQLite's quotes
+    /// have no escapes besides a doubled quote.
+    fn sql(&self) -> String {
+        let quote = |text: &str| format!("'{}'", text.replace('\'', "''"));
+        let mut parts = vec!["1".to_string()];
+        for word in &self.words {
+            // lower() only folds ASCII: a word with other letters also matches as typed.
+            parts.push(format!("(instr(lower(m.path), {}) > 0 OR instr(m.path, {}) > 0)", quote(&word.to_lowercase()), quote(word)));
+        }
+        if let Some(kind) = self.kind {
+            parts.push(format!("m.kind = '{kind}'"));
+        }
+        if let Some(from) = self.from {
+            parts.push(format!("m.taken_at >= {from}"));
+        }
+        if let Some(to) = self.to {
+            parts.push(format!("m.taken_at < {to}"));
+        }
+        parts.join(" AND ")
+    }
+}
+
 /// How many photos and videos were taken each day (UTC dates), newest first: enough for the
 /// Gallery to lay out the whole timeline before loading any of it.
-pub fn days(conn: &Connection, view: &crate::workspaces::View) -> Result<Vec<(String, i64)>> {
+pub fn days(conn: &Connection, view: &crate::workspaces::View, filter: &MediaFilter) -> Result<Vec<(String, i64)>> {
     let in_workspace = crate::workspaces::filter(view, "m.path");
+    let matching = filter.sql();
     let mut stmt = conn.prepare(&format!(
         "SELECT strftime('%Y-%m-%d', taken_at, 'unixepoch') AS day, count(*) FROM media_index m
-         WHERE {NOT_IN_TRASH} AND {NOT_HIDDEN} AND {in_workspace} GROUP BY day ORDER BY day DESC"
+         WHERE {NOT_IN_TRASH} AND {NOT_HIDDEN} AND {in_workspace} AND {matching} GROUP BY day ORDER BY day DESC"
     ))?;
     let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
 /// Photos and videos taken in `[from, to)`, newest first.
-pub fn taken_between(conn: &Connection, from: i64, to: i64, limit: usize, view: &crate::workspaces::View) -> Result<Vec<MediaItem>> {
+pub fn taken_between(conn: &Connection, from: i64, to: i64, limit: usize, view: &crate::workspaces::View, filter: &MediaFilter) -> Result<Vec<MediaItem>> {
     let in_workspace = crate::workspaces::filter(view, "m.path");
+    let matching = filter.sql();
     let mut stmt = conn.prepare(&format!(
         "SELECT m.path, {MEDIA_COLUMNS}, 0, 0 FROM media_index m
-         WHERE m.taken_at >= ?1 AND m.taken_at < ?2
+         WHERE m.taken_at >= ?1 AND m.taken_at < ?2 AND {matching}
            AND substr(m.path, 1, 14) <> '.ownnas-trash/' AND substr(m.path, 1, 6) <> 'Trash/' AND {NOT_HIDDEN} AND {in_workspace}
          ORDER BY m.taken_at DESC, m.path DESC LIMIT ?3"
     ))?;
@@ -501,6 +550,7 @@ fn geotagged(conn: &Connection, bounds: Option<Bounds>, limit: Option<usize>, vi
             size: row.get(8)?,
             hidden: row.get(9)?,
             low_quality: row.get(10)?,
+            added_at: None,
         };
         Ok((row.get(0)?, row.get(1)?, item))
     })?;
@@ -868,12 +918,23 @@ mod tests {
         let next = timeline(&conn, Some((last.taken_at.unwrap(), last.path.clone())), 10, &crate::workspaces::View::every()).unwrap();
         assert_eq!(next.iter().map(|i| i.path.as_str()).collect::<Vec<_>>(), ["d.jpg", "a.jpg"]);
 
-        assert_eq!(days(&conn, &crate::workspaces::View::every()).unwrap(), vec![("1970-01-01".into(), 4)]);
-        assert_eq!(taken_between(&conn, 20, 31, 10, &crate::workspaces::View::every()).unwrap().iter().map(|i| i.path.as_str()).collect::<Vec<_>>(), ["c.jpg", "b.jpg", "d.jpg"]);
+        assert_eq!(days(&conn, &crate::workspaces::View::every(), &MediaFilter::default()).unwrap(), vec![("1970-01-01".into(), 4)]);
+        assert_eq!(taken_between(&conn, 20, 31, 10, &crate::workspaces::View::every(), &MediaFilter::default()).unwrap().iter().map(|i| i.path.as_str()).collect::<Vec<_>>(), ["c.jpg", "b.jpg", "d.jpg"]);
+        // The Gallery's filter: words in the name, the kind, and when.
+        conn.execute("UPDATE media_index SET kind = 'video' WHERE path = 'c.jpg'", []).unwrap();
+        let every = crate::workspaces::View::every();
+        let found = |filter: MediaFilter| taken_between(&conn, 0, 100, 10, &every, &filter).unwrap().into_iter().map(|i| i.path).collect::<Vec<_>>();
+        assert_eq!(found(MediaFilter::new("C.JPG", "", None, None)), ["c.jpg"], "any case");
+        assert_eq!(found(MediaFilter::new("jpg b", "", None, None)), ["b.jpg"], "every word");
+        assert_eq!(found(MediaFilter::new("it's", "", None, None)), Vec::<String>::new(), "a quote is only a quote");
+        assert_eq!(found(MediaFilter::new("", "video", None, None)), ["c.jpg"]);
+        assert_eq!(found(MediaFilter::new("", "image", Some(15), Some(30))), ["d.jpg"]);
+        assert_eq!(days(&conn, &every, &MediaFilter::new("", "image", None, None)).unwrap(), vec![("1970-01-01".into(), 3)]);
+        conn.execute("UPDATE media_index SET kind = 'image' WHERE path = 'c.jpg'", []).unwrap();
         // Hidden photos leave the timeline (and its day counts) but keep their albums and tags.
         assert_eq!(set_hidden(&conn, &["b.jpg".into()], true, "ana").unwrap(), 1);
         assert_eq!(timeline(&conn, None, 10, &crate::workspaces::View::every()).unwrap().iter().map(|i| i.path.as_str()).collect::<Vec<_>>(), ["c.jpg", "d.jpg", "a.jpg"]);
-        assert_eq!(days(&conn, &crate::workspaces::View::every()).unwrap(), vec![("1970-01-01".into(), 3)]);
+        assert_eq!(days(&conn, &crate::workspaces::View::every(), &MediaFilter::default()).unwrap(), vec![("1970-01-01".into(), 3)]);
         assert_eq!(hidden(&conn, &crate::workspaces::View::every()).unwrap().iter().map(|i| (i.path.as_str(), i.hidden)).collect::<Vec<_>>(), [("b.jpg", true)]);
         db::rewrite_path_meta(&conn, "b.jpg", "moved/b.jpg").unwrap();
         assert_eq!(hidden(&conn, &crate::workspaces::View::every()).unwrap()[0].path, "moved/b.jpg", "the flag follows the file");
@@ -901,8 +962,8 @@ mod tests {
 
         // Out of the timeline and its day counts; listed under Low quality.
         assert_eq!(paths(timeline(&conn, None, 10, &every).unwrap()), [("c.jpg".into(), false), ("a.jpg".into(), false)]);
-        assert_eq!(days(&conn, &every).unwrap(), vec![("1970-01-01".into(), 2)]);
-        assert_eq!(paths(taken_between(&conn, 0, 100, 10, &every).unwrap()).len(), 2);
+        assert_eq!(days(&conn, &every, &MediaFilter::default()).unwrap(), vec![("1970-01-01".into(), 2)]);
+        assert_eq!(paths(taken_between(&conn, 0, 100, 10, &every, &MediaFilter::default()).unwrap()).len(), 2);
         assert_eq!(paths(low_quality(&conn, &every).unwrap()), [("b.jpg".into(), true)]);
         assert_eq!(low_quality_count(&conn, &every).unwrap(), 1);
         assert_eq!(hidden_count(&conn, &every).unwrap(), 0, "not the same as hidden");

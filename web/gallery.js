@@ -166,7 +166,22 @@ export function mountGallery(root, ctx) {
     const rect = switcher.getBoundingClientRect();
     workspaceMenu(rect.left, rect.bottom + 4);
   });
-  const head = el("div", { class: "gallery-head" }, switcher, tabs, searchBox, actions);
+  // Typing anywhere in the Gallery narrows what it shows: photos by name and folder, albums,
+  // people and tags by name; photos also by kind and by when they were taken. Escape clears it.
+  // The timeline is filtered by the server, since it loads by month.
+  const filterInput = el("input", { type: "search", placeholder: "Filter by name", "aria-label": "Show only what matches these words", autocomplete: "off", spellcheck: "false" });
+  const filterKind = el("select", { "aria-label": "Photos or videos" },
+    el("option", { value: "" }, "Photos and videos"), el("option", { value: "image" }, "Photos"), el("option", { value: "video" }, "Videos"));
+  const filterYear = el("select", { "aria-label": "Taken in the year" }, el("option", { value: "" }, "Any time"));
+  const MONTHS = Array.from({ length: 12 }, (_, index) => utc(Date.UTC(2000, index, 1), { month: "long" }));
+  const filterMonth = el("select", { "aria-label": "Taken in the month", hidden: true },
+    el("option", { value: "" }, "Any month"), MONTHS.map((name, index) => el("option", { value: String(index + 1) }, name)));
+  const filterCount = el("span", { class: "muted gallery-filter-count", "aria-live": "polite" });
+  const filterClear = el("button", { type: "button", class: "gallery-filter-clear", title: "Clear the filter (Escape)", "aria-label": "Clear the filter" }, "×");
+  const filterBar = el("div", { class: "gallery-filter", hidden: true, role: "search" }, filterInput, filterKind, filterYear, filterMonth, filterCount, filterClear);
+  const filterButton = el("button", { type: "button", class: "gallery-filter-button", title: "Filter by name, kind or date (or just start typing)", "aria-label": "Filter" });
+  filterButton.innerHTML = '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2 3h12l-4.5 5.5V13l-3 1.5V8.5z" stroke-linejoin="round"/></svg>';
+  const head = el("div", { class: "gallery-head" }, switcher, tabs, searchBox, filterButton, filterBar, actions);
   // At the bottom, as in the file browser: what is shown on the left, how it is shown on the right.
   const footer = el("footer", { class: "explorer-status-bar gallery-status-bar", "aria-label": "Gallery status and layout" },
     el("div", { class: "status-summary", role: "status", "aria-live": "polite" }, status),
@@ -233,13 +248,175 @@ export function mountGallery(root, ctx) {
     return node;
   }
 
+  // The Places map groups photos on the server; its list below follows the map, not the filter.
+  const canFilter = () => route.tab !== "places";
+  const inTimeline = () => route.tab === "photos";
+  const FILTERED = ".gallery-tile, .gallery-album, .gallery-person, .gallery-tag";
+  let filterFrame = 0;
+  let timelineTimer = 0;
+  let timelineYears = []; // every year in the timeline, from its last unfiltered load
+
+  /// What the filter asks for now.
+  function filterState() {
+    const words = filterInput.value.toLowerCase().split(/\s+/).filter(Boolean);
+    const kind = filterKind.value;
+    const year = Number(filterYear.value) || 0;
+    const month = year ? Number(filterMonth.value) || 0 : 0;
+    const since = year ? Date.UTC(year, month ? month - 1 : 0, 1) / 1000 : null;
+    const until = year ? Date.UTC(month ? year : year + 1, month ? month : 0, 1) / 1000 : null;
+    return { words, kind, since, until, active: words.length > 0 || !!kind || !!year };
+  }
+
+  /// The filter as the timeline's query ("" when there is none).
+  function filterQuery() {
+    const state = filterState();
+    if (!state.active) return "";
+    const parts = [];
+    if (state.words.length) parts.push(`q=${encodeURIComponent(state.words.join(" "))}`);
+    if (state.kind) parts.push(`kind=${state.kind}`);
+    if (state.since !== null) parts.push(`since=${state.since}`, `until=${state.until}`);
+    return `&${parts.join("&")}`;
+  }
+
+  /// The words a shown thing is found by.
+  function filterText(node) {
+    if (node.classList.contains("gallery-tile")) return node.dataset.path || "";
+    if (node.classList.contains("gallery-tag")) return node.firstChild?.textContent || "";
+    return node.querySelector("strong")?.textContent || "";
+  }
+
+  function matches(node, state) {
+    const text = filterText(node).toLowerCase();
+    if (!state.words.every((word) => text.includes(word))) return false;
+    if (!node.classList.contains("gallery-tile")) return true;
+    const item = byPath.get(node.dataset.path);
+    if (state.kind && item?.kind !== state.kind) return false;
+    if (state.since !== null && !(item?.takenAt >= state.since && item.takenAt < state.until)) return false;
+    return true;
+  }
+
+  function applyFilter() {
+    cancelAnimationFrame(filterFrame);
+    const state = filterState();
+    filterMonth.hidden = !filterYear.value;
+    filterButton.classList.toggle("is-active", state.active);
+    let shown = 0;
+    let all = 0;
+    for (const node of body.querySelectorAll(FILTERED)) {
+      // Kind and date say nothing about albums, people and tags: those go by name alone.
+      const hide = state.active && !matches(node, state);
+      node.classList.toggle("is-filtered", hide);
+      all += 1;
+      if (!hide) shown += 1;
+    }
+    // A filtered-out photo is not part of what is selected.
+    if (state.active) {
+      for (const node of body.querySelectorAll(".gallery-tile.is-filtered")) selected.delete(node.dataset.path);
+      paintSelection();
+    }
+    // Day headings with nothing left under them go too.
+    for (const day of body.querySelectorAll(".gallery-day")) {
+      const grid = day.querySelector(".gallery-grid");
+      day.classList.toggle("is-filtered", state.active && !!grid && !grid.classList.contains("is-placeholder") && !grid.querySelector(".gallery-tile:not(.is-filtered)"));
+    }
+    // The timeline's count comes from the server, which knows the months not loaded yet.
+    if (!inTimeline()) filterCount.textContent = state.active ? (shown ? `${number(shown)} of ${number(all)}` : "Nothing matches") : "";
+    scheduleLayout();
+  }
+
+  /// The years to offer: the timeline's, or those of the photos shown.
+  function fillYears() {
+    const years = new Set(inTimeline() ? timelineYears : []);
+    if (!inTimeline()) {
+      for (const node of body.querySelectorAll(".gallery-tile")) {
+        const at = byPath.get(node.dataset.path)?.takenAt;
+        if (at) years.add(new Date(at * 1000).getUTCFullYear());
+      }
+    }
+    const chosen = filterYear.value;
+    if (chosen) years.add(Number(chosen));
+    filterYear.replaceChildren(el("option", { value: "" }, "Any time"), ...[...years].sort((a, b) => b - a).map((year) => el("option", { value: String(year) }, String(year))));
+    filterYear.value = chosen;
+  }
+
+  function filterChanged() {
+    applyFilter();
+    if (!inTimeline()) return;
+    // The timeline asks the server again once typing pauses.
+    clearTimeout(timelineTimer);
+    timelineTimer = setTimeout(() => {
+      if (inTimeline()) showPhotos({ keepFilter: true });
+    }, 300);
+  }
+
+  function openFilter(text) {
+    if (!canFilter()) return false;
+    fillYears();
+    filterBar.hidden = false;
+    filterButton.hidden = true;
+    if (text !== undefined) filterInput.value = text;
+    filterInput.focus();
+    filterChanged();
+    return true;
+  }
+
+  /// Clears the filter and hides it; `reload` shows the timeline again unfiltered.
+  function closeFilter({ reload = true } = {}) {
+    const was = filterState().active;
+    filterInput.value = "";
+    filterKind.value = "";
+    filterYear.value = "";
+    filterMonth.value = "";
+    filterBar.hidden = true;
+    filterButton.hidden = !canFilter();
+    clearTimeout(timelineTimer);
+    if (was) {
+      applyFilter();
+      if (reload && inTimeline()) showPhotos();
+    }
+    filterCount.textContent = "";
+  }
+
+  filterButton.addEventListener("click", () => openFilter());
+  filterClear.addEventListener("click", () => closeFilter());
+  filterInput.addEventListener("input", filterChanged);
+  for (const select of [filterKind, filterYear, filterMonth]) select.addEventListener("change", filterChanged);
+  filterYear.addEventListener("mousedown", fillYears);
+  filterYear.addEventListener("focus", fillYears);
+  filterBar.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      closeFilter();
+    } else if (event.target === filterInput && (event.key === "Enter" || event.key === "ArrowDown")) {
+      // On to the photos, to move among those left with the arrow keys.
+      event.preventDefault();
+      filterInput.blur();
+      if (body.querySelector(".gallery-tile:not(.is-filtered)")) moveFocus("ArrowRight", false);
+    }
+  });
+  // Left with nothing in it, the filter folds back into its button.
+  filterBar.addEventListener("focusout", (event) => {
+    if (filterBar.contains(event.relatedTarget)) return;
+    if (!filterState().active) {
+      filterBar.hidden = true;
+      filterButton.hidden = !canFilter();
+    }
+  });
+  // What comes in later (an album's photos, a month of the timeline) is filtered too.
+  new MutationObserver(() => {
+    if (!filterState().active) return;
+    cancelAnimationFrame(filterFrame);
+    filterFrame = requestAnimationFrame(applyFilter);
+  }).observe(body, { childList: true, subtree: true });
+
   function grid(list) {
     return el("div", { class: "gallery-grid" }, list.map(tile));
   }
 
   /// The photos shown, in order (in the timeline, only the months loaded so far).
   function ordered() {
-    return [...body.querySelectorAll(".gallery-tile")].map((node) => byPath.get(node.dataset.path)).filter(Boolean);
+    return [...body.querySelectorAll(".gallery-tile:not(.is-filtered)")].map((node) => byPath.get(node.dataset.path)).filter(Boolean);
   }
 
   body.addEventListener("click", (event) => {
@@ -429,7 +606,7 @@ export function mountGallery(root, ctx) {
   }
 
   function moveFocus(key, extend) {
-    const nodes = [...body.querySelectorAll(".gallery-tile")];
+    const nodes = [...body.querySelectorAll(".gallery-tile:not(.is-filtered)")];
     if (!nodes.length) return;
     const from = nodes.find((node) => node.dataset.path === focusPath);
     let to;
@@ -460,6 +637,26 @@ export function mountGallery(root, ctx) {
     return ordered().filter((item) => selected.has(item.path));
   }
 
+  /// Keys for what the selection bar offers, while photos are selected: a letter then acts on
+  /// them instead of starting the filter.
+  function selectionShortcuts() {
+    const picked = selectedItems();
+    const present = picked.filter((item) => !item.missing).map((item) => item.path);
+    const write = ctx.canWrite();
+    const keys = {};
+    if (write && present.length) {
+      keys.a = () => pickAlbum(present);
+      keys.t = () => ctx.tag(present);
+    }
+    if (present.length) keys.d = () => ctx.download(present);
+    if (present.length === 1) keys.o = () => ctx.showInFolder(present[0]);
+    if (write && route.tab !== "hidden" && picked.some((item) => !item.hidden)) keys.h = () => setHidden(picked.filter((item) => !item.hidden).map((item) => item.path), true);
+    else if (write && picked.some((item) => item.hidden)) keys.h = () => setHidden(picked.filter((item) => item.hidden).map((item) => item.path), false);
+    if (write && picked.some((item) => !item.lowQuality && !item.missing)) keys.l = () => setLowQuality(picked.filter((item) => !item.lowQuality && !item.missing).map((item) => item.path), true);
+    else if (write && picked.some((item) => item.lowQuality)) keys.l = () => setLowQuality(picked.filter((item) => item.lowQuality).map((item) => item.path), false);
+    return keys;
+  }
+
   function renderSelectionBar() {
     selectionBar.hidden = selected.size === 0;
     if (!selected.size) return;
@@ -467,21 +664,23 @@ export function mountGallery(root, ctx) {
     const write = ctx.canWrite();
     const present = picked.filter((item) => !item.missing).map((item) => item.path);
     const button = (label, onclick, extra = {}) => el("button", { type: "button", onclick, ...extra }, label);
+    // The button's key, shown on it.
+    const keyed = (key, label, onclick, extra = {}) => button(label, onclick, { ...extra, title: `${extra.title || label} (${key.toUpperCase()})`, "aria-keyshortcuts": key.toUpperCase() });
     selectionBar.replaceChildren(...[
       el("strong", {}, `${number(selected.size)} selected`),
-      write && present.length ? button("Add to album…", () => pickAlbum(present)) : null,
+      write && present.length ? keyed("a", "Add to album…", () => pickAlbum(present)) : null,
       write && present.length && workspaces.length ? button("Show in workspace…", () => showInWorkspaces(present)) : null,
       write && pickedHere(picked).length ? button(`Remove from “${workspaceName(workspace)}”`, () => removeFromWorkspace(pickedHere(picked))) : null,
-      write && present.length ? button("Tag…", () => ctx.tag(present)) : null,
+      write && present.length ? keyed("t", "Tag…", () => ctx.tag(present)) : null,
       write && present.length && present.every(resizable) ? button("Resize…", () => ctx.resize(present)) : null,
       write && present.length && picked.every(datable) ? button("Set date…", () => setDates(picked)) : null,
       write && ctx.canConvertVideos() && present.length && picked.every((item) => item.kind === "video") ? button("Convert video…", () => ctx.convertVideos(present, "format")) : null,
-      present.length ? button("Download", () => ctx.download(present)) : null,
-      present.length === 1 ? button("Show in folder", () => ctx.showInFolder(present[0])) : null,
-      write && picked.some((item) => !item.hidden) && route.tab !== "hidden" ? button("Hide from Photos", () => setHidden(picked.filter((item) => !item.hidden).map((item) => item.path), true)) : null,
-      write && picked.some((item) => item.hidden) ? button("Show in Photos", () => setHidden(picked.filter((item) => item.hidden).map((item) => item.path), false)) : null,
-      write && picked.some((item) => !item.lowQuality && !item.missing) ? button("Mark as low quality", () => setLowQuality(picked.filter((item) => !item.lowQuality && !item.missing).map((item) => item.path), true), { title: "Mark as low quality: left out of Photos, listed under Low quality" }) : null,
-      write && picked.some((item) => item.lowQuality) ? button("Not low quality", () => setLowQuality(picked.filter((item) => item.lowQuality).map((item) => item.path), false)) : null,
+      present.length ? keyed("d", "Download", () => ctx.download(present)) : null,
+      present.length === 1 ? keyed("o", "Show in folder", () => ctx.showInFolder(present[0])) : null,
+      write && picked.some((item) => !item.hidden) && route.tab !== "hidden" ? keyed("h", "Hide from Photos", () => setHidden(picked.filter((item) => !item.hidden).map((item) => item.path), true)) : null,
+      write && picked.some((item) => item.hidden) ? keyed("h", "Show in Photos", () => setHidden(picked.filter((item) => item.hidden).map((item) => item.path), false)) : null,
+      write && picked.some((item) => !item.lowQuality && !item.missing) ? keyed("l", "Mark as low quality", () => setLowQuality(picked.filter((item) => !item.lowQuality && !item.missing).map((item) => item.path), true), { title: "Mark as low quality: left out of Photos, listed under Low quality" }) : null,
+      write && picked.some((item) => item.lowQuality) ? keyed("l", "Not low quality", () => setLowQuality(picked.filter((item) => item.lowQuality).map((item) => item.path), false)) : null,
       write && current && picked.length === 1 && !picked[0].missing ? button("Use as cover", () => setCover(picked[0].path)) : null,
       write && current ? button("Remove from album", () => removeFromAlbum(picked.map((item) => item.path)), { class: "danger" }) : null,
       write && present.length ? button("Delete, never back up again…", () => deleteAndBlock(present), { class: "danger" }) : null,
@@ -510,7 +709,7 @@ export function mountGallery(root, ctx) {
 
   function layoutGrid(gridNode) {
     if (gridNode.classList.contains("is-placeholder")) return;
-    const tiles = [...gridNode.children].filter((node) => node.classList.contains("gallery-tile"));
+    const tiles = [...gridNode.children].filter((node) => node.classList.contains("gallery-tile") && !node.classList.contains("is-filtered"));
     if (view !== "justified" && view !== "masonry") {
       gridNode.style.height = "";
       for (const node of tiles) node.style.cssText = "";
@@ -623,14 +822,16 @@ export function mountGallery(root, ctx) {
   // ---- Photos: the whole timeline, laid out from the number of photos each day and
   // filled in a month at a time as it comes into view ----
 
-  async function showPhotos() {
+  async function showPhotos({ keepFilter = false } = {}) {
     const mine = ++generation;
     months = [];
+    if (!keepFilter) clearTimeout(timelineTimer);
+    const filtered = filterQuery();
     actions.replaceChildren(...uploadButton(), el("button", { type: "button", onclick: rescan, title: "Look through the library again for new or changed photos" }, "Rescan"));
     body.replaceChildren(loading("Loading photos…"));
     let data;
     try {
-      data = await api("/api/gallery/days");
+      data = await api(`/api/gallery/days?${filtered.slice(1)}`);
     } catch (err) {
       if (!stale(mine)) body.replaceChildren(el("p", { class: "muted gallery-message" }, err.message));
       return;
@@ -640,6 +841,16 @@ export function mountGallery(root, ctx) {
     hiddenCount = data.hidden || 0;
     lowCount = data.lowQuality || 0;
     renderHiddenButton();
+    if (!filtered) timelineYears = [...new Set(data.days.map(({ day }) => Number(day.slice(0, 4))))];
+    if (filtered) {
+      const total = data.days.reduce((sum, { count }) => sum + count, 0);
+      filterCount.textContent = total ? `${number(total)} found` : "Nothing matches";
+    }
+    if (!data.days.length && filtered) {
+      body.replaceChildren(el("p", { class: "muted gallery-message" }, "Nothing in Photos matches the filter. Press Escape to clear it."));
+      scheduleScrubber();
+      return;
+    }
     if (!data.days.length) {
       const space = workspaces.find((entry) => entry.id === workspace);
       body.replaceChildren(el("p", { class: "muted gallery-message" }, data.status.scanning
@@ -678,7 +889,7 @@ export function mountGallery(root, ctx) {
       sections.push(month.section);
     }
     body.replaceChildren(...sections);
-    showMemories(mine);
+    if (!filtered) showMemories(mine);
     sizePlaceholders();
     monthObserver?.disconnect();
     monthObserver = new IntersectionObserver((entries) => {
@@ -858,7 +1069,7 @@ export function mountGallery(root, ctx) {
     month.loading = true;
     for (const day of month.days) day.grid.classList.add("is-loading");
     try {
-      const data = await api(`/api/gallery/timeline?from=${month.from}&to=${month.to}&limit=50000`);
+      const data = await api(`/api/gallery/timeline?from=${month.from}&to=${month.to}&limit=50000${filterQuery()}`);
       if (stale(mine)) return;
       const byDay = new Map();
       for (const item of data.items) {
@@ -1099,7 +1310,7 @@ export function mountGallery(root, ctx) {
         history.replaceState(null, "", `${home()}/albums/${current.id}`);
         paintWorkspace();
       }
-      items = data.items;
+      items = current ? sortAlbumItems(data.items) : data.items;
       cardAlbums = new Map(data.albums.map((album) => [album.id, album]));
       status.textContent = current ? `${plural(current.count, "photo")}${current.albums ? ` · ${plural(current.albums, "album")}` : ""}` : plural(data.albums.length, "album");
       renderAlbumActions();
@@ -1136,8 +1347,59 @@ export function mountGallery(root, ctx) {
       el("span", { class: "muted" }, detail));
   }
 
+  // ---- Sorting an album's photos (kept in this browser, for every album) ----
+
+  const ALBUM_SORTS = [
+    ["taken-new", "Date taken, newest first"],
+    ["taken-old", "Date taken, oldest first"],
+    ["added-new", "Recently added first"],
+    ["added-old", "Added first"],
+    ["name", "Name"],
+  ];
+  function albumSort() {
+    try {
+      const stored = localStorage.getItem("ownnas.gallery.albumSort");
+      return ALBUM_SORTS.some(([id]) => id === stored) ? stored : "taken-new";
+    } catch {
+      return "taken-new";
+    }
+  }
+  const nameCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+  function sortAlbumItems(list, how = albumSort()) {
+    const when = (item) => item.takenAt ?? item.addedAt ?? 0;
+    const added = (item) => item.addedAt ?? 0;
+    const byName = (a, b) => nameCollator.compare(nameOf(a.path), nameOf(b.path)) || nameCollator.compare(a.path, b.path);
+    const order = {
+      "taken-new": (a, b) => when(b) - when(a) || byName(b, a),
+      "taken-old": (a, b) => when(a) - when(b) || byName(a, b),
+      "added-new": (a, b) => added(b) - added(a) || when(b) - when(a),
+      "added-old": (a, b) => added(a) - added(b) || when(a) - when(b),
+      name: byName,
+    }[how];
+    return [...list].sort(order);
+  }
+  function setAlbumSort(how) {
+    try {
+      localStorage.setItem("ownnas.gallery.albumSort", how);
+    } catch {}
+    items = sortAlbumItems(items, how);
+    // The tiles are kept (and their pictures), only put in the new order.
+    const gridNode = body.querySelector(".gallery-grid");
+    if (!gridNode) return;
+    const byTile = new Map([...gridNode.querySelectorAll(".gallery-tile")].map((node) => [node.dataset.path, node]));
+    gridNode.replaceChildren(...items.map((item) => byTile.get(item.path) || tile(item)));
+    scheduleLayout(gridNode);
+  }
+
   function renderAlbumActions() {
     actions.replaceChildren();
+    if (current && current.count > 1) {
+      const sort = el("select", { class: "gallery-sort", "aria-label": "Sort the photos", title: "Sort the photos in this album" },
+        ALBUM_SORTS.map(([id, label]) => el("option", { value: id }, label)));
+      sort.value = albumSort();
+      sort.addEventListener("change", () => setAlbumSort(sort.value));
+      actions.append(sort);
+    }
     if (!ctx.canWrite()) return;
     actions.append(el("button", { type: "button", onclick: () => newAlbum(current ? current.id : null) }, current ? "New album inside" : "New album"));
     if (!current) return;
@@ -2396,7 +2658,11 @@ export function mountGallery(root, ctx) {
       });
       return;
     }
+    const before = `${route.tab}/${route.id ?? ""}/${route.tag ?? ""}/${route.query ?? ""}/${route.year ?? ""}`;
     route = parse(hash);
+    // The filter stays while the same page is shown again (after a change), not on another.
+    if (`${route.tab}/${route.id ?? ""}/${route.tag ?? ""}/${route.query ?? ""}/${route.year ?? ""}` !== before || !canFilter()) closeFilter({ reload: false });
+    filterButton.hidden = !canFilter() || !filterBar.hidden;
     let scope = route.scope;
     if (scope === undefined) {
       scope = storedWorkspace();
@@ -2477,6 +2743,23 @@ export function mountGallery(root, ctx) {
   /// whether the key was used.
   function handleKey(event) {
     const plain = !event.metaKey && !event.ctrlKey && !event.altKey;
+    if (plain && !event.shiftKey && selected.size && event.key.length === 1) {
+      const action = selectionShortcuts()[event.key.toLowerCase()];
+      if (action) {
+        event.preventDefault();
+        action();
+        return true;
+      }
+    }
+    if (plain && event.key.length === 1 && event.key !== " " && !event.isComposing && !selected.size && openFilter(filterInput.value + event.key)) {
+      event.preventDefault();
+      return true;
+    }
+    if (event.key === "Escape" && !selected.size && filterInput.value) {
+      event.preventDefault();
+      closeFilter();
+      return true;
+    }
     if (plain && ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key) && body.querySelector(".gallery-tile")) {
       event.preventDefault();
       moveFocus(event.key, event.shiftKey);
