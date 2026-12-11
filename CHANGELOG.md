@@ -2,6 +2,11 @@
 
 What changed in each version of the OwnNAS server. The apps say what is new in their own stores.
 
+## 0.9.33
+
+Fixed:
+- On a big library, OwnNAS could stall for minutes while counting how many photos have been described for search and scanned for faces: the count read every photo's description from disk. It now reads small indexes instead. OwnNAS makes them once, the first time it starts after the update, which can take a minute on a big library.
+
 ## 0.9.32
 
 Fixed:
