@@ -2,7 +2,7 @@
 
 What changed in each version of the OwnNAS server. The apps say what is new in their own stores.
 
-## Unreleased
+## 0.9.35
 
 New:
 - Search by file format. The Format button next to Search has quick picks (Photos, Videos, PDF, Documents, Spreadsheets and more), the formats in the folder you are in, and a box for any extension. It can also be typed: `ext:pdf`, or `ext:jpg,png` for either. It goes with words, tags, and sizes, or works alone. Agents get it as `extensions` in the `search` tool.
