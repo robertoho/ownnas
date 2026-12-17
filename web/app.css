@@ -911,6 +911,14 @@ input, select, textarea {
 .size-filter-note { margin: 0; font-size: 0.78rem; }
 .size-filter-note code { font-family: var(--mono); font-size: 0.95em; }
 .size-filter-actions { display: flex; justify-content: flex-end; gap: 0.4rem; }
+/* Find files by format: extensions, picked here or typed as ext:pdf (app.js formats). */
+.format-picks { display: flex; flex-wrap: wrap; gap: 0.35rem; align-items: center; }
+.format-picks[hidden] { display: none; }
+.format-picks .muted { font-size: 0.78rem; width: 100%; }
+.format-picks button { height: auto; padding: 0.25rem 0.65rem; font-size: 0.82rem; border-radius: 999px; }
+.format-picks button[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
+.format-filter-field { display: grid; gap: 0.3rem; font-size: 0.88rem; }
+.format-filter-field input { width: 100%; box-sizing: border-box; min-width: 0; }
 .search-panel-head { flex-wrap: wrap; }
 .search-panel-head > div:first-child { flex: 1 1 18rem; min-width: 0; }
 .search-panel-actions { margin-left: auto; display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; justify-content: flex-end; }
@@ -3152,8 +3160,13 @@ dialog { color: var(--text); }
     min-width: 0;
     box-sizing: border-box;
   }
+  /* The box has the row beside Library to itself; the filters and buttons go below it. */
+  .search-wrap {
+    flex-wrap: wrap;
+  }
   .search-wrap #search {
-    width: 100%;
+    flex: 1 1 calc(100% - 3rem);
+    width: auto;
     min-width: 0;
     box-sizing: border-box;
   }

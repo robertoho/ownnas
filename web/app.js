@@ -38,6 +38,7 @@ const state = {
   filter: "",
   /// The size filter's range, in bytes (null: open); typed size: terms add to it.
   sizeRange: { min: null, max: null },
+  formats: [],
   searchController: null,
   searchHits: [],
   current: null,
@@ -642,21 +643,48 @@ const sizeRangeSet = (range) => range.min != null || range.max != null;
 const inSizeRange = (size, range) => (range.min == null || size >= range.min) && (range.max == null || size <= range.max);
 const isSizeTerm = (token) => token.slice(0, 5).toLowerCase() === "size:";
 
-/// Takes the size: terms out of a search, as the server does (src/search_terms.rs): the words
-/// left and the range they set. One that cannot be read (yet: it may be half typed) sets nothing.
+const isFormatTerm = (token) => token.slice(0, 4).toLowerCase() === "ext:";
+
+/// Extensions that are the same format, as on the server (src/search_terms.rs).
+const SAME_FORMAT = [["jpg", "jpeg"], ["tif", "tiff"], ["heic", "heif"], ["mpg", "mpeg"], ["aif", "aiff"], ["htm", "html"], ["yml", "yaml"], ["md", "markdown"]];
+
+/// "pdf, .JPG *.tar.gz" as extensions, the other names of the same format with them; null when
+/// something in it is no extension.
+function readFormats(text) {
+  const out = [];
+  for (const part of text.split(/[,;\s]+/).filter(Boolean)) {
+    const ext = part.replace(/^\*+/, "").replace(/^\.+/, "").toLowerCase();
+    if (!/^[a-z0-9._+-]{1,20}$/.test(ext)) return null;
+    out.push(...(SAME_FORMAT.find((same) => same.includes(ext)) || [ext]));
+  }
+  return [...new Set(out)];
+}
+
+const hasFormat = (name, formats) => !formats.length || formats.some((ext) => name.toLowerCase().endsWith(`.${ext}`));
+
+/// Takes the size: and ext: terms out of a search, as the server does (src/search_terms.rs): the
+/// words left, and the range and formats they set. One that cannot be read (yet: it may be half
+/// typed) sets nothing.
 function parseSearchTerms(raw) {
   const tokens = raw.trim().split(/\s+/).filter(Boolean);
-  if (!tokens.some(isSizeTerm)) return { words: raw.trim(), size: { min: null, max: null } };
+  if (!tokens.some((token) => isSizeTerm(token) || isFormatTerm(token))) return { words: raw.trim(), size: { min: null, max: null }, formats: [] };
   const words = [];
+  const formats = [];
   let size = { min: null, max: null };
   for (let i = 0; i < tokens.length; i += 1) {
+    if (isFormatTerm(tokens[i])) {
+      let list = tokens[i].slice(4);
+      while ((!list || list.endsWith(",")) && i + 1 < tokens.length) list += tokens[++i];
+      formats.push(...(readFormats(list) || []));
+      continue;
+    }
     if (!isSizeTerm(tokens[i])) { words.push(tokens[i]); continue; }
     let value = tokens[i].slice(5);
     if (!value && i + 1 < tokens.length) value = tokens[++i];
     const range = value ? parseSizeRange(value) : null;
     if (range) size = sizeRangeAnd(size, range);
   }
-  return { words: words.join(" "), size };
+  return { words: words.join(" "), size, formats };
 }
 
 /// How the size filter's button shows a range: "≥ 500 MB", "≤ 2 GB" or "500 MB–2 GB".
@@ -671,12 +699,14 @@ function sortedEntries() {
   const terms = parseSearchTerms(state.filter);
   const size = sizeRangeAnd(terms.size, state.sizeRange);
   const sized = sizeRangeSet(size);
+  const formats = [...terms.formats, ...state.formats];
   const raw = terms.words;
   const lower = raw.toLowerCase();
   const tagQuery = lower.startsWith("tag:") ? lower.slice(4).trim() : "";
   const items = state.entries.filter((entry) => {
     // A size range leaves folders out, as a search by size does.
     if (sized && (entry.dir || !inSizeRange(entry.size || 0, size))) return false;
+    if (formats.length && (entry.dir || !hasFormat(entry.name, formats))) return false;
     if (!raw) return true;
     if (tagQuery) {
       return (entry.tags || []).some((tag) => tag.toLowerCase() === tagQuery || tag.toLowerCase().includes(tagQuery));
@@ -1286,6 +1316,7 @@ const MENU_ICONS = {
   refresh: "M13 8a5 5 0 1 1-1.46-3.54 M13 2.5v2.5h-2.5",
   popout: ICON_OPEN,
   download: "M8 2.5v8 M5 8l3 3 3-3 M2.5 12.5v1a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-1",
+  finder: "M6.5 3h-3a1 1 0 0 0-1 1v8.5a1 1 0 0 0 1 1h8.5a1 1 0 0 0 1-1v-3 M9 2.5h4.5V7 M13.5 2.5L7.5 8.5",
   downloadZip: "M4 2.5h5.5L13.5 6v7.5a1 1 0 0 1-1 1h-8.5a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1z M9.5 2.5V6H13.5 M7 4.5v1 M7 6.5v1 M7 8.5v1 M6 10.5h2v2H6z",
   upload: "M8 11.5V3.5 M5 6l3-3 3 3 M2.5 12.5v1a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-1",
   uploadFolder: `${ICON_FOLDER} M8 12V7.5 M5.75 9.25 8 7l2.25 2.25`,
@@ -1733,6 +1764,40 @@ function openCustomMenu(x, y, html, onAction) {
   menu.style.top = `${Math.max(8, Math.min(y, window.innerHeight - rect.height - 8))}px`;
 }
 
+const FINDER_KEY = "ownnas-finder-links";
+
+/// A Mac (not an iPhone or iPad, which can say they are one).
+function onMac() {
+  return IS_MAC && !/iphone|ipad/i.test(navigator.userAgent) && navigator.maxTouchPoints < 2;
+}
+
+/// Whether this browser offers to open places in Finder, through OwnNAS for Mac (Settings → Appearance).
+function finderLinks() {
+  if (!onMac()) return false;
+  try { return localStorage.getItem(FINDER_KEY) !== "0"; } catch { return true; }
+}
+
+function finderButton(dir) {
+  if (!finderLinks() || !state.me?.serverId) return [];
+  return [`<button type="button" data-menu="finder" title="Through the OwnNAS app on this Mac">${dir ? "Open folder in Finder" : "Show in Finder"}</button>`];
+}
+
+/// Hands a path to OwnNAS for Mac, which shows it in Finder. A page can't know whether the app is
+/// there: when nothing takes the focus from the page (the browser's question, or Finder), it says
+/// what is needed.
+function openInFinder(path) {
+  const query = Object.entries({ server: state.me.serverId, address: location.origin, user: state.me.username, path })
+    .map(([name, value]) => `${name}=${encodeURIComponent(value)}`).join("&");
+  let answered = false;
+  const left = () => { answered = true; };
+  window.addEventListener("blur", left, { once: true });
+  location.href = `ownnas://open?${query}`;
+  setTimeout(() => {
+    window.removeEventListener("blur", left);
+    if (!answered && document.hasFocus()) toast("If nothing opened: this needs OwnNAS for Mac (0.9.35 or later), signed in to this server. Settings → Appearance can hide this entry.", true);
+  }, 3000);
+}
+
 function openSelectionMenu(x, y, pasteInto) {
   state.menuHandler = null;
   const entries = selectedEntries();
@@ -1765,6 +1830,7 @@ function openSelectionMenu(x, y, pasteInto) {
     if (write && !inTrash && !folderReadme()) buttons.push('<button type="button" data-menu="addReadme" title="A README.md page shown at the top of the folder, for people and AI agents">Add a README</button>');
     if (state.me && state.me.admin && state.workspaceCount && state.path && !inTrash) buttons.push(`<button type="button" data-menu="showFolderInWorkspace">Show this folder in workspace…</button>`);
     if (write && !inTrash) buttons.push(`<button type="button" data-menu="sortFolder" title="Into sub-folders by date, kind, extension…">Sort into folders…</button>`);
+    if (!inTrash) buttons.push(...finderButton(true));
     buttons.push(`<button type="button" data-menu="downloadZip">Download folder zip</button>`);
     buttons.push(`<button type="button" data-menu="search">Search…</button>`);
     buttons.push(`<button type="button" data-menu="library">Library</button>`);
@@ -1791,6 +1857,7 @@ function openSelectionMenu(x, y, pasteInto) {
     if (write && clip) buttons.push(`<button type="button" data-menu="paste">Paste</button>`);
   } else {
     if (one) buttons.push(`<button type="button" data-menu="open">Open</button>`);
+    if (one && !allInTrash) buttons.push(...finderButton(one.dir));
     if (one && one.dir && state.me && state.me.terminal && !allInTrash) {
       buttons.push(`<button type="button" data-menu="terminal">Open terminal here</button>`);
       buttons.push(...agentButtons());
@@ -7327,6 +7394,7 @@ function runMenuAction(button, entries, pasteInto) {
   if (action === "describeFolder") describeFolder(one ? one.path : state.path).catch((err) => toast(err.message, true));
   if (action === "protect") setProtection(entries, true, format === "contents").catch((err) => toast(err.message, true));
   if (action === "unprotect") setProtection(entries, false).catch((err) => toast(err.message, true));
+  if (action === "finder") openInFinder(one ? one.path : state.path);
   if (action === "open" && one) openEntry(one).catch((err) => toast(err.message, true));
   if (action === "download") {
     downloadEntries(entries).catch((err) => {
@@ -9045,6 +9113,12 @@ $("update-check-btn").addEventListener("click", () => {
 $("update-apply-btn").addEventListener("click", () => {
   applyUpdate().catch((err) => toast(err.message, true));
 });
+$("finder-links-option").hidden = !onMac();
+$("finder-links").checked = finderLinks();
+$("finder-links").addEventListener("change", (event) => {
+  try { localStorage.setItem(FINDER_KEY, event.target.checked ? "1" : "0"); } catch {}
+});
+
 $("theme-grid").addEventListener("click", (event) => {
   const button = event.target.closest("[data-theme-id]");
   if (!button) return;
@@ -10233,6 +10307,7 @@ function resetSearch() {
   state.filter = "";
   $("search").value = "";
   setSizeRange({ min: null, max: null });
+  setFormats([]);
   clearDeepSearch();
 }
 
@@ -10254,8 +10329,8 @@ function syncSearchHint() {
   if (!hint) return;
   const ocr = !!(state.me && state.me.ocr);
   hint.innerHTML = ocr
-    ? `Searching this folder and below for partial file and folder names, folder descriptions, tags, and text in documents (including PDFs and OCR’d images). Press Enter. Use <code>tag:family</code> for an exact tag, <code>size:&gt;100MB</code> or <code>size:10MB..1GB</code> for files by size.`
-    : `Searching this folder and below for partial file and folder names, folder descriptions, tags, and text in documents (including PDFs). Install <code>tesseract</code> for image OCR (<button type="button" class="link-button" data-open-helpers>check what is installed</button>). Press Enter. Use <code>tag:family</code> for an exact tag, <code>size:&gt;100MB</code> or <code>size:10MB..1GB</code> for files by size.`;
+    ? `Searching this folder and below for partial file and folder names, folder descriptions, tags, and text in documents (including PDFs and OCR’d images). Press Enter. Use <code>tag:family</code> for an exact tag, <code>size:&gt;100MB</code> or <code>size:10MB..1GB</code> for files by size, <code>ext:pdf</code> or <code>ext:jpg,png</code> for files by format.`
+    : `Searching this folder and below for partial file and folder names, folder descriptions, tags, and text in documents (including PDFs). Install <code>tesseract</code> for image OCR (<button type="button" class="link-button" data-open-helpers>check what is installed</button>). Press Enter. Use <code>tag:family</code> for an exact tag, <code>size:&gt;100MB</code> or <code>size:10MB..1GB</code> for files by size, <code>ext:pdf</code> or <code>ext:jpg,png</code> for files by format.`;
 }
 
 $("search-hint").addEventListener("click", (event) => {
@@ -10278,7 +10353,7 @@ async function runDeepSearch() {
   const q = ($("search").value || "").trim();
   state.filter = q;
   const size = state.sizeRange;
-  if (!q && !sizeRangeSet(size)) {
+  if (!q && !sizeRangeSet(size) && !state.formats.length) {
     clearDeepSearch();
     toast("Type something to search", true);
     return;
@@ -10296,6 +10371,7 @@ async function runDeepSearch() {
     let url = `/api/search?path=${encodeURIComponent(state.path)}&q=${encodeURIComponent(q)}`;
     if (size.min != null) url += `&min_size=${size.min}`;
     if (size.max != null) url += `&max_size=${size.max}`;
+    if (state.formats.length) url += `&ext=${encodeURIComponent(state.formats.join(","))}`;
     const data = await api(url, { signal: controller.signal });
     if (state.searchController !== controller) return;
     state.searchHits = data.hits || [];
@@ -10354,13 +10430,20 @@ function renderSearchHits() {
         </span>
       </button><button class="search-hit-folder" type="button" data-hit-folder="${esc(hit.path)}" title="Open the containing folder (${esc(where)})" aria-label="Open the folder containing ${esc(name)}"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="${ICON_FOLDER}" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg></button></div>`;
     }).join("")
-    : `<span class="search-message muted">${sizeRangeSet(sizeRangeAnd(parseSearchTerms(state.filter).size, state.sizeRange)) ? "No files of that size" : "No matches"} under this folder</span>`;
+    : `<span class="search-message muted">${nothingFound()} under this folder</span>`;
   observeModelThumbnails(box);
   box.querySelectorAll("img").forEach((img) => {
     img.addEventListener("load", () => img.classList.add("loaded"));
     img.addEventListener("error", () => img.remove());
     if (img.complete && img.naturalWidth) img.classList.add("loaded");
   });
+}
+
+function nothingFound() {
+  const terms = parseSearchTerms(state.filter);
+  const sized = sizeRangeSet(sizeRangeAnd(terms.size, state.sizeRange));
+  if (terms.formats.length || state.formats.length) return sized ? "No files of that format and size" : "No matching files of that format";
+  return sized ? "No files of that size" : "No matches";
 }
 
 $("search-sort").addEventListener("change", () => renderSearchHits());
@@ -10420,7 +10503,7 @@ function applySizeFilter() {
   setSizeRange(range);
   openSizeFilter(false);
   renderFiles();
-  if (sizeRangeSet(state.sizeRange) || ($("search").value || "").trim()) runDeepSearch().catch((err) => toast(err.message, true));
+  if (sizeRangeSet(state.sizeRange) || state.formats.length || ($("search").value || "").trim()) runDeepSearch().catch((err) => toast(err.message, true));
   else clearDeepSearch();
 }
 
@@ -10442,6 +10525,109 @@ $("size-filter").addEventListener("keydown", (event) => {
     $("size-filter-btn").focus();
   }
 });
+/// The Format filter's quick picks: what people call a kind of file, and its extensions.
+const FORMAT_PICKS = [
+  ["Photos", "jpg jpeg png heic heif webp gif tif tiff bmp avif dng cr2 cr3 nef arw raf orf rw2"],
+  ["Videos", "mp4 mov m4v mkv avi webm mpg mpeg wmv 3gp mts m2ts"],
+  ["Music", "mp3 m4a flac wav ogg opus aac wma aif aiff"],
+  ["PDF", "pdf"],
+  ["Documents", "doc docx odt rtf pages txt md markdown"],
+  ["Spreadsheets", "xls xlsx ods csv numbers"],
+  ["Presentations", "ppt pptx odp key"],
+  ["Archives", "zip rar 7z tar gz tgz bz2 xz"],
+  ["3D and CAD", "stl obj 3mf step stp iges igs dxf dwg glb gltf ply"],
+].map(([name, list]) => ({ name, list: list.split(" ") }));
+
+/// How the filter's button shows formats: a pick's name, or the first extensions.
+function formatsLabel(formats) {
+  if (!formats.length) return "Format";
+  const pick = FORMAT_PICKS.find(({ list }) => list.length === formats.length && list.every((ext) => formats.includes(ext)));
+  if (pick) return pick.name;
+  // jpg and jpeg are one format: named once.
+  const named = formats.filter((ext) => !SAME_FORMAT.some((same) => same[1] === ext && formats.includes(same[0])));
+  const shown = named.slice(0, 2).map((ext) => ext.toUpperCase()).join(", ");
+  return named.length > 2 ? `${shown} +${named.length - 2}` : shown;
+}
+
+function setFormats(formats) {
+  state.formats = formats;
+  const button = $("format-filter-btn");
+  button.textContent = formatsLabel(formats);
+  button.classList.toggle("active", formats.length > 0);
+  button.title = formats.length ? `Only ${formats.join(", ")} (change or clear)` : "Find files by format";
+}
+
+/// The picks, pressed when everything in them is in the box, and the formats in this folder.
+function paintFormatPicks() {
+  const chosen = readFormats($("format-input").value) || [];
+  const button = ({ name, list }) => `<button type="button" data-formats="${esc(list.join(" "))}" aria-pressed="${list.every((ext) => chosen.includes(ext))}">${esc(name)}</button>`;
+  $("format-picks").innerHTML = FORMAT_PICKS.map(button).join("");
+  const counts = new Map();
+  for (const entry of state.entries) {
+    const ext = entry.dir ? "" : (/[^.]\.([a-z0-9]{1,8})$/i.exec(entry.name)?.[1] || "").toLowerCase();
+    const list = ext && readFormats(ext);
+    if (list) counts.set(list[0], (counts.get(list[0]) || 0) + 1);
+  }
+  const here = [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 8);
+  $("format-here").hidden = !here.length;
+  $("format-here").innerHTML = `<span class="muted">In this folder</span>${here.map(([ext]) => button({ name: ext.toUpperCase(), list: readFormats(ext) })).join("")}`;
+}
+
+function openFormatFilter(open) {
+  $("format-filter").hidden = !open;
+  $("format-filter-btn").setAttribute("aria-expanded", open ? "true" : "false");
+  if (!open) return;
+  $("format-input").value = state.formats.join(", ");
+  paintFormatPicks();
+  $("format-input").focus();
+}
+
+function applyFormatFilter() {
+  const formats = readFormats($("format-input").value);
+  if (!formats) {
+    toast("Write extensions, such as pdf or jpg, png", true);
+    return;
+  }
+  setFormats(formats);
+  openFormatFilter(false);
+  renderFiles();
+  if (formats.length || sizeRangeSet(state.sizeRange) || ($("search").value || "").trim()) runDeepSearch().catch((err) => toast(err.message, true));
+  else clearDeepSearch();
+}
+
+$("format-filter-btn").addEventListener("click", () => openFormatFilter($("format-filter").hidden));
+$("format-filter-apply").addEventListener("click", applyFormatFilter);
+$("format-filter-clear").addEventListener("click", () => {
+  $("format-input").value = "";
+  applyFormatFilter();
+});
+$("format-input").addEventListener("input", paintFormatPicks);
+$("format-filter").addEventListener("click", (event) => {
+  const pick = event.target.closest("[data-formats]");
+  if (!pick) return;
+  const list = pick.dataset.formats.split(" ");
+  const chosen = readFormats($("format-input").value) || [];
+  const next = pick.getAttribute("aria-pressed") === "true" ? chosen.filter((ext) => !list.includes(ext)) : [...new Set([...chosen, ...list])];
+  $("format-input").value = next.join(", ");
+  paintFormatPicks();
+  $("format-filter").querySelector(`[data-formats="${pick.dataset.formats}"]`)?.focus();
+});
+$("format-filter").addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && event.target === $("format-input")) {
+    event.preventDefault();
+    applyFormatFilter();
+  } else if (event.key === "Escape") {
+    event.preventDefault();
+    event.stopPropagation();
+    openFormatFilter(false);
+    $("format-filter-btn").focus();
+  }
+});
+document.addEventListener("pointerdown", (event) => {
+  if ($("format-filter").hidden || event.target.closest("#format-filter, #format-filter-btn")) return;
+  openFormatFilter(false);
+});
+
 document.addEventListener("pointerdown", (event) => {
   if ($("size-filter").hidden || event.target.closest("#size-filter, #size-filter-btn")) return;
   openSizeFilter(false);

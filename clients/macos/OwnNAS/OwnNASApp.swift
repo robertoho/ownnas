@@ -3,7 +3,8 @@ import SwiftUI
 /// OwnNAS for the Mac: lives in the menu bar; its servers live in Finder's sidebar.
 @main
 struct OwnNASApp: App {
-    @StateObject private var hub = MacHub()
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+    @StateObject private var hub = MacHub.shared
 
     var body: some Scene {
         MenuBarExtra("OwnNAS", systemImage: "externaldrive.connected.to.line.below") {
@@ -11,6 +12,13 @@ struct OwnNASApp: App {
                 // The menu opening is a good moment to see whether the person allowed it.
                 .task { await hub.checkAllowed() }
         }
+    }
+}
+
+/// Takes the `ownnas://` links the web app opens (a menu bar app has no window to take them).
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls { MacHub.shared.open(url) }
     }
 }
 

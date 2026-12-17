@@ -146,6 +146,17 @@
             <button id="size-filter-apply" class="primary" type="button">Search</button>
           </div>
         </div>
+        <button id="format-filter-btn" class="size-filter-btn" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="format-filter" title="Find files by format">Format</button>
+        <div id="format-filter" class="size-filter" role="group" aria-label="Find files by format" hidden>
+          <div id="format-picks" class="format-picks"></div>
+          <div id="format-here" class="format-picks" hidden></div>
+          <label class="format-filter-field">Extensions <input id="format-input" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="pdf, docx"></label>
+          <p class="muted size-filter-note">Files only. Can also be typed: <code>ext:pdf</code>, <code>ext:jpg,png</code>.</p>
+          <div class="size-filter-actions">
+            <button id="format-filter-clear" type="button">Clear</button>
+            <button id="format-filter-apply" class="primary" type="button">Search</button>
+          </div>
+        </div>
         <button id="search-go" class="icon-btn" type="button" title="Search this folder and below" aria-label="Search this folder and below">
           <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
             <circle cx="7" cy="7" r="4.25" fill="none" stroke="currentColor" stroke-width="1.5"/>
@@ -411,6 +422,8 @@
     <section id="settings-theme" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-theme">
       <p class="muted">Pick a light or dark theme. Your choice is saved in this browser.</p>
       <div id="theme-grid" class="theme-grid"></div>
+      <label class="smart-option" id="finder-links-option" hidden><input type="checkbox" id="finder-links">
+        <span><strong>Open places in Finder</strong><span class="muted">Adds “Open folder in Finder” and “Show in Finder” to the right-click menu in this browser. Needs OwnNAS for Mac on this computer, signed in to this server.</span></span></label>
     </section>
     <section id="settings-updates" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-updates" hidden>
       <p class="muted">OwnNAS checks the signed GitHub release feed daily. You choose when to install an update.</p>

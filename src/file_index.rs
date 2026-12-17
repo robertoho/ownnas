@@ -22,7 +22,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
 use crate::files;
-use crate::search_terms::SizeRange;
+use crate::search_terms::Narrow;
 use crate::media_index::Speed;
 
 /// Set once a scan of the whole library has finished: until then, search walks the disk.
@@ -524,9 +524,9 @@ pub fn folder_total(conn: &Connection, rel: &str) -> Result<Option<(u64, u64, Ve
 }
 
 /// Files and folders under `rel` whose names have `query` in them (lower case; an empty query
-/// takes every name), folders and the shallowest first. With a size range, only files of a size
-/// in it, the largest first.
-pub fn search_names(conn: &Connection, rel: &str, query: &str, size: SizeRange, limit: usize) -> Result<Vec<NameHit>, String> {
+/// takes every name), folders and the shallowest first. Narrowed to sizes or formats, only the
+/// files that fit; with a size range, the largest first.
+pub fn search_names(conn: &Connection, rel: &str, query: &str, narrow: &Narrow, limit: usize) -> Result<Vec<NameHit>, String> {
     let mut sql = String::from("SELECT path, dir FROM file_index WHERE path != ''");
     let mut args: Vec<rusqlite::types::Value> = Vec::new();
     let mut arg = |value: rusqlite::types::Value| {
@@ -541,8 +541,14 @@ pub fn search_names(conn: &Connection, rel: &str, query: &str, size: SizeRange, 
         sql += &format!(" AND path >= {} AND path < {}", arg(format!("{rel}/").into()), arg(format!("{rel}0").into()));
     }
     let bytes = |size: u64| rusqlite::types::Value::Integer(size.min(i64::MAX as u64) as i64);
-    if size.is_set() {
+    let size = narrow.size;
+    if narrow.is_set() {
         sql += " AND dir = 0";
+    }
+    if narrow.formats.is_set() {
+        sql += &format!(" AND {}", narrow.formats.sql("name_lower"));
+    }
+    if size.is_set() {
         if let Some(min) = size.min {
             sql += &format!(" AND size >= {}", arg(bytes(min)));
         }
@@ -564,6 +570,7 @@ pub fn search_names(conn: &Connection, rel: &str, query: &str, size: SizeRange, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::search_terms::{Formats, SizeRange};
     use std::fs;
 
     struct Library {
@@ -600,7 +607,7 @@ mod tests {
     }
 
     fn names(library: &Library, query: &str, rel: &str) -> Vec<String> {
-        search_names(&library.conn, rel, query, SizeRange::default(), 100).unwrap().into_iter().map(|hit| hit.path).collect()
+        search_names(&library.conn, rel, query, &Narrow::default(), 100).unwrap().into_iter().map(|hit| hit.path).collect()
     }
 
     /// Let the clock move on, so a change gives a folder a new time.
@@ -732,7 +739,7 @@ mod tests {
         fs::write(lib.join("Docs/clip notes.txt"), vec![0u8; 3000]).unwrap();
         scan_all(&library, "", false);
         let sized = |query: &str, rel: &str, min: Option<u64>, max: Option<u64>| -> Vec<String> {
-            search_names(&library.conn, rel, query, SizeRange::new(min, max), 100).unwrap().into_iter().map(|hit| hit.path).collect()
+            search_names(&library.conn, rel, query, &Narrow { size: SizeRange::new(min, max), ..Narrow::default() }, 100).unwrap().into_iter().map(|hit| hit.path).collect()
         };
         // Largest first, folders left out (their names match too).
         assert_eq!(sized("", "", Some(1000), None), ["Videos/big/long clip.mp4", "Docs/clip notes.txt", "Videos/big/trailer.mov"]);
@@ -743,6 +750,14 @@ mod tests {
         assert_eq!(sized("clip", "Videos", Some(1000), None), ["Videos/big/long clip.mp4"]);
         assert_eq!(sized("big", "", Some(1), None), Vec::<String>::new(), "the folder named big is not a file");
         assert_eq!(sized("", "Videos/big", None, Some(u64::MAX)), ["Videos/big/long clip.mp4", "Videos/big/trailer.mov"]);
+        // By format, with or without a size or a name.
+        let formats = |query: &str, rel: &str, ext: &str, min: Option<u64>| -> Vec<String> {
+            let narrow = Narrow { size: SizeRange::new(min, None), formats: Formats::read(ext).unwrap() };
+            search_names(&library.conn, rel, query, &narrow, 100).unwrap().into_iter().map(|hit| hit.path).collect()
+        };
+        assert_eq!(formats("", "", "mp4", None), ["Videos/small clip.mp4", "Videos/big/long clip.mp4"]);
+        assert_eq!(formats("clip", "", "txt,mov", None), ["Docs/clip notes.txt"]);
+        assert_eq!(formats("", "Videos", "mp4 mov", Some(1000)), ["Videos/big/long clip.mp4", "Videos/big/trailer.mov"]);
         // Without a size, folders still come first.
         assert_eq!(names(&library, "big", ""), ["Videos/big"]);
     }

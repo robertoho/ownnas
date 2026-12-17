@@ -24,7 +24,7 @@ use crate::db::{self, User};
 use crate::files::{self, FileError};
 use crate::pdf_ops;
 use crate::preview;
-use crate::search_terms::SizeRange;
+use crate::search_terms::{Formats, Narrow, SizeRange};
 use crate::thumbs;
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
@@ -10367,6 +10367,8 @@ struct SearchQuery {
     /// Sizes in bytes a file must be within (both ends included): set, folders are left out.
     min_size: Option<u64>,
     max_size: Option<u64>,
+    /// Only files of these formats, by extension: `pdf`, or `jpg,png`. Set, folders are left out.
+    ext: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -10538,7 +10540,11 @@ async fn search(
 ) -> Result<impl IntoResponse, ApiError> {
     let (_, access) = require_access(&state, &headers)?;
     let size = SizeRange::new(query.min_size, query.max_size);
-    let mut hits = search_hits(&state, rel_of(&query.path), query.q.unwrap_or_default(), size).await?;
+    let formats = match query.ext.as_deref().map(str::trim).filter(|ext| !ext.is_empty()) {
+        Some(ext) => Formats::read(ext).map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err))?,
+        None => Formats::default(),
+    };
+    let mut hits = search_hits(&state, rel_of(&query.path), query.q.unwrap_or_default(), Narrow { size, formats }).await?;
     if access.limited() {
         // The file index and the words in files cover the whole library, and a search that
         // walks the folders follows links.
@@ -10558,12 +10564,14 @@ async fn search(
 }
 
 /// What a search finds under the folder `rel`: names, words inside files, and tags. `size:`
-/// terms in `raw` (`size:>100MB`, `size:10MB..1GB`) narrow it to files within a size range, as
-/// does `size`; with a range, folders are left out and the largest files come first.
-pub(crate) async fn search_hits(state: &std::sync::Arc<AppState>, rel: String, raw: String, size: SizeRange) -> Result<Vec<files::SearchHit>, ApiError> {
+/// terms in `raw` (`size:>100MB`, `size:10MB..1GB`) narrow it to files within a size range, and
+/// `ext:` terms (`ext:pdf`, `ext:jpg,png`) to file formats, as does `narrow`. Narrowed, folders
+/// are left out; with a size range, the largest files come first.
+pub(crate) async fn search_hits(state: &std::sync::Arc<AppState>, rel: String, raw: String, narrow: Narrow) -> Result<Vec<files::SearchHit>, ApiError> {
     let root = state.root.clone();
     let terms = crate::search_terms::parse(&raw).map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err))?;
-    let size = terms.size.and(size);
+    let narrow = terms.narrow.and(narrow);
+    let size = narrow.size;
     if size.is_empty() {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "No file can be that size: the smallest size is above the largest."));
     }
@@ -10577,7 +10585,7 @@ pub(crate) async fn search_hits(state: &std::sync::Arc<AppState>, rel: String, r
     } else {
         (false, false, trimmed.to_string())
     };
-    if needle.is_empty() && (tag_only || !size.is_set()) {
+    if needle.is_empty() && (tag_only || !narrow.is_set()) {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "Enter a search"));
     }
 
@@ -10587,6 +10595,7 @@ pub(crate) async fn search_hits(state: &std::sync::Arc<AppState>, rel: String, r
         let root = root.clone();
         let rel = rel.clone();
         let needle = needle.clone();
+        let narrow = narrow.clone();
         let ocr = state.ocr;
         let cache_dir = state.text_cache.clone();
         let indexed = state.file_index.ready() && !crate::file_index::inside_package(&rel);
@@ -10596,10 +10605,10 @@ pub(crate) async fn search_hits(state: &std::sync::Arc<AppState>, rel: String, r
             if !indexed {
                 // Until the whole library is indexed (and inside photo-library packages), walk it.
                 if needle.is_empty() {
-                    return Err(FileError::Rejected("Searching by size alone needs the file index, which is not ready yet: add a name to look for, or try again once the library has been indexed"));
+                    return Err(FileError::Rejected("Searching by size or format alone needs the file index, which is not ready yet: add a name to look for, or try again once the library has been indexed"));
                 }
                 let mut hits = files::search(&root, &rel, &needle, &options)?;
-                hits.retain(|hit| !size.is_set() || (!hit.dir && size.contains(hit.size)));
+                hits.retain(|hit| !narrow.is_set() || (!hit.dir && narrow.holds(&hit.name, hit.size)));
                 return Ok(hits);
             }
             let start = files::resolve(&root, &rel)?;
@@ -10608,18 +10617,18 @@ pub(crate) async fn search_hits(state: &std::sync::Arc<AppState>, rel: String, r
             }
             let lower = needle.trim().to_lowercase();
             let listed = db::open(&db_path).map_err(|_| FileError::Rejected("Could not open the search index")).and_then(|conn| {
-                let names = crate::file_index::search_names(&conn, &start.rel, &lower, size, 100)
+                let names = crate::file_index::search_names(&conn, &start.rel, &lower, &narrow, 100)
                     .map_err(|_| FileError::Rejected("Could not read the search index"))?;
                 // Only words read ahead of time: files the reader has not reached yet are not opened
                 // here, since reading them (OCR above all) would keep every search waiting.
-                let words = if lower.is_empty() { Vec::new() } else { crate::text_index::search(&conn, &start.rel, &lower, 100).unwrap_or_default() };
+                let words = if lower.is_empty() { Vec::new() } else { crate::text_index::search(&conn, &start.rel, &lower, &narrow.formats, 100).unwrap_or_default() };
                 Ok((names, words))
             });
             let (names, words) = listed?;
             files::search_listed(
                 &root,
                 &needle,
-                size,
+                &narrow,
                 names.into_iter().map(|hit| (hit.path, hit.dir)).collect(),
                 words.into_iter().map(|hit| (hit.path, hit.snippet)).collect(),
             )
@@ -10633,7 +10642,7 @@ pub(crate) async fn search_hits(state: &std::sync::Arc<AppState>, rel: String, r
         Vec::new()
     } else {
         let conn = state.db.lock().unwrap_or_else(|err| err.into_inner());
-        db::search_tags(&conn, &needle, &rel, exact_tag)
+        db::search_tags(&conn, &needle, &rel, exact_tag, &narrow.formats)
             .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err))?
     };
 
@@ -10641,6 +10650,7 @@ pub(crate) async fn search_hits(state: &std::sync::Arc<AppState>, rel: String, r
         let root = state.root.clone();
         let existing: std::collections::HashSet<String> =
             hits.iter().map(|hit| hit.path.clone()).collect();
+        let narrow = narrow.clone();
         let extras = tokio::task::spawn_blocking(move || {
             let mut out = Vec::new();
             for (path, tag) in tag_matches {
@@ -10657,7 +10667,7 @@ pub(crate) async fn search_hits(state: &std::sync::Arc<AppState>, rel: String, r
                     .unwrap_or_else(|| path.clone());
                 let dir = resolved.full.is_dir();
                 let Ok(meta) = resolved.full.metadata() else { continue };
-                if size.is_set() && (dir || !size.contains(meta.len())) {
+                if narrow.is_set() && (dir || !narrow.holds(&name, meta.len())) {
                     continue;
                 }
                 out.push(files::SearchHit {
@@ -10710,7 +10720,7 @@ pub(crate) async fn search_hits(state: &std::sync::Arc<AppState>, rel: String, r
 
     if size.is_set() {
         hits.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
-    } else if !needle.is_empty() && !tag_only {
+    } else if !narrow.is_set() && !needle.is_empty() && !tag_only {
         ask_routes::add_described_folders(state, &rel, &needle, &mut hits).await?;
     }
     Ok(hits)
@@ -12724,6 +12734,14 @@ mod tests {
         assert_eq!(search_for("/api/search?q=clip&max_size=1024").await, (StatusCode::OK, vec!["Projects/small clip.bin".to_string()]));
         assert_eq!(search_for("/api/search?path=Projects&q=clip&min_size=1000").await, (StatusCode::OK, vec!["Projects/mid clip.bin".to_string()]));
         assert_eq!(search_for("/api/search?q=clip%20size:2KB..&max_size=4000").await, (StatusCode::OK, vec!["Projects/mid clip.bin".to_string()]), "both ranges count");
+        // By format, typed or set apart, alone or with words and a size.
+        std::fs::write(root.join("Projects/clip cover.JPEG"), b"jpeg").unwrap();
+        assert_eq!(search_for("/api/search?q=clip%20ext:jpg").await, (StatusCode::OK, vec!["Projects/clip cover.JPEG".to_string()]));
+        assert_eq!(search_for("/api/search?q=clip&ext=.jpg,png").await, (StatusCode::OK, vec!["Projects/clip cover.JPEG".to_string()]));
+        assert_eq!(search_for("/api/search?q=clip&ext=bin&min_size=4000").await, (StatusCode::OK, vec!["big clip.bin".to_string()]));
+        assert_eq!(search_for("/api/search?q=clip&ext=pdf").await, (StatusCode::OK, Vec::new()));
+        assert_eq!(search_for("/api/search?q=clip&ext=a/b").await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(search_for("/api/search?q=clip%20ext:").await.0, StatusCode::BAD_REQUEST);
         assert_eq!(search_for("/api/search?q=clip%20size:100MB").await.0, StatusCode::BAD_REQUEST);
         assert_eq!(search_for("/api/search?q=clip&min_size=10&max_size=5").await.0, StatusCode::BAD_REQUEST);
 

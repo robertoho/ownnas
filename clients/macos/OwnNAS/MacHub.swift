@@ -16,6 +16,9 @@ final class MacHub: ObservableObject {
     /// Servers whose Finder location macOS keeps off until the person allows it in System Settings.
     @Published private(set) var needsAllowing: Set<String> = []
 
+    /// The one hub: the menu shows it, and links from the web app come to it.
+    static let shared = MacHub()
+
     let store = ServerStore()
     private var watches: [String: Task<Void, Never>] = [:]
     private var signInWindow: NSWindow?
@@ -161,6 +164,60 @@ final class MacHub: ObservableObject {
                 else if let error { self.status[id] = "Could not open in Finder: \(error.localizedDescription)" }
             }
         }
+    }
+
+    // MARK: Links from the web app
+
+    /// Shows the folder or file a web page's link is about in Finder (see `LocalLink`).
+    func open(_ url: URL) {
+        guard let link = LocalLink(url) else { return }
+        Task {
+            guard let server = await server(for: link) else {
+                tell("OwnNAS on this Mac is not signed in to that server", "Add it from the OwnNAS menu in the menu bar, then try again.")
+                return
+            }
+            guard let domain = domain(server.id), let manager = NSFileProviderManager(for: domain) else { return }
+            do {
+                let top = try await manager.getUserVisibleURL(for: .rootContainer)
+                let scoped = top.startAccessingSecurityScopedResource()
+                defer { if scoped { top.stopAccessingSecurityScopedResource() } }
+                let place = await Task.detached(priority: .userInitiated) { link.locate(under: top) }.value
+                // A folder opens in a Finder window. A file, or a folder macOS treats as a file
+                // (an app, say), is only selected there: never opened.
+                if place.isFolder && !NSWorkspace.shared.isFilePackage(atPath: place.url.path) {
+                    NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: place.url.path)
+                } else {
+                    NSWorkspace.shared.activateFileViewerSelecting([place.url])
+                }
+                if !place.complete {
+                    tell("“\(link.parts.last ?? "")” is not in Finder", "Finder shows the nearest folder that is. Check that the server can be reached, and that the account signed in here can see it (\(server.username)).")
+                }
+            } catch {
+                tell("Could not open \(server.name) in Finder", needsAllowing.contains(server.id) ? "Finder shows OwnNAS once you allow it in System Settings (from the OwnNAS menu)." : error.localizedDescription)
+            }
+        }
+    }
+
+    /// The server a link is about. Servers signed in to before they had ids are asked for theirs,
+    /// which is then kept.
+    private func server(for link: LocalLink) async -> SavedServer? {
+        if let found = link.server(among: servers) { return found }
+        for saved in servers where saved.serverId == nil {
+            guard let token = store.token(saved.id), let connection = Server.made(address: saved.address, token: token, caPem: saved.caPem, pinned: saved.pinned, headers: saved.headers) else { continue }
+            let id = await Task.detached { try? connection.account().serverId }.value
+            guard let id, let index = servers.firstIndex(where: { $0.id == saved.id }) else { continue }
+            servers[index].serverId = id
+            store.save(servers)
+        }
+        return link.server(among: servers)
+    }
+
+    private func tell(_ title: String, _ detail: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = detail
+        NSApp.activate()
+        alert.runModal()
     }
 
     /// Checks again whether macOS lets the Finder locations sync (the person may have just

@@ -418,20 +418,22 @@ pub struct ContentHit {
     pub snippet: Option<String>,
 }
 
-/// Files under `rel` whose words have `query` in them.
-pub fn search(conn: &Connection, rel: &str, query: &str, limit: usize) -> Result<Vec<ContentHit>, String> {
+/// Files under `rel`, of these formats, whose words have `query` in them.
+pub fn search(conn: &Connection, rel: &str, query: &str, formats: &crate::search_terms::Formats, limit: usize) -> Result<Vec<ContentHit>, String> {
     let lower = query.trim().to_lowercase();
     if lower.chars().count() < 2 {
         return Ok(Vec::new());
     }
     let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
     let mut stmt = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT c.path, c.body FROM content_fts x JOIN content_text c ON c.rowid = x.rowid
              WHERE (x.lower GLOB ?1 OR x.compact GLOB ?2)
                AND (?3 = '' OR (c.path >= ?3 || '/' AND c.path < ?3 || '0'))
+               AND {}
              LIMIT ?4",
-        )
+            formats.sql("lower(c.path)")
+        ))
         .map_err(|err| err.to_string())?;
     let rows = stmt
         .query_map(params![glob(&lower), glob(&compact), rel, limit as i64], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
@@ -488,7 +490,7 @@ mod tests {
         add(&conn, "Work/report.docx", "file", "Quarterly Résumé of the Ñandú project");
         add(&conn, "Home/scan.pdf", "pdf", "I n v o i c e  number 42");
         add(&conn, "Home/notes.txt", "text", "buy 50% more [eggs]*");
-        let paths = |rel: &str, q: &str| search(&conn, rel, q, 10).unwrap().into_iter().map(|hit| hit.path).collect::<Vec<_>>();
+        let paths = |rel: &str, q: &str| search(&conn, rel, q, &crate::search_terms::Formats::default(), 10).unwrap().into_iter().map(|hit| hit.path).collect::<Vec<_>>();
         assert_eq!(paths("", "résumé"), ["Work/report.docx"]);
         assert_eq!(paths("", "ÑANDÚ"), ["Work/report.docx"], "any case, accents included");
         assert_eq!(paths("", "terly"), ["Work/report.docx"], "inside a word");
@@ -496,7 +498,7 @@ mod tests {
         assert_eq!(paths("", "[eggs]*"), ["Home/notes.txt"], "GLOB characters taken literally");
         assert_eq!(paths("", "50%"), ["Home/notes.txt"]);
         assert!(paths("Work", "invoice").is_empty(), "only under the folder");
-        assert_eq!(search(&conn, "", "ñandú", 10).unwrap()[0].snippet.as_deref().map(|s| s.contains("Ñandú")), Some(true));
+        assert_eq!(search(&conn, "", "ñandú", &crate::search_terms::Formats::default(), 10).unwrap()[0].snippet.as_deref().map(|s| s.contains("Ñandú")), Some(true));
     }
 
     #[test]
@@ -542,9 +544,9 @@ mod tests {
         add(&conn, "Elsewhere/y.txt", "text", "gone too");
         let root = std::env::temp_dir();
         forget_gone(&conn, &root, Some("Gone")).unwrap();
-        assert_eq!(search(&conn, "", "gone", 10).unwrap().len(), 1);
+        assert_eq!(search(&conn, "", "gone", &crate::search_terms::Formats::default(), 10).unwrap().len(), 1);
         forget_gone(&conn, &root, None).unwrap();
-        assert!(search(&conn, "", "gone", 10).unwrap().is_empty());
+        assert!(search(&conn, "", "gone", &crate::search_terms::Formats::default(), 10).unwrap().is_empty());
         assert_eq!(waiting(Some("Work/a.txt")), ["Work/a.txt"], "files still there keep theirs");
     }
 
@@ -553,9 +555,11 @@ mod tests {
         let conn = conn();
         add(&conn, "a/doc.txt", "text", "hello world");
         crate::db::rewrite_path_meta(&conn, "a", "b").unwrap();
-        assert_eq!(search(&conn, "", "hello", 10).unwrap()[0].path, "b/doc.txt");
+        let only = |ext: &str| search(&conn, "", "hello", &crate::search_terms::Formats::read(ext).unwrap(), 10).unwrap().len();
+        assert_eq!((only("txt"), only("pdf")), (1, 0));
+        assert_eq!(search(&conn, "", "hello", &crate::search_terms::Formats::default(), 10).unwrap()[0].path, "b/doc.txt");
         crate::db::delete_path_meta(&conn, "b").unwrap();
-        assert!(search(&conn, "", "hello", 10).unwrap().is_empty());
+        assert!(search(&conn, "", "hello", &crate::search_terms::Formats::default(), 10).unwrap().is_empty());
         assert!(!has_any(&conn), "the full-text rows go with it");
     }
 

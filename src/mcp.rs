@@ -6,7 +6,7 @@
 
 use crate::agent_keys::{self, AgentKey, Allowed};
 use crate::http::AppState;
-use crate::search_terms::SizeRange;
+use crate::search_terms::{Formats, Narrow, SizeRange};
 use crate::{db, documents, files, mcp_files, mcp_organise, mcp_photos, thumbs, versions};
 use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode};
@@ -476,11 +476,12 @@ fn reading_tools() -> Vec<Value> {
         {
             "name": "search",
             "title": "Search files",
-            "description": "Finds files by name, by the words inside them, and by tag. Start the query with tag: to look only at tags. To find files by size, give min_size and/or max_size, or put size:>100MB, size:<2GB or size:10MB..1GB in the query (1 KB = 1024 bytes): folders are then left out and the largest files come first. A size range alone, with no words, lists every file within it.",
+            "description": "Finds files by name, by the words inside them, and by tag. Start the query with tag: to look only at tags. To find files by size, give min_size and/or max_size, or put size:>100MB, size:<2GB or size:10MB..1GB in the query (1 KB = 1024 bytes): folders are then left out and the largest files come first. To find files of some formats, give extensions (such as [\"pdf\", \"docx\"]) or put ext:pdf or ext:jpg,png in the query: folders are left out. A size range or formats alone, with no words, lists every file that fits.",
             "inputSchema": { "type": "object", "properties": {
-                "query": { "type": "string", "description": "What to look for. May hold size: terms." },
+                "query": { "type": "string", "description": "What to look for. May hold size: and ext: terms." },
                 "min_size": { "type": ["integer", "string"], "description": "Only files at least this big: bytes, or a size such as \"500MB\"." },
                 "max_size": { "type": ["integer", "string"], "description": "Only files at most this big: bytes, or a size such as \"2GB\"." },
+                "extensions": { "type": ["array", "string"], "items": { "type": "string" }, "description": "Only files with one of these extensions, such as [\"pdf\"] or \"jpg,png\"." },
                 "path": path("Only search this folder. Leave out to search everything this key can use."),
                 "offset": { "type": "integer", "minimum": 0, "description": "How many results to skip." },
                 "limit": { "type": "integer", "minimum": 1, "maximum": SEARCH_MOST, "description": "How many results to return." },
@@ -624,12 +625,12 @@ async fn call_tool(state: &Arc<AppState>, key: &AgentKey, params: &Value) -> Res
     let refusal = scope_refusal(key, &name).or_else(|| (!key.may_use(&name)).then_some("This key was not given that tool. The user can change that in OwnNAS, Settings → Agents."));
     let outcome = if let Some(why) = refusal { failed(why) } else { match name.as_str() {
         "list_folder" => list_folder(state, key, &path, number("offset").unwrap_or(0), number("limit").unwrap_or(LIST_DEFAULT)).await,
-        "search" => match (size_arg(&args, "min_size"), size_arg(&args, "max_size")) {
-            (Ok(min), Ok(max)) => {
-                let size = SizeRange::new(min, max);
-                search(state, key, &path, &query, size, number("offset").unwrap_or(0), number("limit").unwrap_or(SEARCH_DEFAULT)).await
+        "search" => match (size_arg(&args, "min_size"), size_arg(&args, "max_size"), formats_arg(&args, "extensions")) {
+            (Ok(min), Ok(max), Ok(formats)) => {
+                let narrow = Narrow { size: SizeRange::new(min, max), formats };
+                search(state, key, &path, &query, narrow, number("offset").unwrap_or(0), number("limit").unwrap_or(SEARCH_DEFAULT)).await
             }
-            (Err(stop), _) | (_, Err(stop)) => Err(stop),
+            (Err(stop), _, _) | (_, Err(stop), _) | (_, _, Err(stop)) => Err(stop),
         },
         "read_text" => read_text(state, key, &path, number("offset").unwrap_or(0), number("limit").unwrap_or(READ_DEFAULT)).await,
         "get_info" => get_info(state, key, &path).await,
@@ -815,8 +816,22 @@ fn size_arg(args: &Args, name: &str) -> Result<Option<u64>, Stop> {
     }
 }
 
-async fn search(state: &Arc<AppState>, key: &AgentKey, path: &str, query: &str, size: SizeRange, offset: u64, limit: u64) -> Result<Vec<Value>, Stop> {
-    if query.trim().is_empty() && !size.is_set() {
+/// File formats given as a list of extensions, or written like "jpg,png".
+fn formats_arg(args: &Args, name: &str) -> Result<Formats, Stop> {
+    let text = match args.raw().get(name) {
+        None | Some(Value::Null) => return Ok(Formats::default()),
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(list)) if list.iter().all(Value::is_string) => list.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(","),
+        Some(_) => return failed(&format!("{name} must be a list of extensions, such as [\"pdf\", \"docx\"].")),
+    };
+    if text.trim().is_empty() {
+        return Ok(Formats::default());
+    }
+    Formats::read(&text).or_else(|err| failed(&err))
+}
+
+async fn search(state: &Arc<AppState>, key: &AgentKey, path: &str, query: &str, narrow: Narrow, offset: u64, limit: u64) -> Result<Vec<Value>, Stop> {
+    if query.trim().is_empty() && !narrow.is_set() {
         return failed("Give something to search for.");
     }
     let limit = limit.clamp(1, SEARCH_MOST) as usize;
@@ -825,15 +840,15 @@ async fn search(state: &Arc<AppState>, key: &AgentKey, path: &str, query: &str, 
     } else {
         vec![allowed(state, key, path).await?.rel]
     };
-    // A size: term that cannot be read is said once, not taken for a missing folder.
+    // A size: or ext: term that cannot be read is said once, not taken for a missing folder.
     let sized = match crate::search_terms::parse(query) {
-        Ok(terms) if terms.size.and(size).is_empty() => return failed("No file can be that size: the smallest size is above the largest."),
-        Ok(terms) => terms.size.and(size).is_set(),
+        Ok(terms) if terms.narrow.size.and(narrow.size).is_empty() => return failed("No file can be that size: the smallest size is above the largest."),
+        Ok(terms) => terms.narrow.size.and(narrow.size).is_set(),
         Err(err) => return failed(&err),
     };
     let mut found = Vec::new();
     for place in places {
-        match crate::http::search_hits(state, place, query.to_string(), size).await {
+        match crate::http::search_hits(state, place, query.to_string(), narrow.clone()).await {
             Ok(hits) => found.extend(hits),
             // A folder of the key's that has gone missing should not spoil the others.
             Err(_) if path.is_empty() => continue,

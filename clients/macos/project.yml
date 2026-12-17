@@ -69,6 +69,11 @@ targets:
         LSUIElement: true
         LSMinimumSystemVersion: $(MACOSX_DEPLOYMENT_TARGET)
         NSHumanReadableCopyright: OwnNAS
+        # Links from the web app ("Open folder in Finder"), see LocalLink.swift.
+        CFBundleURLTypes:
+          - CFBundleURLName: app.ownnas.open
+            CFBundleTypeRole: Viewer
+            CFBundleURLSchemes: [ownnas]
         OwnNASAppGroup: $(OWNNAS_APP_GROUP)
     settings:
       base:

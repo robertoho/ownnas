@@ -35,6 +35,12 @@ from the server, with what Finder has inside it; **Refresh in Finder** in the me
 for every folder of that server. What the app hears from the change feed and tells Finder is
 logged: `log stream --predicate 'subsystem == "app.ownnas.mac" OR subsystem == "app.ownnas.files"'`.
 
+**Open folder in Finder** and **Show in Finder** in the web app's right-click menu open an
+`ownnas://open?server=…&address=…&user=…&path=…` link, which this app takes (`LocalLink.swift`).
+It finds the server by its installation id, so the page and the app may use different addresses.
+Any website can make such a link, so it only shows places in Finder, inside servers signed in to
+here, and never opens a file.
+
 **About OwnNAS** in the menu shows the app's version and build, and the address and version of
 each server it is signed in to (asked for each time the window opens). **Copy Details** puts it
 all on the clipboard, for a bug report.

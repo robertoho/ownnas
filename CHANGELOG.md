@@ -2,6 +2,12 @@
 
 What changed in each version of the OwnNAS server. The apps say what is new in their own stores.
 
+## Unreleased
+
+New:
+- Search by file format. The Format button next to Search has quick picks (Photos, Videos, PDF, Documents, Spreadsheets and more), the formats in the folder you are in, and a box for any extension. It can also be typed: `ext:pdf`, or `ext:jpg,png` for either. It goes with words, tags, and sizes, or works alone. Agents get it as `extensions` in the `search` tool.
+- On a Mac with the OwnNAS app, right-click a folder in the web app and choose Open folder in Finder to open the same folder on the Mac. For a file, Show in Finder selects it there without opening it. The app must be signed in to the same server, at any address. The browser asks before it opens the app. To hide these entries in a browser, use Settings → Appearance.
+
 ## 0.9.34
 
 New:

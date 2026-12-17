@@ -1724,31 +1724,34 @@ pub fn tags_for_paths(
     Ok(map)
 }
 
-/// Paths whose tags match `query` (substring, case-insensitive), optionally under a folder.
+/// Paths whose tags match `query` (substring, case-insensitive), optionally under a folder and
+/// of these formats.
 pub fn search_tags(
     conn: &Connection,
     query: &str,
     under: &str,
     exact: bool,
+    formats: &crate::search_terms::Formats,
 ) -> Result<Vec<(String, String)>, String> {
     let needle = query.trim();
     if needle.is_empty() {
         return Ok(Vec::new());
     }
+    let only = formats.sql("lower(path)");
     let mut stmt = if exact {
-        conn.prepare(
+        conn.prepare(&format!(
             "SELECT path, tag FROM file_tags
-             WHERE tag = ?1 COLLATE NOCASE
+             WHERE tag = ?1 COLLATE NOCASE AND {only}
              ORDER BY path COLLATE NOCASE
              LIMIT 200",
-        )
+        ))
     } else {
-        conn.prepare(
+        conn.prepare(&format!(
             "SELECT path, tag FROM file_tags
-             WHERE tag LIKE '%' || ?1 || '%' ESCAPE '\\' COLLATE NOCASE
+             WHERE tag LIKE '%' || ?1 || '%' ESCAPE '\\' COLLATE NOCASE AND {only}
              ORDER BY path COLLATE NOCASE
              LIMIT 200",
-        )
+        ))
     }
     .map_err(|_| "Could not search tags".to_string())?;
     let pattern = if exact {
