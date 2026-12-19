@@ -2,6 +2,13 @@
 
 What changed in each version of the OwnNAS server. The apps say what is new in their own stores.
 
+## Unreleased
+
+Fixed:
+- Joining PDFs: bookmarks and links that go to a named place in a file (a named destination) now work for every file joined. Before, only the first file's names were kept, so the others' bookmarks went nowhere, or to a place of the same name in another file. They now go straight to their page.
+- The CSV editor in the web app now writes cells you did not edit exactly as they were: a value quoted without needing it (`"1"`) keeps its quotes. Only edited cells are written again.
+- "Reject all changes" in the Word editor now joins the two paragraphs again when the change was an inserted paragraph break, keeping the first paragraph's settings, as Word does. "Accept all changes" does the same for a deleted paragraph break. Before, only the change mark was removed and the paragraphs stayed apart.
+
 ## 0.9.36
 
 Fixed:

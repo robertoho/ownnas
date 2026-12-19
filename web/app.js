@@ -4321,13 +4321,23 @@ function parseCsv(text, sep) {
 }
 
 /** The rows of a CSV text as written: each as wide as it is in the file. */
-function readCsvRows(text, sep) {
+function readCsvRows(text, sep, raws = null) {
   const rows = [];
   let row = [];
   let cell = "";
   let i = 0;
   let inQuotes = false;
   const input = String(text || "").replace(/^\uFEFF/, "");
+  // Each cell's text as the file has it (quotes included), in `raws` when asked for.
+  let rawRow = [];
+  let start = 0;
+  const endCell = (lineEnd) => {
+    if (!raws) return;
+    let raw = input.slice(start, i);
+    if (lineEnd && raw.endsWith("\r")) raw = raw.slice(0, -1);
+    rawRow.push(raw);
+    start = i + 1;
+  };
   while (i < input.length) {
     const ch = input[i];
     if (inQuotes) {
@@ -4352,6 +4362,7 @@ function readCsvRows(text, sep) {
     }
     if (ch === sep) {
       row.push(cell);
+      endCell(false);
       cell = "";
       i += 1;
       continue;
@@ -4359,6 +4370,9 @@ function readCsvRows(text, sep) {
     if (ch === "\n") {
       row.push(cell);
       rows.push(row);
+      endCell(true);
+      if (raws) raws.push(rawRow);
+      rawRow = [];
       row = [];
       cell = "";
       i += 1;
@@ -4374,6 +4388,8 @@ function readCsvRows(text, sep) {
   if (cell.length || row.length) {
     row.push(cell);
     rows.push(row);
+    endCell(true);
+    if (raws) raws.push(rawRow);
   }
   return rows;
 }
@@ -4382,7 +4398,9 @@ function readCsvRows(text, sep) {
  *  how wide each row is (the editor shows every row as wide as the widest). */
 function csvShape(text, sep) {
   const input = String(text || "");
-  const widths = readCsvRows(input, sep).map((row) => row.length);
+  const raws = [];
+  const values = readCsvRows(input, sep, raws);
+  const widths = values.map((row) => row.length);
   const firstBreak = input.indexOf("\n");
   return {
     bom: input.startsWith("\uFEFF") ? "\uFEFF" : "",
@@ -4390,6 +4408,9 @@ function csvShape(text, sep) {
     finalBreak: /\n$/.test(input),
     widths,
     width: Math.max(1, ...widths),
+    // Each cell as it was read and as it was written, so cells left alone are written the same.
+    values,
+    raws,
   };
 }
 
@@ -4405,8 +4426,11 @@ function serializeCsv(rows, sep, shape) {
       while (end > shape.widths[index] && String(row[end - 1] ?? "") === "") end -= 1;
       cells = row.slice(0, end);
     }
-    return cells.map((value) => {
+    return cells.map((value, column) => {
       const cell = String(value ?? "");
+      if (shape && shape.values[index]?.[column] === cell && shape.raws[index]?.[column] !== undefined) {
+        return shape.raws[index][column];
+      }
       if (/["\r\n]/.test(cell) || cell.includes(sep)) {
         return `"${cell.replace(/"/g, '""')}"`;
       }

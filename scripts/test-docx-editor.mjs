@@ -268,7 +268,7 @@ try {
   {
     const tracked = {
       ...packageParts,
-      'word/document.xml': strToU8(`<w:document xmlns:w="${W}" xmlns:r="${R}"><w:body><w:p><w:pPr><w:jc w:val="center"/><w:rPr><w:sz w:val="40"/><w:rPrChange w:id="9" w:author="A"><w:rPr/></w:rPrChange></w:rPr><w:pPrChange w:id="1" w:author="A"><w:pPr><w:jc w:val="left"/></w:pPr></w:pPrChange></w:pPr><w:r><w:rPr><w:b/><w:rPrChange w:id="2" w:author="A"><w:rPr><w:i/></w:rPr></w:rPrChange></w:rPr><w:t>Styled</w:t></w:r></w:p><w:sectPr><w:headerReference w:type="default" r:id="rId2"/><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>`),
+      'word/document.xml': strToU8(`<w:document xmlns:w="${W}" xmlns:r="${R}"><w:body><w:p><w:pPr><w:jc w:val="center"/><w:rPr><w:sz w:val="40"/><w:rPrChange w:id="9" w:author="A"><w:rPr/></w:rPrChange></w:rPr><w:pPrChange w:id="1" w:author="A"><w:pPr><w:jc w:val="left"/></w:pPr></w:pPrChange></w:pPr><w:r><w:rPr><w:b/><w:rPrChange w:id="2" w:author="A"><w:rPr><w:i/></w:rPr></w:rPrChange></w:rPr><w:t>Styled</w:t></w:r></w:p><w:p><w:pPr><w:jc w:val="both"/><w:rPr><w:ins w:id="6" w:author="A"/></w:rPr></w:pPr><w:r><w:t xml:space="preserve">Split </w:t></w:r></w:p><w:p><w:pPr><w:jc w:val="right"/></w:pPr><w:r><w:t>here</w:t></w:r></w:p><w:p><w:pPr><w:rPr><w:del w:id="7" w:author="A"/></w:rPr></w:pPr><w:r><w:t xml:space="preserve">Joined </w:t></w:r></w:p><w:p><w:r><w:t>later</w:t></w:r></w:p><w:sectPr><w:headerReference w:type="default" r:id="rId2"/><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>`),
       'word/_rels/document.xml.rels': strToU8(`<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${R}/styles" Target="styles.xml"/><Relationship Id="rId2" Type="${R}/header" Target="header1.xml"/><Relationship Id="rId3" Type="${R}/footnotes" Target="footnotes.xml"/></Relationships>`),
       'word/header1.xml': strToU8(`<w:hdr xmlns:w="${W}"><w:p><w:ins w:id="3" w:author="A"><w:r><w:t>new head</w:t></w:r></w:ins><w:del w:id="4" w:author="A"><w:r><w:delText>old head</w:delText></w:r></w:del></w:p></w:hdr>`),
       'word/footnotes.xml': strToU8(`<w:footnotes xmlns:w="${W}"><w:footnote w:id="1"><w:p><w:r><w:t>Note</w:t></w:r><w:ins w:id="5" w:author="A"><w:r><w:t> added</w:t></w:r></w:ins></w:p></w:footnote></w:footnotes>`),
@@ -283,6 +283,10 @@ try {
     assert.match(made.xml, /<w:rPr><w:i\/><\/w:rPr><w:t>Styled<\/w:t>/, 'the old run format is back');
     assert.doesNotMatch(made.xml, /Change|center|<w:b\/>/);
     assert.match(made.xml, /<w:headerReference w:type="default" r:id="rId2"\/>/);
+    assert.match(made.xml, /<w:p><w:pPr><w:jc w:val="both"\/><w:rPr\/><\/w:pPr><w:r><w:t xml:space="preserve">Split <\/w:t><\/w:r><w:r><w:t>here<\/w:t><\/w:r><\/w:p>/, 'an inserted paragraph break, rejected, joins the paragraphs with the first one\'s settings');
+    assert.doesNotMatch(made.xml, /right/);
+    assert.match(made.xml, />Joined <\/w:t><\/w:r><\/w:p><w:p><w:r><w:t>later/, 'a deleted break, rejected, stays');
+    assert.deepEqual((await paragraphs()).slice(1), ['Split here', 'Joined ', 'later'], 'the page shows it');
     assert.match(made.text('word/header1.xml'), /<w:t xml:space="preserve">old head<\/w:t>/); assert.doesNotMatch(made.text('word/header1.xml'), /new head|w:ins|w:del/);
     assert.doesNotMatch(made.text('word/footnotes.xml'), /added|w:ins/); assert.match(made.text('word/footnotes.xml'), /Note/);
     assert.equal(await js('ed.dirty'), true);
@@ -298,6 +302,8 @@ try {
     assert.doesNotMatch(made.xml, /Change/);
     assert.match(made.text('word/header1.xml'), /new head/); assert.doesNotMatch(made.text('word/header1.xml'), /old head|w:ins/);
     assert.match(made.text('word/footnotes.xml'), /added/);
+    assert.match(made.xml, />Split <\/w:t><\/w:r><\/w:p><w:p><w:pPr><w:jc w:val="right"\/>/, 'an inserted break, accepted, stays');
+    assert.match(made.xml, /<w:r><w:t xml:space="preserve">Joined <\/w:t><\/w:r><w:r><w:t>later<\/w:t><\/w:r><\/w:p>/, 'a deleted break, accepted, joins the paragraphs');
     await js('window.fixture=window.mainFixture');
   }
 

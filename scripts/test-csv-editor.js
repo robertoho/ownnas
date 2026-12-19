@@ -53,6 +53,11 @@ rows = rows.map(row => row.concat(['']));
 rows[0][2] = 'c';
 assert.equal(serializeCsv(rows, ed.sep, ed.shape), 'a;b;c\r\n1;2;\r\n');
 assert.equal(serializeCsv([['x', '']], ','), 'x,', 'without a shape, as before');
+// Cells quoted without needing it keep their quotes; only an edited cell is written again.
+({ ed, rows, saved } = open('quoted.csv', '"id","name"\r\n"1","Ann"\r\n2,"B ""Bo"" C"\r\n'));
+assert.equal(saved, '"id","name"\r\n"1","Ann"\r\n2,"B ""Bo"" C"\r\n');
+rows[1][1] = 'Anna';
+assert.equal(serializeCsv(rows, ed.sep, ed.shape), '"id","name"\r\n"1",Anna\r\n2,"B ""Bo"" C"\r\n');
 assert.ok(csvShape, 'csvShape is defined');
 
 console.log('CSV editor tests passed.');

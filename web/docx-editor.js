@@ -1379,6 +1379,31 @@ export function mountDocxEditor(container, bytes, { readonly = false, onChange =
       }
     }
     const keep = accept ? ['ins', 'moveTo'] : ['del', 'moveFrom'], drop = accept ? ['del', 'moveFrom'] : ['ins', 'moveTo'];
+    // A paragraph break that goes (inserted and rejected, or deleted and accepted) joins its
+    // paragraph with the next one, which keeps the first paragraph's settings, as Word does.
+    const goingMark = p => {
+      const markFormat = kid(kid(p, 'pPr'), 'rPr');
+      return markFormat ? [...markFormat.children].filter(n => n.namespaceURI === W && drop.includes(n.localName)) : [];
+    };
+    for (const p of [...root.getElementsByTagNameNS(W, 'p')]) {
+      let marks = goingMark(p);
+      while (p.parentNode && marks.length) {
+        marks.forEach(mark => mark.remove());
+        const next = p.nextElementSibling;
+        if (!next || next.namespaceURI !== W || next.localName !== 'p') break;
+        marks = goingMark(next);
+        // The next paragraph's mark ends the joined one: a section break it holds stays.
+        const section = kid(kid(next, 'pPr'), 'sectPr');
+        if (section) {
+          let pPr = kid(p, 'pPr');
+          if (!pPr) { pPr = p.ownerDocument.createElementNS(W, 'w:pPr'); p.prepend(pPr); }
+          kid(pPr, 'sectPr')?.remove();
+          pPr.insertBefore(section, kid(pPr, 'pPrChange') ?? null);
+        }
+        for (const n of [...next.childNodes]) if (!(n.namespaceURI === W && n.localName === 'pPr')) p.append(n);
+        next.remove();
+      }
+    }
     for (const name of contentChanges) {
       for (const node of [...root.getElementsByTagNameNS(W, name)]) {
         const isMark = node.parentElement?.localName === 'rPr'; // a paragraph mark's own change

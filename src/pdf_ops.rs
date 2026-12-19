@@ -373,6 +373,94 @@ fn merge_label(items: &[files::Resolved]) -> String {
     format!("{}-pdfs", items.len())
 }
 
+/// A document's named destinations (from the catalog's Dests and its Names tree), each as the
+/// explicit destination it stands for (`[page /Fit]` and the like).
+fn named_destinations(doc: &Document) -> std::collections::HashMap<Vec<u8>, Object> {
+    let deref = |object: &Object| -> Object { object.as_reference().ok().and_then(|id| doc.get_object(id).ok()).cloned().unwrap_or_else(|| object.clone()) };
+    // A destination may be the array itself, or a dictionary holding it as D.
+    let explicit = |object: &Object| -> Option<Object> {
+        let object = deref(object);
+        let object = match object.as_dict() {
+            Ok(dict) => deref(dict.get(b"D").ok()?),
+            Err(_) => object,
+        };
+        object.as_array().is_ok().then_some(object)
+    };
+    let mut found = std::collections::HashMap::new();
+    let Ok(catalog) = doc.catalog() else { return found };
+    if let Ok(dests) = catalog.get(b"Dests").map(deref) {
+        if let Ok(dests) = dests.as_dict() {
+            for (name, dest) in dests.iter() {
+                if let Some(dest) = explicit(dest) {
+                    found.insert(name.clone(), dest);
+                }
+            }
+        }
+    }
+    let tree = catalog.get(b"Names").ok().map(deref).and_then(|names| names.as_dict().ok().and_then(|names| names.get(b"Dests").ok()).map(deref));
+    let mut nodes: Vec<Object> = tree.into_iter().collect();
+    let mut seen = 0;
+    while let Some(node) = nodes.pop() {
+        seen += 1;
+        if seen > 100_000 {
+            break;
+        }
+        let Ok(node) = node.as_dict() else { continue };
+        if let Ok(kids) = node.get(b"Kids").map(deref) {
+            nodes.extend(kids.as_array().map(|kids| kids.iter().map(deref).collect::<Vec<_>>()).unwrap_or_default());
+        }
+        if let Ok(names) = node.get(b"Names").map(deref) {
+            for pair in names.as_array().map(Vec::as_slice).unwrap_or_default().chunks(2) {
+                let [name, dest] = pair else { continue };
+                if let (Ok(name), Some(dest)) = (deref(name).as_str().map(<[u8]>::to_vec), explicit(dest)) {
+                    found.entry(name).or_insert(dest);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Every link, bookmark and GoTo action that names a destination made to go to it directly.
+fn resolve_named_destinations(doc: &mut Document) {
+    let named = named_destinations(doc);
+    if named.is_empty() {
+        return;
+    }
+    let resolve = |object: &mut Object| {
+        let name = match object {
+            Object::Name(name) => name.clone(),
+            Object::String(name, _) => name.clone(),
+            _ => return,
+        };
+        if let Some(dest) = named.get(&name) {
+            *object = dest.clone();
+        }
+    };
+    let fix = |dict: &mut lopdf::Dictionary| {
+        if let Ok(dest) = dict.get_mut(b"Dest") {
+            resolve(dest);
+        }
+        if dict.get(b"S").and_then(Object::as_name).is_ok_and(|kind| kind == b"GoTo") {
+            if let Ok(dest) = dict.get_mut(b"D") {
+                resolve(dest);
+            }
+        }
+    };
+    for object in doc.objects.values_mut() {
+        let dict = match object {
+            Object::Dictionary(dict) => dict,
+            Object::Stream(stream) => &mut stream.dict,
+            _ => continue,
+        };
+        fix(dict);
+        // An action written inside a link or bookmark rather than as an object of its own.
+        if let Ok(Object::Dictionary(action)) = dict.get_mut(b"A") {
+            fix(action);
+        }
+    }
+}
+
 fn merge_documents(documents: Vec<Document>) -> Result<Document, FileError> {
     let mut max_id = 1u32;
     let mut documents_pages: BTreeMap<ObjectId, Object> = BTreeMap::new();
@@ -385,6 +473,9 @@ fn merge_documents(documents: Vec<Document>) -> Result<Document, FileError> {
         // This also numbers the pages in page order, so the page map below is in that order.
         doc.renumber_objects_with(max_id);
         max_id = doc.max_id + 1;
+        // Only one file's catalog is kept, and names can clash between files: links and
+        // bookmarks that go to a named place go straight to its page instead.
+        resolve_named_destinations(&mut doc);
         let outlines = doc.catalog().ok().and_then(|catalog| catalog.get(b"Outlines").ok()).and_then(|outlines| outlines.as_reference().ok());
         if let Some(root) = outlines.and_then(|id| doc.get_dictionary(id).ok()) {
             let item = |key: &[u8]| root.get(key).and_then(Object::as_reference).ok();
@@ -680,5 +771,69 @@ mod tests {
         let mut merged = merged;
         merged.save_to(&mut bytes).unwrap();
         assert_eq!(page_texts(&Document::load_mem(&bytes).unwrap()).len(), 5, "it saves and loads again");
+    }
+
+    /// The page (from 1) a bookmark goes to, through a named destination if it uses one.
+    fn bookmark_page(doc: &Document, item: &lopdf::Dictionary) -> Option<usize> {
+        let deref = |object: &Object| -> Object { object.as_reference().ok().and_then(|id| doc.get_object(id).ok()).cloned().unwrap_or_else(|| object.clone()) };
+        let mut dest = item.get(b"Dest").ok().map(deref);
+        if dest.is_none() {
+            let action = deref(item.get(b"A").ok()?);
+            dest = action.as_dict().ok()?.get(b"D").ok().map(deref);
+        }
+        let mut dest = dest?;
+        let catalog = doc.catalog().ok()?;
+        match &dest {
+            Object::Name(name) => dest = deref(deref(catalog.get(b"Dests").ok()?).as_dict().ok()?.get(name).ok()?),
+            Object::String(name, _) => {
+                let tree = deref(deref(catalog.get(b"Names").ok()?).as_dict().ok()?.get(b"Dests").ok()?);
+                let names = deref(tree.as_dict().ok()?.get(b"Names").ok()?);
+                let names = names.as_array().ok()?;
+                let at = names.chunks(2).position(|pair| pair[0].as_str().ok() == Some(name.as_slice()))?;
+                dest = deref(&names[at * 2 + 1]);
+            }
+            _ => {}
+        }
+        if let Ok(dict) = dest.as_dict() {
+            dest = deref(dict.get(b"D").ok()?);
+        }
+        let page = dest.as_array().ok()?[0].as_reference().ok()?;
+        doc.get_pages().into_iter().find(|(_, id)| *id == page).map(|(number, _)| number as usize)
+    }
+
+    #[test]
+    fn merging_keeps_named_destinations_of_every_file() {
+        // Both files name their second page "chapter": one in the catalog's Dests, used by
+        // the bookmark's Dest; the other in the Names tree, used by a GoTo action.
+        let mut first = reordered_pdf(&["One", "Two", "Three"], "First chapter");
+        let mut second = reordered_pdf(&["Four", "Five"], "Second chapter");
+        for (doc, tree) in [(&mut first, false), (&mut second, true)] {
+            let page = doc.get_pages()[&2];
+            let catalog_id = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+            let outlines = doc.get_dictionary(catalog_id).unwrap().get(b"Outlines").unwrap().as_reference().unwrap();
+            let item = doc.get_dictionary(outlines).unwrap().get(b"First").unwrap().as_reference().unwrap();
+            let explicit = Object::Array(vec![page.into(), "Fit".into()]);
+            let item = doc.get_dictionary_mut(item).unwrap();
+            item.remove(b"Dest");
+            if tree {
+                item.set("A", dictionary! { "S" => "GoTo", "D" => Object::string_literal("chapter") });
+                let names = doc.add_object(dictionary! { "Names" => vec![Object::string_literal("chapter"), dictionary! { "D" => explicit }.into()] });
+                doc.get_dictionary_mut(catalog_id).unwrap().set("Names", dictionary! { "Dests" => names });
+            } else {
+                item.set("Dest", Object::Name(b"chapter".to_vec()));
+                doc.get_dictionary_mut(catalog_id).unwrap().set("Dests", dictionary! { "chapter" => explicit });
+            }
+        }
+        assert_eq!(bookmark_page(&first, first.get_dictionary(first.get_dictionary(first.catalog().unwrap().get(b"Outlines").unwrap().as_reference().unwrap()).unwrap().get(b"First").unwrap().as_reference().unwrap()).unwrap()), Some(2));
+        let merged = merge_documents(vec![first, second]).unwrap();
+        let outlines = merged.catalog().unwrap().get(b"Outlines").and_then(Object::as_reference).unwrap();
+        let mut item = merged.get_dictionary(outlines).unwrap().get(b"First").and_then(Object::as_reference).ok();
+        let mut pages = Vec::new();
+        while let Some(id) = item {
+            let dict = merged.get_dictionary(id).unwrap();
+            pages.push(bookmark_page(&merged, dict));
+            item = dict.get(b"Next").and_then(Object::as_reference).ok();
+        }
+        assert_eq!(pages, [Some(2), Some(5)]);
     }
 }
