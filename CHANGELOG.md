@@ -2,7 +2,7 @@
 
 What changed in each version of the OwnNAS server. The apps say what is new in their own stores.
 
-## Unreleased
+## 0.9.37
 
 Fixed:
 - Joining PDFs: bookmarks and links that go to a named place in a file (a named destination) now work for every file joined. Before, only the first file's names were kept, so the others' bookmarks went nowhere, or to a place of the same name in another file. They now go straight to their page.
