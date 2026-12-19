@@ -2,7 +2,7 @@
 
 What changed in each version of the OwnNAS server. The apps say what is new in their own stores.
 
-## Unreleased
+## 0.9.36
 
 Fixed:
 - Agents replacing text in an OpenDocument (.odt) file could change the file's markup instead of its words: replacing a word that is also a style or element name, such as "Standard" or "text", counted those too and could corrupt the file. Only the document's text is searched now.
