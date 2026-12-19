@@ -519,7 +519,7 @@ fn reading_tools() -> Vec<Value> {
         {
             "name": "read_table",
             "title": "Read a spreadsheet",
-            "description": "Returns the cells of a spreadsheet (xlsx, xls, ods, Numbers), a CSV or TSV file, or a data file (Parquet, Arrow, Avro, JSON Lines), as rows, one sheet at a time. Lists the sheets, with how many rows and columns each has.",
+            "description": "Returns the cells of a spreadsheet (xlsx, xls, ods), a CSV or TSV file, or a data file (Parquet, Arrow, Avro, JSON Lines), as rows, one sheet at a time. Lists the sheets, with how many rows and columns each has.",
             "inputSchema": { "type": "object", "required": ["path"], "properties": {
                 "path": path("The file."),
                 "sheet": { "type": "string", "description": "The sheet's name, or its number from 1. Leave out for the first." },
@@ -1072,6 +1072,9 @@ fn table_sheets(full: &Path, name: &str) -> Result<Vec<documents::Sheet>, Stop> 
         _ => None,
     };
     let Some(separator) = separator else {
+        if extension == "numbers" {
+            return failed("OwnNAS cannot read the cells of a Numbers file, only its preview picture (get_thumbnail). Export it from Numbers as Excel (xlsx) or CSV to read it here.");
+        }
         return documents::sheets(full).map_err(|_| Stop::Failed("That is not a spreadsheet or table OwnNAS can read. Try read_text.".to_string()));
     };
     let size = std::fs::metadata(full).map_err(|_| Stop::Refused)?.len();
@@ -1242,5 +1245,23 @@ mod tests {
         assert_eq!(text_part(&text[2..]), ("€😀".to_string(), 8), "starts inside a character");
         assert_eq!(text_part(b"a\xFFb"), ("a\u{FFFD}b".to_string(), 3), "not UTF-8 in the middle");
         assert_eq!(text_part(b""), (String::new(), 0));
+    }
+
+    #[test]
+    fn read_table_claims_only_what_it_reads() {
+        let tools = reading_tools();
+        let tool = tools.iter().find(|tool| tool["name"] == "read_table").unwrap();
+        let description = tool["description"].as_str().unwrap();
+        assert!(!description.contains("Numbers"), "{description}");
+        let dir = std::env::temp_dir().join(format!("ownnas-numbers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Budget.numbers");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        zip.start_file("preview.jpg", zip::write::SimpleFileOptions::default()).unwrap();
+        std::io::Write::write_all(&mut zip, b"jpeg").unwrap();
+        zip.finish().unwrap();
+        let Err(Stop::Failed(message)) = table_sheets(&path, "Budget.numbers") else { panic!("a Numbers file is refused") };
+        assert!(message.contains("Numbers") && message.contains("Excel"), "{message}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

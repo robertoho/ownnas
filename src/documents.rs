@@ -113,9 +113,11 @@ pub fn has_text(name: &str) -> bool {
     TEXT_FORMATS.contains(&extension.as_str())
 }
 
-pub const TEXT_FORMATS: [&str; 37] = [
+/// Not Pages, Numbers or Keynote: OwnNAS reads only the preview picture they keep inside, which
+/// has no words to search.
+pub const TEXT_FORMATS: [&str; 34] = [
     "docm", "dotx", "dotm", "ott", "ots", "otp", "xlsm", "xltx", "xltm", "xlam", "pptm", "potx", "potm",
-    "docx", "odt", "ods", "odp", "xlsx", "xls", "xlsb", "pptx", "ppsx", "doc", "ppt", "pps", "rtf", "pages", "numbers", "key", "epub", "mobi", "azw",
+    "docx", "odt", "ods", "odp", "xlsx", "xls", "xlsb", "pptx", "ppsx", "doc", "ppt", "pps", "rtf", "epub", "mobi", "azw",
     "azw3", "prc", "fb2", "eml", "msg",
 ];
 
@@ -1083,5 +1085,16 @@ mod tests {
         assert_eq!(excel_date(45488.0), "2024-07-15");
         assert_eq!(excel_date(45488.770833333336), "2024-07-15 18:30");
     }
-}
 
+    #[test]
+    fn searchable_formats_give_their_words() {
+        // Pages, Numbers and Keynote keep only a preview picture OwnNAS can read: not listed
+        // as searchable, since there are no words to find.
+        for name in ["Letter.pages", "Budget.numbers", "Talk.key"] {
+            let path = scratch(name);
+            zip_with(&path, &[("Index/Document.iwa", "x"), ("preview.jpg", "jpeg")]);
+            assert_eq!(has_text(name), plain_text(&path).is_some(), "{name}");
+        }
+        assert!(has_text("Report.docx") && has_text("Book.epub"));
+    }
+}

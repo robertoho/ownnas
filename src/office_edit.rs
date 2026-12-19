@@ -259,16 +259,98 @@ pub fn odt_replace(bytes: &[u8], find: &str, replace: &str, all: bool) -> Result
     }
     let mut times = 0;
     let changed = rewrite_part(bytes, "content.xml", |xml| {
-        let escaped = xml_text(find);
-        times = xml.matches(&escaped).count();
+        // Only the text between tags is searched, never element names, attributes or styles.
+        let stretches = xml_text_stretches(xml);
+        let texts: Vec<String> = stretches.iter().map(|&(from, to)| xml_unescape(&xml[from..to])).collect();
+        times = texts.iter().map(|text| text.matches(find).count()).sum();
         match times {
-            0 => Err("That passage is not in the document as one stretch of text: give a shorter one, without formatting changes inside".into()),
-            1 => Ok(xml.replacen(&escaped, &xml_text(replace), 1)),
-            n if !all => Err(format!("That passage is in the document {n} times: include more of the text around it, or replace them all")),
-            _ => Ok(xml.replace(&escaped, &xml_text(replace))),
+            0 => return Err("That passage is not in the document as one stretch of text: give a shorter one, without formatting changes inside".into()),
+            1 => {}
+            n if !all => return Err(format!("That passage is in the document {n} times: include more of the text around it, or replace them all")),
+            _ => {}
         }
+        let mut out = xml.to_string();
+        for (&(from, to), text) in stretches.iter().zip(&texts).rev() {
+            if text.contains(find) {
+                out.replace_range(from..to, &xml_text(&text.replace(find, replace)));
+            }
+        }
+        Ok(out)
     })?;
     Ok((changed, times))
+}
+
+/// Where the text between tags is in an XML document (start and end of each stretch), leaving
+/// out tags (with quoted attribute values, which may hold `>`), comments, CDATA, declarations
+/// and processing instructions.
+fn xml_text_stretches(xml: &str) -> Vec<(usize, usize)> {
+    let mut stretches = Vec::new();
+    let bytes = xml.as_bytes();
+    let (mut at, mut text_from) = (0, 0);
+    while at < bytes.len() {
+        if bytes[at] != b'<' {
+            at += 1;
+            continue;
+        }
+        if at > text_from {
+            stretches.push((text_from, at));
+        }
+        let rest = &xml[at..];
+        let end = if rest.starts_with("<!--") {
+            rest.find("-->").map(|end| end + 3)
+        } else if rest.starts_with("<![CDATA[") {
+            rest.find("]]>").map(|end| end + 3)
+        } else if rest.starts_with("<?") {
+            rest.find("?>").map(|end| end + 2)
+        } else {
+            let mut quote = None;
+            rest.bytes().enumerate().skip(1).find_map(|(index, byte)| {
+                match (quote, byte) {
+                    (Some(open), byte) if byte == open => quote = None,
+                    (Some(_), _) => {}
+                    (None, b'"' | b'\'') => quote = Some(byte),
+                    (None, b'>') => return Some(index + 1),
+                    _ => {}
+                }
+                None
+            })
+        };
+        at += end.unwrap_or(rest.len());
+        text_from = at;
+    }
+    if bytes.len() > text_from {
+        stretches.push((text_from, bytes.len()));
+    }
+    stretches
+}
+
+/// The namespace prefix of an XML part's root element, with its colon ("x:"), or "" when it
+/// has none. SpreadsheetML written by some programs names every element with a prefix
+/// (`<x:sheetData>`), so tags are looked for with the prefix the part itself uses.
+fn prefix_of(xml: &str) -> String {
+    let mut rest = xml;
+    while let Some(at) = rest.find('<') {
+        rest = &rest[at + 1..];
+        if rest.starts_with('?') || rest.starts_with('!') {
+            continue;
+        }
+        let name = rest.split(|c: char| c.is_whitespace() || c == '>' || c == '/').next().unwrap_or_default();
+        return name.rsplit_once(':').map(|(prefix, _)| format!("{prefix}:")).unwrap_or_default();
+    }
+    String::new()
+}
+
+/// The prefix a workbook gives the relationships namespace (for `r:id`), "r" if it declares none.
+fn relationships_prefix(workbook: &str) -> String {
+    workbook
+        .split("xmlns:")
+        .skip(1)
+        .find_map(|rest| {
+            let (name, value) = rest.split_once("=\"")?;
+            let value = value.split('"').next()?;
+            (value.ends_with("officeDocument/2006/relationships") || value.ends_with("officeDocument/relationships")).then(|| name.trim().to_string())
+        })
+        .unwrap_or_else(|| "r".to_string())
 }
 
 /// A column number (from 0) as letters: 0 is A, 26 is AA.
@@ -302,11 +384,13 @@ fn xlsx_sheets(archive: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>) -> Result<
         let at = tag.find(&format!(" {name}=\""))? + name.len() + 3;
         Some(tag[at..].split('"').next()?.to_string())
     };
+    let (sheet_tag, relationship_tag) = (format!("<{}sheet ", prefix_of(&workbook)), format!("<{}Relationship ", prefix_of(&rels)));
+    let id_attribute = format!("{}:id", relationships_prefix(&workbook));
     let mut sheets = Vec::new();
-    for tag in workbook.split("<sheet ").skip(1).map(|rest| rest.split('>').next().unwrap_or_default()) {
-        let (Some(name), Some(id)) = (attribute(&format!(" {tag}"), "name"), attribute(&format!(" {tag}"), "r:id")) else { continue };
+    for tag in workbook.split(&sheet_tag).skip(1).map(|rest| rest.split('>').next().unwrap_or_default()) {
+        let (Some(name), Some(id)) = (attribute(&format!(" {tag}"), "name"), attribute(&format!(" {tag}"), &id_attribute)) else { continue };
         let target = rels
-            .split("<Relationship ")
+            .split(&relationship_tag)
             .skip(1)
             .map(|rest| format!(" {}", rest.split('>').next().unwrap_or_default()))
             .find(|rel| attribute(rel, "Id").as_deref() == Some(&id))
@@ -327,8 +411,9 @@ pub fn xlsx_add_rows(bytes: &[u8], sheet: &str, rows: &[Vec<serde_json::Value>])
     let (_, part) = chosen.ok_or("There is no sheet by that name")?.clone();
     drop(archive);
     rewrite_part(bytes, &part, |xml| {
+        let p = prefix_of(xml);
         // The last row number used: rows are numbered in their r attribute.
-        let last = xml.match_indices("<row ").filter_map(|(at, _)| {
+        let last = xml.match_indices(&format!("<{p}row ")).filter_map(|(at, _)| {
             let tag = &xml[at..at + xml[at..].find('>')?];
             let start = tag.find(" r=\"")? + 4;
             tag[start..].split('"').next()?.parse::<usize>().ok()
@@ -336,33 +421,35 @@ pub fn xlsx_add_rows(bytes: &[u8], sheet: &str, rows: &[Vec<serde_json::Value>])
         let mut added = String::new();
         for (offset, row) in rows.iter().enumerate() {
             let number = last + offset + 1;
-            added.push_str(&format!("<row r=\"{number}\">"));
+            added.push_str(&format!("<{p}row r=\"{number}\">"));
             for (index, cell) in row.iter().enumerate() {
                 let reference = format!("{}{number}", column(index));
                 match cell {
                     serde_json::Value::Null => {}
-                    serde_json::Value::Number(value) => added.push_str(&format!("<c r=\"{reference}\"><v>{value}</v></c>")),
-                    serde_json::Value::Bool(value) => added.push_str(&format!("<c r=\"{reference}\" t=\"b\"><v>{}</v></c>", u8::from(*value))),
+                    serde_json::Value::Number(value) => added.push_str(&format!("<{p}c r=\"{reference}\"><{p}v>{value}</{p}v></{p}c>")),
+                    serde_json::Value::Bool(value) => added.push_str(&format!("<{p}c r=\"{reference}\" t=\"b\"><{p}v>{}</{p}v></{p}c>", u8::from(*value))),
                     other => {
                         let text = other.as_str().map(str::to_string).unwrap_or_else(|| other.to_string());
-                        added.push_str(&format!("<c r=\"{reference}\" t=\"inlineStr\"><is><t xml:space=\"preserve\">{}</t></is></c>", xml_text(&text)));
+                        added.push_str(&format!("<{p}c r=\"{reference}\" t=\"inlineStr\"><{p}is><{p}t xml:space=\"preserve\">{}</{p}t></{p}is></{p}c>", xml_text(&text)));
                     }
                 }
             }
-            added.push_str("</row>");
+            added.push_str(&format!("</{p}row>"));
         }
-        let changed = if let Some(at) = xml.rfind("</sheetData>") {
+        let (empty, close) = (format!("<{p}sheetData/>"), format!("</{p}sheetData>"));
+        let changed = if let Some(at) = xml.rfind(&close) {
             format!("{}{added}{}", &xml[..at], &xml[at..])
-        } else if let Some(at) = xml.find("<sheetData/>") {
-            format!("{}<sheetData>{added}</sheetData>{}", &xml[..at], &xml[at + "<sheetData/>".len()..])
+        } else if let Some(at) = xml.find(&empty) {
+            format!("{}<{p}sheetData>{added}</{p}sheetData>{}", &xml[..at], &xml[at + empty.len()..])
         } else {
             return Err("That sheet has no cells to add to".into());
         };
         // The used range, when the sheet says it, grows to take in the new rows.
         let widest = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
-        Ok(match changed.find("<dimension ref=\"") {
+        let dimension = format!("<{p}dimension ref=\"");
+        Ok(match changed.find(&dimension) {
             Some(at) => {
-                let start = at + "<dimension ref=\"".len();
+                let start = at + dimension.len();
                 let end = start + changed[start..].find('"').unwrap_or(0);
                 let old = &changed[start..end];
                 let first = old.split(':').next().unwrap_or("A1");
@@ -417,7 +504,7 @@ fn date_format(styles: &str, id: u32) -> bool {
     if matches!(id, 14..=22 | 27..=36 | 45..=47 | 50..=58) {
         return true;
     }
-    styles.split("<numFmt ").skip(1).map(|rest| format!(" {}", rest.split('>').next().unwrap_or_default())).any(|tag| {
+    styles.split(&format!("<{}numFmt ", prefix_of(styles))).skip(1).map(|rest| format!(" {}", rest.split('>').next().unwrap_or_default())).any(|tag| {
         attribute(&tag, "numFmtId").and_then(|value| value.parse::<u32>().ok()) == Some(id)
             && attribute(&tag, "formatCode").is_some_and(|code| {
                 // Not what is in quotes or brackets (text and colours).
@@ -439,9 +526,10 @@ fn date_format(styles: &str, id: u32) -> bool {
 
 /// The cell formats (`<xf>` in `cellXfs`) of a workbook's styles, as their tags.
 fn cell_formats(styles: &str) -> Vec<String> {
-    let Some(start) = styles.find("<cellXfs") else { return Vec::new() };
-    let Some(end) = styles[start..].find("</cellXfs>").map(|end| start + end) else { return Vec::new() };
-    styles[start..end].split("<xf ").skip(1).map(|rest| format!(" {}", rest.split('>').next().unwrap_or_default())).collect()
+    let p = prefix_of(styles);
+    let Some(start) = styles.find(&format!("<{p}cellXfs")) else { return Vec::new() };
+    let Some(end) = styles[start..].find(&format!("</{p}cellXfs>")).map(|end| start + end) else { return Vec::new() };
+    styles[start..end].split(&format!("<{p}xf ")).skip(1).map(|rest| format!(" {}", rest.split('>').next().unwrap_or_default())).collect()
 }
 
 /// A cell format like `base` (a `cellXfs` index) that shows a date: `base` itself if it already
@@ -467,11 +555,12 @@ fn date_style(styles: &mut String, base: usize, with_time: bool, added: &mut std
         }
     }
     let rest: String = new.split_whitespace().map(|part| format!(" {part}")).collect();
-    let new = format!("<xf numFmtId=\"{format_id}\" applyNumberFormat=\"1\"{rest}/>");
+    let p = prefix_of(styles);
+    let new = format!("<{p}xf numFmtId=\"{format_id}\" applyNumberFormat=\"1\"{rest}/>");
     let index = formats.len();
-    if let Some(end) = styles.find("</cellXfs>") {
+    if let Some(end) = styles.find(&format!("</{p}cellXfs>")) {
         styles.insert_str(end, &new);
-        if let Some(start) = styles.find("<cellXfs") {
+        if let Some(start) = styles.find(&format!("<{p}cellXfs")) {
             let tag_end = start + styles[start..].find('>').unwrap_or(0);
             let tag = &styles[start..tag_end];
             if let Some(at) = tag.find("count=\"") {
@@ -511,27 +600,30 @@ pub fn xlsx_set_cells(bytes: &[u8], sheet: &str, cells: &[(String, serde_json::V
         let mut xml = parts.get(&part).cloned().ok_or("That sheet could not be read")?;
         let mut styles = parts.get("xl/styles.xml").cloned().unwrap_or_default();
         let mut added_styles = std::collections::HashMap::new();
-        if xml.contains("<sheetData/>") {
-            xml = xml.replacen("<sheetData/>", "<sheetData></sheetData>", 1);
+        let p = prefix_of(&xml);
+        let (empty, open, close, row_open, row_close, cell_open, cell_close, formula) =
+            (format!("<{p}sheetData/>"), format!("<{p}sheetData>"), format!("</{p}sheetData>"), format!("<{p}row"), format!("</{p}row>"), format!("<{p}c"), format!("</{p}c>"), format!("<{p}f"));
+        if xml.contains(&empty) {
+            xml = xml.replacen(&empty, &format!("{open}{close}"), 1);
         }
         let (mut widest, mut lowest) = (0, 0);
         for (column_index, row, value) in &wanted {
             let reference = format!("{}{row}", column(*column_index));
             widest = widest.max(column_index + 1);
             lowest = lowest.max(*row);
-            let data_start = xml.find("<sheetData>").ok_or("That sheet has no cells")? + "<sheetData>".len();
-            let data_end = xml.rfind("</sheetData>").ok_or("That sheet has no cells")?;
+            let data_start = xml.find(&open).ok_or("That sheet has no cells")? + open.len();
+            let data_end = xml.rfind(&close).ok_or("That sheet has no cells")?;
             // The row: where its tag starts, where its cells start and end (None for <row/>).
             let mut row_at: Option<(usize, usize, Option<usize>)> = None;
             let mut insert_row_at = data_end;
             let mut at = data_start;
-            while let Some(found) = xml[at..data_end].find("<row").map(|found| at + found) {
+            while let Some(found) = xml[at..data_end].find(&row_open).map(|found| at + found) {
                 let tag_end = found + xml[found..].find('>').ok_or("That sheet could not be read")?;
                 let number = attribute(&xml[found..tag_end], "r").and_then(|value| value.parse::<usize>().ok()).unwrap_or(0);
                 let closed = xml.as_bytes()[tag_end - 1] == b'/';
-                let row_end = if closed { tag_end + 1 } else { tag_end + xml[tag_end..].find("</row>").ok_or("That sheet could not be read")? + "</row>".len() };
+                let row_end = if closed { tag_end + 1 } else { tag_end + xml[tag_end..].find(&row_close).ok_or("That sheet could not be read")? + row_close.len() };
                 if number == *row {
-                    row_at = Some((found, tag_end + 1, (!closed).then_some(row_end - "</row>".len())));
+                    row_at = Some((found, tag_end + 1, (!closed).then_some(row_end - row_close.len())));
                     break;
                 }
                 if number > *row {
@@ -545,18 +637,18 @@ pub fn xlsx_set_cells(bytes: &[u8], sheet: &str, cells: &[(String, serde_json::V
             let mut insert_cell_at = None;
             if let Some((_, cells_start, Some(cells_end))) = row_at {
                 let mut at = cells_start;
-                while let Some(found) = xml[at..cells_end].find("<c").map(|found| at + found) {
-                    let next = xml.as_bytes().get(found + 2).copied();
+                while let Some(found) = xml[at..cells_end].find(&cell_open).map(|found| at + found) {
+                    let next = xml.as_bytes().get(found + cell_open.len()).copied();
                     if !matches!(next, Some(b' ') | Some(b'>') | Some(b'/')) {
-                        at = found + 2;
+                        at = found + cell_open.len();
                         continue;
                     }
                     let tag_end = found + xml[found..].find('>').ok_or("That sheet could not be read")?;
                     let tag = &xml[found..tag_end];
-                    let cell_end = if xml.as_bytes()[tag_end - 1] == b'/' { tag_end + 1 } else { tag_end + xml[tag_end..].find("</c>").ok_or("That sheet could not be read")? + "</c>".len() };
+                    let cell_end = if xml.as_bytes()[tag_end - 1] == b'/' { tag_end + 1 } else { tag_end + xml[tag_end..].find(&cell_close).ok_or("That sheet could not be read")? + cell_close.len() };
                     let here = attribute(tag, "r").and_then(|value| cell_reference(&value)).map(|(column_index, _)| column_index);
                     if here == Some(*column_index) {
-                        if xml[tag_end..cell_end].contains("<f") {
+                        if xml[tag_end..cell_end].contains(&formula) {
                             return Err(format!("{reference} holds a formula, which is left as it is. Change the cells it uses, or another cell"));
                         }
                         old = Some((found, cell_end, attribute(tag, "s")));
@@ -573,16 +665,16 @@ pub fn xlsx_set_cells(bytes: &[u8], sheet: &str, cells: &[(String, serde_json::V
             let style_of = |style: usize| if style == 0 { String::new() } else { format!(" s=\"{style}\"") };
             let kept = style_of(base_style);
             let cell = match value {
-                serde_json::Value::Null => format!("<c r=\"{reference}\"{kept}/>"),
-                serde_json::Value::Number(number) => format!("<c r=\"{reference}\"{kept}><v>{number}</v></c>"),
-                serde_json::Value::Bool(value) => format!("<c r=\"{reference}\"{kept} t=\"b\"><v>{}</v></c>", u8::from(*value)),
-                serde_json::Value::String(text) if text.starts_with('=') && text.len() > 1 => format!("<c r=\"{reference}\"{kept}><f>{}</f></c>", xml_text(&text[1..])),
+                serde_json::Value::Null => format!("<{p}c r=\"{reference}\"{kept}/>"),
+                serde_json::Value::Number(number) => format!("<{p}c r=\"{reference}\"{kept}><{p}v>{number}</{p}v></{p}c>"),
+                serde_json::Value::Bool(value) => format!("<{p}c r=\"{reference}\"{kept} t=\"b\"><{p}v>{}</{p}v></{p}c>", u8::from(*value)),
+                serde_json::Value::String(text) if text.starts_with('=') && text.len() > 1 => format!("<{p}c r=\"{reference}\"{kept}><{p}f>{}</{p}f></{p}c>", xml_text(&text[1..])),
                 serde_json::Value::String(text) => match date_serial(text) {
                     Some(serial) if !styles.is_empty() => {
                         let style = date_style(&mut styles, base_style, serial.fract() != 0.0, &mut added_styles);
-                        format!("<c r=\"{reference}\"{}><v>{serial}</v></c>", style_of(style))
+                        format!("<{p}c r=\"{reference}\"{}><{p}v>{serial}</{p}v></{p}c>", style_of(style))
                     }
-                    _ => format!("<c r=\"{reference}\"{kept} t=\"inlineStr\"><is><t xml:space=\"preserve\">{}</t></is></c>", xml_text(text)),
+                    _ => format!("<{p}c r=\"{reference}\"{kept} t=\"inlineStr\"><{p}is><{p}t xml:space=\"preserve\">{}</{p}t></{p}is></{p}c>", xml_text(text)),
                 },
                 other => return Err(format!("{reference}: give a number, text, true or false, or null, not {other}")),
             };
@@ -593,14 +685,15 @@ pub fn xlsx_set_cells(bytes: &[u8], sheet: &str, cells: &[(String, serde_json::V
                 (Some((row_start, cells_start, None)), None, None) => {
                     // <row r="4"/>: opened up to hold the cell.
                     let tag = xml[row_start..cells_start].trim_end_matches('>').trim_end_matches('/').to_string();
-                    xml.replace_range(row_start..cells_start, &format!("{tag}>{cell}</row>"));
+                    xml.replace_range(row_start..cells_start, &format!("{tag}>{cell}{row_close}"));
                 }
-                (None, _, _) => xml.insert_str(insert_row_at, &format!("<row r=\"{row}\">{cell}</row>")),
+                (None, _, _) => xml.insert_str(insert_row_at, &format!("{row_open} r=\"{row}\">{cell}{row_close}")),
             }
         }
         // The used range, when the sheet says it, grows to take in the cells.
-        if let Some(at) = xml.find("<dimension ref=\"") {
-            let start = at + "<dimension ref=\"".len();
+        let dimension = format!("<{p}dimension ref=\"");
+        if let Some(at) = xml.find(&dimension) {
+            let start = at + dimension.len();
             let end = start + xml[start..].find('"').unwrap_or(0);
             let old = xml[start..end].to_string();
             let last = old.split(':').nth(1).unwrap_or(old.as_str());
@@ -614,18 +707,20 @@ pub fn xlsx_set_cells(bytes: &[u8], sheet: &str, cells: &[(String, serde_json::V
         }
         // Formulas that use these cells are worked out again when the file is opened.
         if let Some(mut workbook) = parts.get("xl/workbook.xml").cloned() {
-            if let Some(at) = workbook.find("<calcPr") {
+            let wp = prefix_of(&workbook);
+            let calc = format!("<{wp}calcPr");
+            if let Some(at) = workbook.find(&calc) {
                 let tag_end = at + workbook[at..].find('>').unwrap_or(0);
                 if !workbook[at..tag_end].contains("fullCalcOnLoad") {
-                    workbook.insert_str(at + "<calcPr".len(), " fullCalcOnLoad=\"1\"");
+                    workbook.insert_str(at + calc.len(), " fullCalcOnLoad=\"1\"");
                 }
             } else {
                 let before = ["<oleSize", "<customWorkbookViews", "<pivotCaches", "<smartTagPr", "<smartTagTypes", "<webPublishing", "<fileRecoveryPr", "<webPublishObjects", "<extLst", "</workbook>"]
                     .iter()
-                    .filter_map(|tag| workbook.find(tag))
+                    .filter_map(|tag| workbook.find(&match tag.strip_prefix("</") { Some(name) => format!("</{wp}{name}"), None => format!("<{wp}{}", &tag[1..]) }))
                     .min();
                 if let Some(before) = before {
-                    workbook.insert_str(before, "<calcPr fullCalcOnLoad=\"1\"/>");
+                    workbook.insert_str(before, &format!("{calc} fullCalcOnLoad=\"1\"/>"));
                 }
             }
             parts.insert("xl/workbook.xml".to_string(), workbook);
@@ -809,5 +904,44 @@ mod tests {
         assert!(xml.contains("<c r=\"B1\" s=\"5\"><v>46025</v></c>") && xml.contains("<c r=\"A4\" s=\"5\"><v>46026</v></c>"), "{xml}");
         let styles = part(&twice, "xl/styles.xml");
         assert!(styles.contains("<cellXfs count=\"6\">") && styles.contains("<xf numFmtId=\"22\" applyNumberFormat=\"1\"/>"), "{styles}");
+    }
+
+    #[test]
+    fn odt_replace_leaves_markup_alone() {
+        // "Standard" is also a style name, and "text" part of every element name.
+        let odt = zipped(&[("content.xml", "<office:text><text:p text:style-name=\"Standard\">Standard rates: text &amp; more</text:p></office:text>")]);
+        let (changed, times) = odt_replace(&odt, "Standard", "Special", false).unwrap();
+        assert_eq!(times, 1);
+        assert_eq!(part(&changed, "content.xml"), "<office:text><text:p text:style-name=\"Standard\">Special rates: text &amp; more</text:p></office:text>");
+        let (changed, times) = odt_replace(&odt, "text", "words", true).unwrap();
+        assert_eq!(times, 1);
+        assert_eq!(part(&changed, "content.xml"), "<office:text><text:p text:style-name=\"Standard\">Standard rates: words &amp; more</text:p></office:text>");
+        assert!(odt_replace(&odt, "style-name", "x", true).is_err(), "attribute names are not text");
+        assert!(odt_replace(&odt, "& more", "and more", false).is_ok(), "entities are read as text");
+    }
+
+    #[test]
+    fn prefixed_workbooks_can_be_changed() {
+        const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        const RELS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let book = zipped(&[
+            ("xl/workbook.xml", &format!("<x:workbook xmlns:x=\"{MAIN}\" xmlns:rel=\"{RELS}\"><x:sheets><x:sheet name=\"Data\" sheetId=\"1\" rel:id=\"rId1\"/></x:sheets><x:calcPr calcId=\"1\"/></x:workbook>")),
+            ("xl/_rels/workbook.xml.rels", "<Relationships><Relationship Id=\"rId1\" Target=\"worksheets/sheet1.xml\"/></Relationships>"),
+            ("xl/worksheets/sheet1.xml", &format!("<x:worksheet xmlns:x=\"{MAIN}\"><x:dimension ref=\"A1:B2\"/><x:sheetData><x:row r=\"1\"><x:c r=\"A1\" s=\"1\"><x:v>1</x:v></x:c><x:c r=\"B1\"><x:f>A1*2</x:f><x:v>2</x:v></x:c></x:row><x:row r=\"2\"><x:c r=\"A2\"><x:v>3</x:v></x:c></x:row></x:sheetData></x:worksheet>")),
+            ("xl/styles.xml", &format!("<x:styleSheet xmlns:x=\"{MAIN}\"><x:cellXfs count=\"2\"><x:xf numFmtId=\"0\"/><x:xf numFmtId=\"4\"/></x:cellXfs></x:styleSheet>")),
+        ]);
+        let changed = xlsx_set_cells(&book, "Data", &[("A1".to_string(), json!(5)), ("C2".to_string(), json!("hi")), ("A3".to_string(), json!("2026-12-04"))]).unwrap();
+        let xml = part(&changed, "xl/worksheets/sheet1.xml");
+        assert!(xml.contains("<x:c r=\"A1\" s=\"1\"><x:v>5</x:v></x:c>"), "{xml}");
+        assert!(xml.contains("<x:row r=\"2\"><x:c r=\"A2\"><x:v>3</x:v></x:c><x:c r=\"C2\" t=\"inlineStr\"><x:is><x:t xml:space=\"preserve\">hi</x:t></x:is></x:c></x:row>"), "{xml}");
+        assert!(xml.contains("<x:row r=\"3\"><x:c r=\"A3\" s=\"2\"><x:v>46360</x:v></x:c></x:row></x:sheetData>"), "{xml}");
+        assert!(xml.contains("<x:dimension ref=\"A1:C3\"/>"), "{xml}");
+        assert!(part(&changed, "xl/styles.xml").contains("<x:cellXfs count=\"3\"><x:xf numFmtId=\"0\"/><x:xf numFmtId=\"4\"/><x:xf numFmtId=\"14\" applyNumberFormat=\"1\"/></x:cellXfs>"));
+        assert!(part(&changed, "xl/workbook.xml").contains("<x:calcPr fullCalcOnLoad=\"1\" calcId=\"1\"/>"));
+        assert!(xlsx_set_cells(&book, "", &[("B1".to_string(), json!(1))]).unwrap_err().contains("formula"));
+        let added = xlsx_add_rows(&book, "data", &[vec![json!("Ann"), json!(2)]]).unwrap();
+        let xml = part(&added, "xl/worksheets/sheet1.xml");
+        assert!(xml.contains("<x:row r=\"3\"><x:c r=\"A3\" t=\"inlineStr\"><x:is><x:t xml:space=\"preserve\">Ann</x:t></x:is></x:c><x:c r=\"B3\"><x:v>2</x:v></x:c></x:row></x:sheetData>"), "{xml}");
+        assert!(xml.contains("<x:dimension ref=\"A1:B3\"/>"), "{xml}");
     }
 }

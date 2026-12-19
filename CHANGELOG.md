@@ -2,6 +2,17 @@
 
 What changed in each version of the OwnNAS server. The apps say what is new in their own stores.
 
+## Unreleased
+
+Fixed:
+- Agents replacing text in an OpenDocument (.odt) file could change the file's markup instead of its words: replacing a word that is also a style or element name, such as "Standard" or "text", counted those too and could corrupt the file. Only the document's text is searched now.
+- "Reject all changes" in the Word editor now undoes tracked formatting changes (the old paragraph, text, table and section settings come back) instead of keeping the new formatting, and it accepts or rejects changes in headers, footers, footnotes, endnotes and comments too. The buttons now also show when a document has only formatting changes, and Undo reverts the headers and notes along with the rest.
+- PDFs with a lot of text (more than about 64 KB) were not read by pdftotext for search: it stalled for 30 seconds and the weaker reader was used instead. The text is now read as pdftotext writes it.
+- Joining PDFs kept no bookmarks. The bookmarks of every file joined are now kept, in order, each pointing at its page.
+- Agents could not set cells or add rows in Excel files written with prefixed XML (`<x:sheetData>`, as some programs write them): they were told there was no such sheet. Such files are now changed like any other, and keep their prefix.
+- The CSV editor in the web app opened semicolon-separated files (as Excel saves them where the comma is the decimal mark) as a single column. It now finds the separator the file uses. Saving also no longer changes what was not edited: Windows line breaks, the last line break, a byte order mark and rows shorter than the others stay as they were.
+- The agent tool read_table said it reads Numbers files, but it cannot: OwnNAS reads only the preview picture inside Pages, Numbers and Keynote files. It now says so and suggests exporting to Excel or CSV, and those files are no longer listed as searchable, since they have no words OwnNAS can find.
+
 ## 0.9.35
 
 New:

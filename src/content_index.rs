@@ -202,27 +202,34 @@ fn pdftotext_extract(path: &Path) -> Option<String> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
+    // Read while it runs: a pipe holds only so much (64 KB on most systems), and pdftotext
+    // waits for room before it can finish.
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
     let start = Instant::now();
-    loop {
+    let finished = loop {
         match child.try_wait() {
-            Ok(Some(status)) if status.success() => break,
-            Ok(Some(_)) => return None,
+            Ok(Some(status)) => break status.success(),
             Ok(None) if start.elapsed() > PDFTOTEXT_TIMEOUT => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                break false;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(30)),
-            Err(_) => return None,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
         }
-    }
-    let mut out = String::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        out = String::from_utf8_lossy(&buf).into_owned();
-    }
-    Some(out)
+    };
+    // The pipe closes when pdftotext ends, so the reader is done too.
+    let buf = reader.join().ok()?;
+    finished.then(|| String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn lopdf_extract_text(path: &Path) -> Option<String> {
@@ -490,5 +497,47 @@ mod tests {
     fn spaced_letters_still_match() {
         assert!(text_matches("H e l l o   World", "hello"));
         assert!(!text_matches("H e l l o", "help"));
+    }
+
+    #[test]
+    fn long_pdf_text_does_not_stall_pdftotext() {
+        if !pdftotext_available() {
+            eprintln!("pdftotext not found: skipped");
+            return;
+        }
+        // About 200 KB of text: far more than a pipe holds before its reader takes some.
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Courier" });
+        let resources_id = doc.add_object(dictionary! { "Font" => dictionary! { "F1" => font_id } });
+        let mut kids = Vec::new();
+        for page in 0..50 {
+            let mut operations = vec![Operation::new("BT", vec![]), Operation::new("Tf", vec!["F1".into(), 6.into()]), Operation::new("TL", vec![7.into()]), Operation::new("Td", vec![20.into(), 820.into()])];
+            for line in 0..55 {
+                operations.push(Operation::new("Tj", vec![Object::string_literal(format!("page {page} line {line} {}", "lorem ipsum ".repeat(5)))]));
+                operations.push(Operation::new("T*", vec![]));
+            }
+            operations.push(Operation::new("ET", vec![]));
+            let content_id = doc.add_object(Stream::new(dictionary! {}, Content { operations }.encode().unwrap()));
+            kids.push(Object::Reference(doc.add_object(dictionary! {
+                "Type" => "Page", "Parent" => pages_id, "Contents" => content_id, "Resources" => resources_id,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            })));
+        }
+        doc.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Count" => kids.len() as i64, "Kids" => kids }));
+        let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", catalog_id);
+        let root = std::env::temp_dir().join(format!("ownnas-long-pdf-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let pdf = root.join("long.pdf");
+        doc.save(&pdf).unwrap();
+        let start = Instant::now();
+        let text = pdftotext_extract(&pdf);
+        let took = start.elapsed();
+        let _ = fs::remove_dir_all(&root);
+        let text = text.expect("pdftotext read it");
+        assert!(text.len() > 128 * 1024, "{} bytes", text.len());
+        assert!(text.contains("page 49 line 54"));
+        assert!(took < Duration::from_secs(15), "took {took:?}");
     }
 }

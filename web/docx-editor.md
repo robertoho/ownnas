@@ -35,7 +35,8 @@ The whole page is one editing surface, so selections run freely across text and 
   cells, Tab between cells. Merged cells display correctly.
 - **Document:** page breaks, line breaks, page setup (paper, orientation, margins), find and
   replace, an outline of the headings, word count, print or save as PDF, and accept or reject
-  all tracked changes.
+  all tracked changes (text and formatting, in the body, headers, footers, notes and comments;
+  rejecting a formatting change brings back the old properties).
 - **Pasting:** rich text keeps bold, italic, underline, strikethrough, links, headings and
   lists. Pasted HTML is only read as data: nothing from it reaches the page or the file as markup.
 

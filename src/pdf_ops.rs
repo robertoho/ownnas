@@ -378,10 +378,20 @@ fn merge_documents(documents: Vec<Document>) -> Result<Document, FileError> {
     let mut documents_pages: BTreeMap<ObjectId, Object> = BTreeMap::new();
     let mut documents_objects: BTreeMap<ObjectId, Object> = BTreeMap::new();
     let mut document = Document::with_version("1.5");
+    // Each file's top-level bookmarks: the first and last of them.
+    let mut bookmarks: Vec<(ObjectId, ObjectId)> = Vec::new();
 
     for mut doc in documents {
+        // This also numbers the pages in page order, so the page map below is in that order.
         doc.renumber_objects_with(max_id);
         max_id = doc.max_id + 1;
+        let outlines = doc.catalog().ok().and_then(|catalog| catalog.get(b"Outlines").ok()).and_then(|outlines| outlines.as_reference().ok());
+        if let Some(root) = outlines.and_then(|id| doc.get_dictionary(id).ok()) {
+            let item = |key: &[u8]| root.get(key).and_then(Object::as_reference).ok();
+            if let (Some(first), Some(last)) = (item(b"First"), item(b"Last")) {
+                bookmarks.push((first, last));
+            }
+        }
         for (object_id, object) in doc.get_pages().into_values().filter_map(|id| {
             doc.get_object(id)
                 .ok()
@@ -421,7 +431,7 @@ fn merge_documents(documents: Vec<Document>) -> Result<Document, FileError> {
                     ));
                 }
             }
-            b"Page" | b"Outlines" | b"Outline" => {}
+            b"Page" | b"Outlines" => {}
             _ => {
                 document.objects.insert(object_id, object);
             }
@@ -457,10 +467,53 @@ fn merge_documents(documents: Vec<Document>) -> Result<Document, FileError> {
             .insert(pages_id, Object::Dictionary(dictionary));
     }
 
+    // The files' bookmarks, one after another under a new root. Their destinations name pages
+    // by object, and pages keep their numbers here, so they still point at the right page.
+    let outlines_id = (!bookmarks.is_empty()).then(|| {
+        let root_id = (max_id, 0);
+        let mut count = 0i64;
+        for (index, (first, last)) in bookmarks.iter().enumerate() {
+            let mut item = Some(*first);
+            let mut steps = 0;
+            while let Some(id) = item.filter(|_| steps < 100_000) {
+                steps += 1;
+                let Some(Object::Dictionary(dict)) = document.objects.get_mut(&id) else { break };
+                dict.set("Parent", root_id);
+                count += 1;
+                item = if id == *last { None } else { dict.get(b"Next").and_then(Object::as_reference).ok() };
+            }
+            if let Some(Object::Dictionary(dict)) = document.objects.get_mut(last) {
+                match bookmarks.get(index + 1) {
+                    Some((next, _)) => dict.set("Next", *next),
+                    None => {
+                        dict.remove(b"Next");
+                    }
+                }
+            }
+            if let Some(Object::Dictionary(dict)) = document.objects.get_mut(first) {
+                match index.checked_sub(1).and_then(|before| bookmarks.get(before)) {
+                    Some((_, previous)) => dict.set("Prev", *previous),
+                    None => {
+                        dict.remove(b"Prev");
+                    }
+                }
+            }
+        }
+        let first = bookmarks[0].0;
+        let last = bookmarks[bookmarks.len() - 1].1;
+        document.objects.insert(root_id, Object::Dictionary(lopdf::dictionary! { "Type" => "Outlines", "First" => first, "Last" => last, "Count" => count }));
+        root_id
+    });
+
     if let Ok(dictionary) = catalog_obj.as_dict() {
         let mut dictionary = dictionary.clone();
         dictionary.set("Pages", pages_id);
-        dictionary.remove(b"Outlines");
+        match outlines_id {
+            Some(id) => dictionary.set("Outlines", id),
+            None => {
+                dictionary.remove(b"Outlines");
+            }
+        }
         document
             .objects
             .insert(catalog_id, Object::Dictionary(dictionary));
@@ -562,5 +615,70 @@ mod tests {
         assert_eq!(parse_page_spec("1,3,5-6", 6, false).unwrap(), vec![1, 3, 5, 6]);
         assert_eq!(parse_page_spec("", 3, true).unwrap(), vec![1, 2, 3]);
         assert!(parse_page_spec("9", 3, false).is_err());
+    }
+
+    /// Text of each page of a document, in page order.
+    fn page_texts(doc: &Document) -> Vec<String> {
+        doc.get_pages().keys().map(|number| doc.extract_text(&[*number]).unwrap_or_default().trim().to_string()).collect()
+    }
+
+    /// A document whose pages are listed in the opposite order to their object numbers (as an
+    /// edited PDF can be), with a bookmark to its second page.
+    fn reordered_pdf(labels: &[&str], bookmark: &str) -> Document {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Courier" });
+        let resources_id = doc.add_object(dictionary! { "Font" => dictionary! { "F1" => font_id } });
+        let mut kids = Vec::new();
+        for label in labels.iter().rev() {
+            let content = Content {
+                operations: vec![
+                    Operation::new("BT", vec![]),
+                    Operation::new("Tf", vec!["F1".into(), 24.into()]),
+                    Operation::new("Td", vec![72.into(), 720.into()]),
+                    Operation::new("Tj", vec![Object::string_literal(*label)]),
+                    Operation::new("ET", vec![]),
+                ],
+            };
+            let content_id = doc.add_object(Stream::new(dictionary! {}, content.encode().unwrap()));
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page", "Parent" => pages_id, "Contents" => content_id, "Resources" => resources_id,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            });
+            kids.insert(0, Object::Reference(page_id));
+        }
+        doc.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => kids.clone(), "Count" => labels.len() as i64 }));
+        let outlines_id = doc.new_object_id();
+        let item_id = doc.add_object(dictionary! { "Title" => Object::string_literal(bookmark), "Parent" => outlines_id, "Dest" => vec![kids[1].clone(), "Fit".into()] });
+        doc.objects.insert(outlines_id, Object::Dictionary(dictionary! { "Type" => "Outlines", "First" => item_id, "Last" => item_id, "Count" => 1 }));
+        let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id, "Outlines" => outlines_id });
+        doc.trailer.set("Root", catalog_id);
+        doc
+    }
+
+    #[test]
+    fn merging_keeps_page_order_and_bookmarks() {
+        let first = reordered_pdf(&["One", "Two", "Three"], "First chapter");
+        assert_eq!(page_texts(&first), ["One", "Two", "Three"]);
+        let merged = merge_documents(vec![first, reordered_pdf(&["Four", "Five"], "Second chapter")]).unwrap();
+        assert_eq!(page_texts(&merged), ["One", "Two", "Three", "Four", "Five"]);
+        // Both files' bookmarks, in order, each still pointing at its page.
+        let pages: Vec<ObjectId> = merged.get_pages().into_values().collect();
+        let outlines = merged.catalog().unwrap().get(b"Outlines").and_then(Object::as_reference).expect("the bookmarks are kept");
+        let mut item = merged.get_dictionary(outlines).unwrap().get(b"First").and_then(Object::as_reference).ok();
+        let mut found = Vec::new();
+        while let Some(id) = item {
+            let dict = merged.get_dictionary(id).unwrap();
+            assert_eq!(dict.get(b"Parent").and_then(Object::as_reference).unwrap(), outlines);
+            let title = String::from_utf8_lossy(dict.get(b"Title").unwrap().as_str().unwrap()).to_string();
+            let page = dict.get(b"Dest").unwrap().as_array().unwrap()[0].as_reference().unwrap();
+            found.push((title, pages.iter().position(|p| *p == page).map(|at| at + 1)));
+            item = dict.get(b"Next").and_then(Object::as_reference).ok();
+        }
+        assert_eq!(found, [("First chapter".to_string(), Some(2)), ("Second chapter".to_string(), Some(5))]);
+        let mut bytes = Vec::new();
+        let mut merged = merged;
+        merged.save_to(&mut bytes).unwrap();
+        assert_eq!(page_texts(&Document::load_mem(&bytes).unwrap()).len(), 5, "it saves and loads again");
     }
 }

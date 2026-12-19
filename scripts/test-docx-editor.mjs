@@ -264,6 +264,43 @@ try {
     console.log('LibreOffice opened the edited document.');
   } else console.log('LibreOffice not found: skipped opening the document in it.');
 
+  // Rejecting tracked changes undoes formatting changes too, and reaches headers and footnotes.
+  {
+    const tracked = {
+      ...packageParts,
+      'word/document.xml': strToU8(`<w:document xmlns:w="${W}" xmlns:r="${R}"><w:body><w:p><w:pPr><w:jc w:val="center"/><w:rPr><w:sz w:val="40"/><w:rPrChange w:id="9" w:author="A"><w:rPr/></w:rPrChange></w:rPr><w:pPrChange w:id="1" w:author="A"><w:pPr><w:jc w:val="left"/></w:pPr></w:pPrChange></w:pPr><w:r><w:rPr><w:b/><w:rPrChange w:id="2" w:author="A"><w:rPr><w:i/></w:rPr></w:rPrChange></w:rPr><w:t>Styled</w:t></w:r></w:p><w:sectPr><w:headerReference w:type="default" r:id="rId2"/><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>`),
+      'word/_rels/document.xml.rels': strToU8(`<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${R}/styles" Target="styles.xml"/><Relationship Id="rId2" Type="${R}/header" Target="header1.xml"/><Relationship Id="rId3" Type="${R}/footnotes" Target="footnotes.xml"/></Relationships>`),
+      'word/header1.xml': strToU8(`<w:hdr xmlns:w="${W}"><w:p><w:ins w:id="3" w:author="A"><w:r><w:t>new head</w:t></w:r></w:ins><w:del w:id="4" w:author="A"><w:r><w:delText>old head</w:delText></w:r></w:del></w:p></w:hdr>`),
+      'word/footnotes.xml': strToU8(`<w:footnotes xmlns:w="${W}"><w:footnote w:id="1"><w:p><w:r><w:t>Note</w:t></w:r><w:ins w:id="5" w:author="A"><w:r><w:t> added</w:t></w:r></w:ins></w:p></w:footnote></w:footnotes>`),
+    };
+    await js(`window.mainFixture=window.fixture;window.fixture=${JSON.stringify(Buffer.from(zipSync(tracked)).toString('base64'))}`);
+    await mount();
+    const button = label => `[...document.querySelectorAll('button')].find(b=>b.textContent===${JSON.stringify(label)})`;
+    assert.equal(await js(`!${button('Reject all changes')}.hidden`), true, 'formatting and header changes count as tracked changes');
+    await js(`${button('Reject all changes')}.click()`);
+    let made = await out();
+    assert.match(made.xml, /<w:pPr><w:jc w:val="left"\/><w:rPr\/><\/w:pPr>/, 'the old paragraph settings are back, the mark keeps its own');
+    assert.match(made.xml, /<w:rPr><w:i\/><\/w:rPr><w:t>Styled<\/w:t>/, 'the old run format is back');
+    assert.doesNotMatch(made.xml, /Change|center|<w:b\/>/);
+    assert.match(made.xml, /<w:headerReference w:type="default" r:id="rId2"\/>/);
+    assert.match(made.text('word/header1.xml'), /<w:t xml:space="preserve">old head<\/w:t>/); assert.doesNotMatch(made.text('word/header1.xml'), /new head|w:ins|w:del/);
+    assert.doesNotMatch(made.text('word/footnotes.xml'), /added|w:ins/); assert.match(made.text('word/footnotes.xml'), /Note/);
+    assert.equal(await js('ed.dirty'), true);
+    assert.equal(await js(`${button('Reject all changes')}.hidden`), true, 'nothing left to resolve');
+    await tool('Undo'); made = await out();
+    assert.match(made.text('word/header1.xml'), /new head/, 'undo brings the header back too'); assert.match(made.xml, /pPrChange/);
+    assert.equal(await js('ed.dirty'), false);
+    await tool('Redo'); assert.doesNotMatch((await out()).text('word/header1.xml'), /new head/);
+    await mount();
+    await js(`${button('Accept all changes')}.click()`);
+    made = await out();
+    assert.match(made.xml, /<w:pPr><w:jc w:val="center"\/><w:rPr><w:sz w:val="40"\/><\/w:rPr><\/w:pPr>/); assert.match(made.xml, /<w:rPr><w:b\/><\/w:rPr><w:t>Styled/);
+    assert.doesNotMatch(made.xml, /Change/);
+    assert.match(made.text('word/header1.xml'), /new head/); assert.doesNotMatch(made.text('word/header1.xml'), /old head|w:ins/);
+    assert.match(made.text('word/footnotes.xml'), /added/);
+    await js('window.fixture=window.mainFixture');
+  }
+
   // Saving: a failed save keeps the edits; a good one clears dirty; undo past it is dirty again.
   await mount(`,onChange:d=>{window.dirty=d}`);
   await caret(0, 0); await type('S'); await sleep(250);

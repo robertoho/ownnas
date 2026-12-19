@@ -218,7 +218,12 @@ export function mountDocxEditor(container, bytes, { readonly = false, onChange =
     const holder = parseXml(`<x ${WML_ROOT} xmlns:wp="${WP}" xmlns:a="${A}" xmlns:pic="${PIC}">${text}</x>`).documentElement;
     return [...holder.children].map(n => target.importNode(n, true));
   };
-  const history = [toXml(doc)];
+  /** Other parts an edit changed (headers, footers, notes), each as it first was: they are kept
+   *  in the history with the document, so undo reaches them too. */
+  const sideOriginals = new Map();
+  const PART_BREAK = '\u0000', NAME_BREAK = '\u0001';
+  const currentState = () => [toXml(doc), ...[...sideOriginals.keys()].map(name => name + NAME_BREAK + toXml(model.part(name)))].join(PART_BREAK);
+  const history = [currentState()];
   let historyIndex = 0, savedXml = history[0];
   const isDirty = () => history[historyIndex] !== savedXml;
 
@@ -825,7 +830,7 @@ export function mountDocxEditor(container, bytes, { readonly = false, onChange =
   // ---- Changes and history ------------------------------------------------------------------
   function changed({ typing = false } = {}) {
     syncDom();
-    const xml = toXml(doc);
+    const xml = currentState();
     if (xml === history[historyIndex]) { updateTools(); return; }
     const now = Date.now(), coalesce = typing && now - typingAt < 800 && historyIndex === history.length - 1 && historyIndex > 0 && history[historyIndex] !== savedXml;
     history.splice(historyIndex + 1);
@@ -847,8 +852,14 @@ export function mountDocxEditor(container, bytes, { readonly = false, onChange =
     flush();
     if (index >= history.length) return;
     const place = caretPlace();
-    const xml = parseXml(history[index]);
+    const [main, ...sides] = history[index].split(PART_BREAK);
+    const xml = parseXml(main);
     doc.replaceChild(doc.importNode(xml.documentElement, true), doc.documentElement);
+    const sideStates = new Map(sides.map(entry => [entry.slice(0, entry.indexOf(NAME_BREAK)), entry.slice(entry.indexOf(NAME_BREAK) + 1)]));
+    for (const [name, original] of sideOriginals) {
+      const part = model.part(name);
+      part.replaceChild(part.importNode(parseXml(sideStates.get(name) ?? original).documentElement, true), part.documentElement);
+    }
     model.body = doc.getElementsByTagNameNS(W, 'body')[0];
     historyIndex = index; typingAt = 0; pending = null;
     onChange(isDirty()); status.textContent = isDirty() ? 'Unsaved changes' : 'Saved';
@@ -1339,21 +1350,57 @@ export function mountDocxEditor(container, bytes, { readonly = false, onChange =
     return true;
   }
   // Tracked changes ---
-  const trackedNames = ['ins', 'del', 'moveFrom', 'moveTo', 'rPrChange', 'pPrChange', 'sectPrChange', 'tblPrChange', 'tcPrChange', 'trPrChange', 'tblGridChange', 'cellIns', 'cellDel', 'moveFromRangeStart', 'moveFromRangeEnd', 'moveToRangeStart', 'moveToRangeEnd'];
-  const hasTracked = () => ['ins', 'del', 'moveFrom', 'moveTo'].some(name => model.body.getElementsByTagNameNS(W, name).length);
+  const contentChanges = ['ins', 'del', 'moveFrom', 'moveTo', 'cellIns', 'cellDel', 'moveFromRangeStart', 'moveFromRangeEnd', 'moveToRangeStart', 'moveToRangeEnd'];
+  // A format change holds the properties as they were before it.
+  const formatChanges = ['rPrChange', 'pPrChange', 'sectPrChange', 'tblPrChange', 'tblPrExChange', 'tcPrChange', 'trPrChange', 'tblGridChange'];
+  // What stays when old properties come back: marks of other changes, and what a format change
+  // does not record (the paragraph mark's format, a section's headers). keptFirst stay in front.
+  const keptFirst = { rPr: ['ins', 'del', 'moveFrom', 'moveTo'], sectPr: ['headerReference', 'footerReference'] };
+  const keptLast = { pPr: ['rPr', 'sectPr'], trPr: ['ins', 'del'], tcPr: ['cellIns', 'cellDel', 'cellMerge'] };
+  /** Headers, footers, footnotes, endnotes and comments: they can hold tracked changes too. */
+  const sideParts = () => [...(model.part('word/_rels/document.xml.rels')?.documentElement.children ?? [])]
+    .filter(n => n.getAttribute('TargetMode') !== 'External' && ['header', 'footer', 'footnotes', 'endnotes', 'comments'].includes(n.getAttribute('Type')?.split('/').pop()))
+    .map(n => resolvePart(n.getAttribute('Target')))
+    .filter(name => { try { return !!model.part(name); } catch { return false; } });
+  const trackedIn = root => ['ins', 'del', 'moveFrom', 'moveTo', ...formatChanges].some(name => root.getElementsByTagNameNS(W, name).length);
+  const hasTracked = () => trackedIn(model.body) || sideParts().some(name => trackedIn(model.part(name).documentElement));
+  function resolveIn(root, accept) {
+    for (const name of formatChanges) {
+      for (const change of [...root.getElementsByTagNameNS(W, name)]) {
+        const props = change.parentElement;
+        if (!accept && props) {
+          const first = keptFirst[props.localName] ?? [], last = keptLast[props.localName] ?? [];
+          const old = [...change.children].find(n => n.namespaceURI === W);
+          for (const n of [...props.children]) if (n !== change && n.namespaceURI === W && !first.includes(n.localName) && !last.includes(n.localName)) n.remove();
+          const before = [...props.children].find(n => n.namespaceURI === W && last.includes(n.localName)) ?? change;
+          for (const n of [...(old?.childNodes ?? [])]) props.insertBefore(n, before);
+        }
+        change.remove();
+      }
+    }
+    const keep = accept ? ['ins', 'moveTo'] : ['del', 'moveFrom'], drop = accept ? ['del', 'moveFrom'] : ['ins', 'moveTo'];
+    for (const name of contentChanges) {
+      for (const node of [...root.getElementsByTagNameNS(W, name)]) {
+        const isMark = node.parentElement?.localName === 'rPr'; // a paragraph mark's own change
+        if (keep.includes(name) && !isMark) {
+          for (const [from, to] of [['delText', 't'], ['delInstrText', 'instrText']]) {
+            for (const del of [...node.getElementsByTagNameNS(W, from)]) { const t = node.ownerDocument.createElementNS(W, `w:${to}`); t.setAttributeNS(XML_NS, 'xml:space', 'preserve'); t.textContent = del.textContent; del.replaceWith(t); }
+          }
+          node.replaceWith(...node.childNodes);
+        } else node.remove();
+      }
+    }
+  }
   function resolveTracked(accept) {
     if (readonly || saving) return;
     flush(); syncDom();
-    const keep = accept ? ['ins', 'moveTo'] : ['del', 'moveFrom'], drop = accept ? ['del', 'moveFrom'] : ['ins', 'moveTo'];
-    for (const name of trackedNames) {
-      for (const node of [...model.body.getElementsByTagNameNS(W, name)]) {
-        const isMark = node.parentElement?.localName === 'rPr'; // a paragraph mark's own change
-        if (keep.includes(name) && !isMark) {
-          for (const del of [...node.getElementsByTagNameNS(W, 'delText')]) { const t = make('t'); t.setAttributeNS(XML_NS, 'xml:space', 'preserve'); t.textContent = del.textContent; del.replaceWith(t); }
-          node.replaceWith(...node.childNodes);
-        } else if (drop.includes(name) && !isMark) node.remove();
-        else if (!isMark || keep.includes(name) || drop.includes(name)) node.remove();
-      }
+    resolveIn(model.body, accept);
+    for (const name of sideParts()) {
+      const part = model.part(name), before = toXml(part);
+      resolveIn(part.documentElement, accept);
+      if (toXml(part) === before) continue;
+      if (!sideOriginals.has(name)) sideOriginals.set(name, before);
+      model.touch(name);
     }
     render(); changed();
   }

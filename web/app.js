@@ -4150,8 +4150,18 @@ function formatLabel(format) {
   }[format] || "Text";
 }
 
-function tableSeparator(name) {
-  return String(name || "").toLowerCase().endsWith(".tsv") ? "\t" : ",";
+function tableSeparator(name, content = "") {
+  if (String(name || "").toLowerCase().endsWith(".tsv")) return "\t";
+  // Excel saves CSV with semicolons where the comma is the decimal mark (the agent tools read
+  // them the same way): whichever is more common in the first line, outside quotes.
+  let commas = 0, semicolons = 0, quoted = false;
+  for (const ch of String(content || "")) {
+    if (ch === '"') quoted = !quoted;
+    else if (!quoted && (ch === "\n" || ch === "\r")) break;
+    else if (!quoted && ch === ",") commas += 1;
+    else if (!quoted && ch === ";") semicolons += 1;
+  }
+  return semicolons > commas ? ";" : ",";
 }
 
 function isEditableFormat(format) {
@@ -4160,6 +4170,7 @@ function isEditableFormat(format) {
 
 function mountTextEditor(body, entry, text) {
   const format = textFormat(entry.name);
+  const sep = tableSeparator(entry.name, text.content);
   state.editor = {
     path: entry.path,
     name: entry.name,
@@ -4169,7 +4180,9 @@ function mountTextEditor(body, entry, text) {
     truncated: !!text.truncated,
     mode: "view",
     dirty: false,
-    sep: tableSeparator(entry.name),
+    sep,
+    // How the file is written, so saving changes only what was edited.
+    shape: format === "table" ? csvShape(text.content, sep) : null,
     saving: false,
   };
   paintTextEditor(body);
@@ -4237,7 +4250,7 @@ function syncEditorFromDom() {
   if (ed.format === "table") {
     const wrap = $("preview-body").querySelector("[data-csv-editor]");
     if (!wrap) return;
-    ed.content = serializeCsv(readCsvGrid(wrap), ed.sep);
+    ed.content = serializeCsv(readCsvGrid(wrap), ed.sep, ed.shape);
   } else {
     const area = $("preview-body").querySelector("[data-editor-input]");
     if (!area) return;
@@ -4297,6 +4310,18 @@ async function saveEditor() {
 }
 
 function parseCsv(text, sep) {
+  const rows = readCsvRows(text, sep);
+  if (!rows.length) rows.push([""]);
+  const width = Math.max(1, ...rows.map((r) => r.length));
+  return rows.map((r) => {
+    const next = r.slice();
+    while (next.length < width) next.push("");
+    return next;
+  });
+}
+
+/** The rows of a CSV text as written: each as wide as it is in the file. */
+function readCsvRows(text, sep) {
   const rows = [];
   let row = [];
   let cell = "";
@@ -4350,23 +4375,46 @@ function parseCsv(text, sep) {
     row.push(cell);
     rows.push(row);
   }
-  if (!rows.length) rows.push([""]);
-  const width = Math.max(1, ...rows.map((r) => r.length));
-  return rows.map((r) => {
-    const next = r.slice();
-    while (next.length < width) next.push("");
-    return next;
-  });
+  return rows;
 }
 
-function serializeCsv(rows, sep) {
-  return rows.map((row) => row.map((value) => {
-    const cell = String(value ?? "");
-    if (/["\r\n]/.test(cell) || cell.includes(sep)) {
-      return `"${cell.replace(/"/g, '""')}"`;
+/** How a CSV text is written: its byte order mark, line breaks, whether it ends with one, and
+ *  how wide each row is (the editor shows every row as wide as the widest). */
+function csvShape(text, sep) {
+  const input = String(text || "");
+  const widths = readCsvRows(input, sep).map((row) => row.length);
+  const firstBreak = input.indexOf("\n");
+  return {
+    bom: input.startsWith("\uFEFF") ? "\uFEFF" : "",
+    eol: firstBreak > 0 && input[firstBreak - 1] === "\r" ? "\r\n" : "\n",
+    finalBreak: /\n$/.test(input),
+    widths,
+    width: Math.max(1, ...widths),
+  };
+}
+
+/** Rows as CSV text. With the file's shape, it is written the same way: rows keep their own
+ *  width (unless columns were added or removed), and the line breaks and BOM stay. */
+function serializeCsv(rows, sep, shape) {
+  const width = Math.max(0, ...rows.map((row) => row.length));
+  const sameColumns = !!shape && width === shape.width;
+  const lines = rows.map((row, index) => {
+    let cells = row;
+    if (sameColumns && index < shape.widths.length) {
+      let end = row.length;
+      while (end > shape.widths[index] && String(row[end - 1] ?? "") === "") end -= 1;
+      cells = row.slice(0, end);
     }
-    return cell;
-  }).join(sep)).join("\n");
+    return cells.map((value) => {
+      const cell = String(value ?? "");
+      if (/["\r\n]/.test(cell) || cell.includes(sep)) {
+        return `"${cell.replace(/"/g, '""')}"`;
+      }
+      return cell;
+    }).join(sep);
+  });
+  if (!shape) return lines.join("\n");
+  return shape.bom + lines.join(shape.eol) + (shape.finalBreak && lines.length ? shape.eol : "");
 }
 
 function readCsvGrid(wrap) {
@@ -4404,7 +4452,7 @@ function mutateCsvGrid(action) {
   } else if (action === "del-col") {
     if (width > 1) rows = rows.map((row) => row.slice(0, -1));
   }
-  ed.content = serializeCsv(rows, ed.sep);
+  ed.content = serializeCsv(rows, ed.sep, ed.shape);
   ed.dirty = ed.content !== ed.original;
   paintTextEditor();
 }
