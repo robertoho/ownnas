@@ -2,7 +2,7 @@
 
 What changed in each version of the OwnNAS server. The apps say what is new in their own stores.
 
-## Unreleased
+## 0.9.38
 
 Faster:
 - Agents setting many cells in a big spreadsheet: the sheet is now read and written once instead of once per cell. Setting 10,000 cells in a 30,000-row sheet went from minutes to about a second.
