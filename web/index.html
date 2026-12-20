@@ -356,6 +356,10 @@
           <button id="update-pill-open" type="button" title="Open Settings → Updates"><span class="update-dot" aria-hidden="true"></span><span id="update-pill-text"></span><span id="update-pill-short"></span></button>
           <button id="update-pill-later" type="button" class="update-pill-later" title="Remind me in a week" aria-label="Remind me in a week">✕</button>
         </span>
+        <span id="due-pill" class="update-pill due-pill" hidden>
+          <button id="due-pill-open" type="button" title="Deadlines in your records: expiries, services, renewals"><span class="update-dot" aria-hidden="true"></span><span id="due-pill-text"></span></button>
+          <button id="due-pill-later" type="button" class="update-pill-later" title="Hide until something else is due" aria-label="Hide until something else is due">✕</button>
+        </span>
         <span id="trash-pill" class="update-pill trash-pill" hidden>
           <button id="trash-pill-open" type="button" title="Open the Trash"><span id="trash-pill-text"></span><span id="trash-pill-short"></span></button>
           <button id="trash-pill-empty" type="button" title="Permanently delete what has been in the Trash for over a month">Empty those</button>
@@ -522,6 +526,9 @@
       <label class="smart-option"><input type="checkbox" id="ask-model">
         <span><strong>Match questions by meaning</strong><span id="ask-model-info" class="muted"></span><span id="ask-state" class="smart-state"></span></span>
       </label>
+      <label class="smart-option"><input type="checkbox" id="ask-documents">
+        <span><strong>Documents by meaning</strong><span class="muted"> Also reads the words in documents with the same model, so a search lists documents about what you searched for under “Close in meaning”, even without its words or in another language (agents get search_meaning). Reading every document takes a while on a small computer, at the indexing speed.</span><span id="ask-documents-state" class="smart-state"></span></span>
+      </label>
       <fieldset id="ask-languages" class="ask-languages">
         <legend>Languages of descriptions and questions</legend>
         <div id="ask-language-list" class="ask-language-list"></div>
@@ -592,6 +599,10 @@
           </svg>
         </button>
       </div>
+    </div>
+    <div id="preview-changed" class="notes-changed preview-changed" role="alert" hidden>
+      <p>This file was changed somewhere else after you opened it. Saving here would not overwrite that change, so it will be refused: copy what you changed first.</p>
+      <button id="preview-reopen" type="button">Open the new version</button>
     </div>
     <div id="preview-body" class="preview-body"></div>
     <section id="preview-exif" class="preview-exif" hidden>
@@ -971,6 +982,14 @@
   <dialog id="shortcuts-dialog" aria-labelledby="shortcuts-title">
     <h3 id="shortcuts-title">Keyboard shortcuts</h3>
     <div id="shortcuts-list" class="shortcuts-list"></div>
+    <form method="dialog">
+      <button value="cancel" type="submit">Close</button>
+    </form>
+  </dialog>
+  <dialog id="due-dialog" aria-labelledby="due-title">
+    <h3 id="due-title">Due soon</h3>
+    <p class="muted due-hint">Deadlines in your records, soonest first: the date fields each kind marks as due.</p>
+    <ul id="due-list" class="archive-list due-list"></ul>
     <form method="dialog">
       <button value="cancel" type="submit">Close</button>
     </form>

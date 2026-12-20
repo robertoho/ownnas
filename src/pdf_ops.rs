@@ -46,12 +46,26 @@ fn ensure_pdf(root: &Path, rel: &str) -> Result<files::Resolved, FileError> {
     Ok(target)
 }
 
+const LOCKED: &str = "This PDF is locked with a password. Open it with its password in a PDF reader, save a copy without one, and try again.";
+
 fn load_pdf(path: &Path) -> Result<Document, FileError> {
-    Document::load(path).map_err(|_| FileError::Rejected("Could not open the PDF (encrypted or unsupported)"))
+    unlocked(Document::load(path), || fs::read(path).unwrap_or_default())
 }
 
 fn load_pdf_mem(bytes: &[u8]) -> Result<Document, FileError> {
-    Document::load_mem(bytes).map_err(|_| FileError::Rejected("Could not open the PDF (encrypted or unsupported)"))
+    unlocked(Document::load_mem(bytes), || bytes.to_vec())
+}
+
+/// A PDF that could be read: one locked only against changes opens (and loses the lock), one
+/// that needs a password to open is refused, saying so.
+fn unlocked(loaded: lopdf::Result<Document>, bytes: impl FnOnce() -> Vec<u8>) -> Result<Document, FileError> {
+    match loaded {
+        Ok(doc) if doc.is_encrypted() => Err(FileError::Rejected(LOCKED)),
+        Ok(doc) => Ok(doc),
+        Err(lopdf::Error::InvalidPassword) => Err(FileError::Rejected(LOCKED)),
+        Err(_) if bytes().windows(8).any(|window| window == b"/Encrypt") => Err(FileError::Rejected(LOCKED)),
+        Err(_) => Err(FileError::Rejected("Could not open the PDF: it is damaged, or made in a way OwnNAS cannot read")),
+    }
 }
 
 fn stem_of(path: &Path) -> String {
@@ -461,6 +475,103 @@ fn resolve_named_destinations(doc: &mut Document) {
     }
 }
 
+/// The form fields of files being joined, gathered into one form.
+#[derive(Default)]
+struct Form {
+    fields: Vec<Object>,
+    /// Field names taken, so a field of a later file with the same name gets its own.
+    names: BTreeSet<Vec<u8>>,
+    /// How fields are drawn: the first file's, with the fonts of all.
+    appearance: Option<Object>,
+    fonts: lopdf::Dictionary,
+    resources: lopdf::Dictionary,
+    need_appearances: bool,
+    /// Objects that held the files' forms, now in this one.
+    parts: BTreeSet<ObjectId>,
+}
+
+impl Form {
+    fn take(&mut self, doc: &mut Document) {
+        let resolve = |doc: &Document, object: &Object| -> Option<lopdf::Dictionary> {
+            match object {
+                Object::Reference(id) => doc.get_dictionary(*id).ok().cloned(),
+                Object::Dictionary(dict) => Some(dict.clone()),
+                _ => None,
+            }
+        };
+        let Some(found) = doc.catalog().ok().and_then(|catalog| catalog.get(b"AcroForm").ok()).cloned() else { return };
+        if let Object::Reference(id) = found {
+            self.parts.insert(id);
+        }
+        let Some(acro) = resolve(doc, &found) else { return };
+        let fields: Vec<Object> = match acro.get(b"Fields") {
+            Ok(Object::Reference(id)) => {
+                self.parts.insert(*id);
+                doc.get_object(*id).and_then(Object::as_array).cloned().unwrap_or_default()
+            }
+            Ok(Object::Array(fields)) => fields.clone(),
+            _ => Vec::new(),
+        };
+        for field in &fields {
+            let Ok(id) = field.as_reference() else { continue };
+            let Ok(dict) = doc.get_dictionary_mut(id) else { continue };
+            if let Ok(name) = dict.get(b"T").and_then(Object::as_str).map(<[u8]>::to_vec) {
+                let mut unique = name.clone();
+                let mut number = 2;
+                while self.names.contains(&unique) {
+                    unique = [name.as_slice(), format!(" ({number})").as_bytes()].concat();
+                    number += 1;
+                }
+                if unique != name {
+                    dict.set("T", Object::String(unique.clone(), lopdf::StringFormat::Literal));
+                }
+                self.names.insert(unique);
+            }
+        }
+        self.fields.extend(fields);
+        if self.appearance.is_none() {
+            self.appearance = acro.get(b"DA").ok().cloned();
+        }
+        self.need_appearances |= matches!(acro.get(b"NeedAppearances"), Ok(Object::Boolean(true)));
+        if let Some(resources) = acro.get(b"DR").ok().and_then(|resources| resolve(doc, resources)) {
+            for (key, value) in resources.iter() {
+                if key.as_slice() == b"Font" {
+                    for (name, font) in resolve(doc, value).unwrap_or_default().iter() {
+                        if !self.fonts.has(name) {
+                            self.fonts.set(name.clone(), font.clone());
+                        }
+                    }
+                } else if !self.resources.has(key) {
+                    self.resources.set(key.clone(), value.clone());
+                }
+            }
+        }
+    }
+
+    /// The joined form, if any file had one. Signatures are left out: joining changes what
+    /// was signed.
+    fn dictionary(&self) -> Option<lopdf::Dictionary> {
+        if self.fields.is_empty() {
+            return None;
+        }
+        let mut form = lopdf::dictionary! { "Fields" => self.fields.clone() };
+        let mut resources = self.resources.clone();
+        if !self.fonts.is_empty() {
+            resources.set("Font", self.fonts.clone());
+        }
+        if !resources.is_empty() {
+            form.set("DR", resources);
+        }
+        if let Some(appearance) = &self.appearance {
+            form.set("DA", appearance.clone());
+        }
+        if self.need_appearances {
+            form.set("NeedAppearances", true);
+        }
+        Some(form)
+    }
+}
+
 fn merge_documents(documents: Vec<Document>) -> Result<Document, FileError> {
     let mut max_id = 1u32;
     let mut documents_pages: BTreeMap<ObjectId, Object> = BTreeMap::new();
@@ -468,6 +579,8 @@ fn merge_documents(documents: Vec<Document>) -> Result<Document, FileError> {
     let mut document = Document::with_version("1.5");
     // Each file's top-level bookmarks: the first and last of them.
     let mut bookmarks: Vec<(ObjectId, ObjectId)> = Vec::new();
+    // Every file's form fields, in one form.
+    let mut form = Form::default();
 
     for mut doc in documents {
         // This also numbers the pages in page order, so the page map below is in that order.
@@ -476,6 +589,7 @@ fn merge_documents(documents: Vec<Document>) -> Result<Document, FileError> {
         // Only one file's catalog is kept, and names can clash between files: links and
         // bookmarks that go to a named place go straight to its page instead.
         resolve_named_destinations(&mut doc);
+        form.take(&mut doc);
         let outlines = doc.catalog().ok().and_then(|catalog| catalog.get(b"Outlines").ok()).and_then(|outlines| outlines.as_reference().ok());
         if let Some(root) = outlines.and_then(|id| doc.get_dictionary(id).ok()) {
             let item = |key: &[u8]| root.get(key).and_then(Object::as_reference).ok();
@@ -523,6 +637,7 @@ fn merge_documents(documents: Vec<Document>) -> Result<Document, FileError> {
                 }
             }
             b"Page" | b"Outlines" => {}
+            _ if form.parts.contains(&object_id) => {}
             _ => {
                 document.objects.insert(object_id, object);
             }
@@ -599,6 +714,12 @@ fn merge_documents(documents: Vec<Document>) -> Result<Document, FileError> {
     if let Ok(dictionary) = catalog_obj.as_dict() {
         let mut dictionary = dictionary.clone();
         dictionary.set("Pages", pages_id);
+        match form.dictionary() {
+            Some(form) => dictionary.set("AcroForm", form),
+            None => {
+                dictionary.remove(b"AcroForm");
+            }
+        }
         match outlines_id {
             Some(id) => dictionary.set("Outlines", id),
             None => {
@@ -835,5 +956,76 @@ mod tests {
             item = dict.get(b"Next").and_then(Object::as_reference).ok();
         }
         assert_eq!(pages, [Some(2), Some(5)]);
+    }
+
+    /// A one-page form with a text field named `field` holding `value`.
+    fn form_pdf(field: &str, value: &str) -> Document {
+        let path = std::env::temp_dir().join(format!("ownnas-form-{}-{}.pdf", std::process::id(), rand::random::<u32>()));
+        make_pdf(&path, 1);
+        let mut doc = Document::load(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        let page = doc.get_pages()[&1];
+        let font = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" });
+        let widget = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx", "T" => Object::string_literal(field), "V" => Object::string_literal(value),
+            "Rect" => vec![50.into(), 700.into(), 300.into(), 720.into()], "P" => page,
+        });
+        doc.get_dictionary_mut(page).unwrap().set("Annots", vec![widget.into()]);
+        let catalog = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+        doc.get_dictionary_mut(catalog).unwrap().set("AcroForm", dictionary! {
+            "Fields" => vec![widget.into()], "DA" => Object::string_literal("/Helv 0 Tf 0 g"), "DR" => dictionary! { "Font" => dictionary! { "Helv" => font } },
+        });
+        doc
+    }
+
+    fn form_fields(doc: &Document) -> Vec<(String, String)> {
+        let form = match doc.catalog().unwrap().get(b"AcroForm") {
+            Ok(Object::Reference(id)) => doc.get_dictionary(*id).unwrap(),
+            Ok(Object::Dictionary(form)) => form,
+            _ => return Vec::new(),
+        };
+        let text = |dict: &lopdf::Dictionary, key: &[u8]| dict.get(key).and_then(Object::as_str).map(|text| String::from_utf8_lossy(text).to_string()).unwrap_or_default();
+        form.get(b"Fields").and_then(Object::as_array).unwrap().iter().map(|field| {
+            let field = doc.get_dictionary(field.as_reference().unwrap()).unwrap();
+            (text(field, b"T"), text(field, b"V"))
+        }).collect()
+    }
+
+    #[test]
+    fn merging_keeps_the_forms_of_every_file() {
+        let merged = merge_documents(vec![form_pdf("Name", "Ada"), reordered_pdf(&["Plain", "Pages"], "Plain"), form_pdf("Name", "Bo")]).unwrap();
+        // Fields with the same name would be one field, showing one value: the second is renamed.
+        assert_eq!(form_fields(&merged), [("Name".to_string(), "Ada".to_string()), ("Name (2)".to_string(), "Bo".to_string())]);
+        let form = merged.catalog().unwrap().get(b"AcroForm").unwrap();
+        let form = form.as_dict().or_else(|_| merged.get_dictionary(form.as_reference().unwrap())).unwrap();
+        assert!(form.get(b"DR").is_ok() && form.get(b"DA").is_ok(), "how fields are drawn is kept");
+        let mut bytes = Vec::new();
+        merged.clone().save_to(&mut bytes).unwrap();
+        assert_eq!(form_fields(&Document::load_mem(&bytes).unwrap()).len(), 2, "and saved");
+    }
+
+    #[test]
+    fn locked_pdfs_say_so() {
+        let root = std::env::temp_dir().join(format!("ownnas-pdf-locked-{}-{}", std::process::id(), rand::random::<u32>()));
+        fs::create_dir_all(&root).unwrap();
+        for (name, user_password) in [("locked.pdf", "secret"), ("restricted.pdf", "")] {
+            make_pdf(&root.join(name), 2);
+            let mut doc = Document::load(root.join(name)).unwrap();
+            let id = Object::string_literal(b"0123456789abcdef".to_vec());
+            doc.trailer.set("ID", vec![id.clone(), id]);
+            let state = lopdf::EncryptionState::try_from(lopdf::EncryptionVersion::V2 { document: &doc, owner_password: "owner", user_password, key_length: 128, permissions: lopdf::Permissions::all() }).unwrap();
+            doc.encrypt(&state).unwrap();
+            doc.save(root.join(name)).unwrap();
+        }
+        make_pdf(&root.join("open.pdf"), 1);
+        let result = pdf_merge(&root, &["open.pdf".into(), "locked.pdf".into()]);
+        let Err(FileError::Rejected(message)) = result else { panic!("refused: {:?}", result.map_err(|err| format!("{err:?}"))) };
+        assert!(message.contains("password"), "{message}");
+        let Err(FileError::Rejected(message)) = pdf_info(&root, "locked.pdf") else { panic!("refused") };
+        assert!(message.contains("password"), "{message}");
+        // Locked only against changes (no password to open it): it opens, and is joined.
+        let merged = pdf_merge(&root, &["open.pdf".into(), "restricted.pdf".into()]).unwrap();
+        assert_eq!(pdf_info(&root, &merged).unwrap().pages, 3);
+        let _ = fs::remove_dir_all(&root);
     }
 }

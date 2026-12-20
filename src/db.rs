@@ -974,6 +974,7 @@ fn migrate(conn: &Connection) -> Result<(), String> {
     }
     crate::folder_notes::ensure(conn)?;
     crate::folder_ask::ensure(conn)?;
+    crate::doc_meaning::ensure(conn)?;
     // An index database deleted to be rebuilt: the name index is not complete any more.
     conn.execute(
         "DELETE FROM settings WHERE key = ?1 AND NOT EXISTS (SELECT 1 FROM file_index)",

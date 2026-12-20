@@ -2008,7 +2008,31 @@ function closePreview(force = false) {
 function clearEditor() {
   state.editor?.destroy?.();
   state.editor = null;
+  $("preview-changed").hidden = true;
 }
+
+// A file open in an editor and changed somewhere else (an agent, another person, a program on
+// the disk): the change feed says so, and the file's hash, unlike the one the editor opened (or
+// last saved), says it is not this page's own save.
+async function checkOpenFile(path) {
+  const editor = state.editor;
+  if (!editor || editor.path !== path || !editor.hash) return;
+  if (editor.saving) { setTimeout(() => checkOpenFile(path), 1500); return; }
+  const known = typeof editor.hash === "function" ? editor.hash() : editor.hash;
+  let now = null;
+  try { now = (await api(`/api/hash?path=${encodeURIComponent(path)}`)).sha256; } catch { return; }
+  if (state.editor !== editor || editor.saving || !known || !now) return;
+  const current = typeof editor.hash === "function" ? editor.hash() : editor.hash;
+  if (now.toLowerCase() !== String(current).toLowerCase()) $("preview-changed").hidden = false;
+}
+
+$("preview-reopen").addEventListener("click", () => {
+  const editor = state.editor, entry = state.current;
+  if (!entry) return;
+  if (editor?.dirty && !window.confirm("Open the new version, and discard your unsaved edits?")) return;
+  closePreview(true);
+  openFileByPath(entry.path).catch((err) => toast(err.message, true));
+});
 
 function setPreviewFullscreen(on) {
   const preview = $("preview");
@@ -3475,7 +3499,7 @@ async function openEntry(entry) {
       let expectedHash = response.headers.get('x-xlsx-hash');
       if (!expectedHash) throw new Error('Spreadsheet version is missing.');
       if (state.current !== entry) return;
-      const editor = { dirty: false, destroy: null };
+      const editor = { dirty: false, destroy: null, path: entry.path, hash: () => expectedHash, saving: false };
       const mounted = module.mountXlsxEditor(body, bytes, {
         readonly: !write || inTrashPath(entry.path),
         name: entry.name,
@@ -3484,8 +3508,11 @@ async function openEntry(entry) {
         onSave: async data => {
           let binary = '';
           for (let i = 0; i < data.length; i += 8192) binary += String.fromCharCode(...data.subarray(i, i + 8192));
-          const result = await api('/api/write-xlsx', { method: 'POST', json: { path: entry.path, data: btoa(binary), expected_hash: expectedHash } });
-          expectedHash = result.hash;
+          editor.saving = true;
+          try {
+            const result = await api('/api/write-xlsx', { method: 'POST', json: { path: entry.path, data: btoa(binary), expected_hash: expectedHash } });
+            expectedHash = result.hash;
+          } finally { editor.saving = false; }
           if (state.editor === editor) {
             toast('Spreadsheet saved');
             invalidateFolderSizes();
@@ -3507,15 +3534,18 @@ async function openEntry(entry) {
       let expectedHash = response.headers.get('x-odt-hash');
       if (!expectedHash) throw new Error('Document version is missing.');
       if (state.current !== entry) return;
-      const editor = { dirty: false, destroy: null };
+      const editor = { dirty: false, destroy: null, path: entry.path, hash: () => expectedHash, saving: false };
       const mounted = module.mountOdtEditor(body, bytes, {
         readonly: !write || inTrashPath(entry.path),
         onChange: dirty => { editor.dirty = dirty; },
         onSave: async data => {
           let binary = '';
           for (let i = 0; i < data.length; i += 8192) binary += String.fromCharCode(...data.subarray(i, i + 8192));
-          const result = await api('/api/write-odt', { method: 'POST', json: { path: entry.path, data: btoa(binary), expected_hash: expectedHash } });
-          expectedHash = result.hash;
+          editor.saving = true;
+          try {
+            const result = await api('/api/write-odt', { method: 'POST', json: { path: entry.path, data: btoa(binary), expected_hash: expectedHash } });
+            expectedHash = result.hash;
+          } finally { editor.saving = false; }
           if (state.editor === editor) {
             toast('Document saved');
             invalidateFolderSizes();
@@ -3537,15 +3567,18 @@ async function openEntry(entry) {
       let expectedHash = response.headers.get('x-docx-hash');
       if (!expectedHash) throw new Error('Document version is missing.');
       if (state.current !== entry) return;
-      const editor = { dirty: false, destroy: null };
+      const editor = { dirty: false, destroy: null, path: entry.path, hash: () => expectedHash, saving: false };
       const mounted = module.mountDocxEditor(body, bytes, {
         readonly: !write || inTrashPath(entry.path),
         onChange: dirty => { editor.dirty = dirty; },
         onSave: async data => {
           let binary = '';
           for (let i = 0; i < data.length; i += 8192) binary += String.fromCharCode(...data.subarray(i, i + 8192));
-          const result = await api('/api/write-docx', { method: 'POST', json: { path: entry.path, data: btoa(binary), expected_hash: expectedHash } });
-          expectedHash = result.hash;
+          editor.saving = true;
+          try {
+            const result = await api('/api/write-docx', { method: 'POST', json: { path: entry.path, data: btoa(binary), expected_hash: expectedHash } });
+            expectedHash = result.hash;
+          } finally { editor.saving = false; }
           if (state.editor === editor) {
             toast('Document saved');
             invalidateFolderSizes();
@@ -4181,7 +4214,11 @@ function mountTextEditor(body, entry, text) {
     mode: "view",
     dirty: false,
     sep,
-    // How the file is written, so saving changes only what was edited.
+    // How the file is written, so saving changes only what was edited: its character set
+    // (when not UTF-8, such as a CSV from Excel on Windows) and, for tables, its layout.
+    encoding: text.encoding || null,
+    // The version opened (and then saved): a save over a newer file is refused.
+    hash: text.hash || null,
     shape: format === "table" ? csvShape(text.content, sep) : null,
     saving: false,
   };
@@ -4288,7 +4325,8 @@ async function saveEditor() {
   ed.saving = true;
   paintTextEditor();
   try {
-    await api("/api/write", { method: "POST", json: { path: ed.path, content: ed.content } });
+    const result = await api("/api/write", { method: "POST", json: { path: ed.path, content: ed.content, ...(ed.encoding ? { encoding: ed.encoding } : {}), ...(ed.hash ? { expected_hash: ed.hash } : {}) } });
+    if (result?.hash) ed.hash = result.hash;
     ed.original = ed.content;
     ed.dirty = false;
     ed.saving = false;
@@ -4306,6 +4344,7 @@ async function saveEditor() {
     ed.saving = false;
     paintTextEditor();
     toast(err.message, true);
+    if (/changed somewhere else/.test(err.message)) $("preview-changed").hidden = false;
   }
 }
 
@@ -6541,6 +6580,8 @@ async function followChanges() {
       const shown = state.path;
       const here = (data.changes || []).some((change) => change.path === shown || parentPath(change.path) === shown);
       if (here || data.expired) liveRefreshSoon();
+      const open = state.editor?.path;
+      if (open && (data.changes || []).some((change) => change.path === open)) checkOpenFile(open);
       // Without a watcher the feed only hears about OwnNAS's own changes: fine, just slower to ask.
       if (data.watching === false) await pause(5000);
     } catch {
@@ -6590,6 +6631,8 @@ async function boot() {
   }
   if (!healthTimer) healthTimer = setInterval(() => pollHealthAlerts().catch(() => {}), 10 * 60 * 1000);
   pollTrashReminder();
+  pollDue();
+  if (!dueTimer) dueTimer = setInterval(pollDue, 6 * 60 * 60 * 1000);
   // Things cross the month mark as days go by.
   if (!trashTimer) trashTimer = setInterval(pollTrashReminder, 6 * 60 * 60 * 1000);
   try {
@@ -6913,6 +6956,69 @@ $("agent-pill-open").addEventListener("click", () => {
   openSettings("agents");
   // Seen: it comes back with the next check while changes are still waiting.
   $("agent-pill").hidden = true;
+});
+
+// ---- Deadlines in records (records.rs): what has passed or is coming up ----
+
+const DUE_HIDDEN_KEY = "ownnas-due-hidden";
+let dueTimer = null;
+let dueItems = [];
+
+/// How far off a deadline is, in words.
+function dueWhen(days) {
+  if (days === 0) return "Today";
+  if (days === 1) return "Tomorrow";
+  if (days === -1) return "Yesterday";
+  return days < 0 ? `${-days} days ago` : `In ${days} days`;
+}
+
+async function pollDue() {
+  const pill = $("due-pill");
+  if (!state.me) { pill.hidden = true; return; }
+  let answer;
+  try { answer = await api("/api/due"); } catch { return; }
+  dueItems = answer.due || [];
+  const overdue = dueItems.filter((item) => item.overdue).length;
+  const soon = dueItems.length - overdue;
+  if (!dueItems.length) { pill.hidden = true; return; }
+  const parts = [];
+  if (overdue) parts.push(`${overdue} overdue`);
+  if (soon) parts.push(`${soon} due soon`);
+  $("due-pill-text").textContent = parts.join(" · ");
+  pill.classList.toggle("is-overdue", overdue > 0);
+  // Hidden until the list changes (something new, or a day passes for one overdue).
+  const key = dueItems.map((item) => `${item.path}|${item.field}|${item.date}`).join("\n");
+  pill.dataset.key = key;
+  let hidden = "";
+  try { hidden = localStorage.getItem(DUE_HIDDEN_KEY) || ""; } catch {}
+  pill.hidden = hidden === key;
+  if (!$("due-dialog").open) return;
+  paintDue();
+}
+
+function paintDue() {
+  $("due-list").innerHTML = dueItems.map((item) => `<li>
+    <span class="due-when${item.overdue ? " is-overdue" : ""}" title="${esc(item.date)}">${esc(dueWhen(item.days))}</span>
+    <span class="due-what"><a href="#" data-due-go="${esc(item.path)}" data-due-folder="${item.folder ? 1 : 0}">${esc(item.title)}</a><small>${esc(item.kind)} · ${esc(item.field)} ${esc(item.date)}</small></span>
+  </li>`).join("") || `<li class="muted">Nothing is due.</li>`;
+}
+
+$("due-pill-open").addEventListener("click", () => {
+  paintDue();
+  $("due-dialog").showModal();
+});
+$("due-pill-later").addEventListener("click", () => {
+  const pill = $("due-pill");
+  pill.hidden = true;
+  try { localStorage.setItem(DUE_HIDDEN_KEY, pill.dataset.key || ""); } catch {}
+});
+$("due-list").addEventListener("click", (event) => {
+  const link = event.target.closest("[data-due-go]");
+  if (!link) return;
+  event.preventDefault();
+  $("due-dialog").close();
+  const path = link.dataset.dueGo;
+  (link.dataset.dueFolder === "1" ? go(path) : openFileByPath(path)).catch((err) => toast(err.message, true));
 });
 
 // ---- A reminder when the Trash has held things a long time (they stay until it is emptied) ----
@@ -10444,10 +10550,23 @@ async function runDeepSearch() {
     if (size.min != null) url += `&min_size=${size.min}`;
     if (size.max != null) url += `&max_size=${size.max}`;
     if (state.formats.length) url += `&ext=${encodeURIComponent(state.formats.join(","))}`;
+    state.meaningHits = [];
     const data = await api(url, { signal: controller.signal });
     if (state.searchController !== controller) return;
     state.searchHits = data.hits || [];
     renderSearchHits();
+    // Words only (a size or format narrows by what files are, not what they say).
+    const words = parseSearchTerms(q).words || q;
+    if (words.trim() && !sizeRangeSet(size) && !state.formats.length && !state.meaningOff) {
+      api(`/api/search/meaning?path=${encodeURIComponent(state.path)}&q=${encodeURIComponent(words)}`, { signal: controller.signal })
+        .then((answer) => {
+          if (answer.off) { state.meaningOff = true; return; }
+          if (state.searchController !== null && state.searchController !== controller) return;
+          state.meaningHits = answer.hits || [];
+          if (state.meaningHits.length) renderSearchHits();
+        })
+        .catch(() => {});
+    }
   } catch (err) {
     if (state.searchController !== controller) return;
     if (isCancelError(err)) {
@@ -10477,8 +10596,22 @@ function sortedSearchHits() {
 function renderSearchHits() {
   const box = $("search-results");
   const hits = sortedSearchHits();
-  box.innerHTML = hits.length
-    ? hits.map((hit) => {
+  // Documents close in meaning that the words did not find, below them.
+  const found = new Set(hits.map((hit) => hit.path));
+  const meaning = (state.meaningHits || []).filter((hit) => !found.has(hit.path));
+  const close = meaning.length ? `<div class="search-meaning-head muted" title="Documents whose text is about what you searched for, though they may not have its words (Settings → Indexing → Ask)">Close in meaning</div>${meaning.map(searchHitCard).join("")}` : "";
+  box.innerHTML = (hits.length
+    ? hits.map(searchHitCard).join("")
+    : `<span class="search-message muted">${nothingFound()} under this folder</span>`) + close;
+  observeModelThumbnails(box);
+  box.querySelectorAll("img").forEach((img) => {
+    img.addEventListener("load", () => img.classList.add("loaded"));
+    img.addEventListener("error", () => img.remove());
+    if (img.complete && img.naturalWidth) img.classList.add("loaded");
+  });
+}
+
+function searchHitCard(hit) {
       const kind = hit.dir ? "folder" : (hit.kind || "file");
       const name = hit.name || hit.path.split("/").pop();
       const folder = parentPath(hit.path);
@@ -10501,14 +10634,6 @@ function renderSearchHits() {
           ${extras.join("")}
         </span>
       </button><button class="search-hit-folder" type="button" data-hit-folder="${esc(hit.path)}" title="Open the containing folder (${esc(where)})" aria-label="Open the folder containing ${esc(name)}"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="${ICON_FOLDER}" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg></button></div>`;
-    }).join("")
-    : `<span class="search-message muted">${nothingFound()} under this folder</span>`;
-  observeModelThumbnails(box);
-  box.querySelectorAll("img").forEach((img) => {
-    img.addEventListener("load", () => img.classList.add("loaded"));
-    img.addEventListener("error", () => img.remove());
-    if (img.complete && img.naturalWidth) img.classList.add("loaded");
-  });
 }
 
 function nothingFound() {
@@ -11111,6 +11236,81 @@ function renderFolderNote() {
   });
 }
 
+/// The fields at the top of a Markdown file (its front matter), as `records.rs` reads them: a
+/// kind and its fields, or null when it names no kind. Lists come back as arrays.
+function readRecord(text) {
+  const lines = text.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").split("\n");
+  if (lines[0].trimEnd() !== "---") return null;
+  const end = lines.findIndex((line, at) => at > 0 && /^(---|\.\.\.)\s*$/.test(line));
+  if (end < 0) return null;
+  const unquote = (value) => {
+    value = value.trim();
+    if (/^".*"$/.test(value)) { try { return JSON.parse(value); } catch { return value.slice(1, -1); } }
+    if (/^'.*'$/.test(value)) return value.slice(1, -1).replace(/''/g, "'");
+    return value.replace(/\s#.*$/, "").trim();
+  };
+  const fields = [];
+  for (let at = 1; at < end; at++) {
+    const match = /^([^\s#-][^:]*):(?:\s+(.*))?$/.exec(lines[at]);
+    if (!match) continue;
+    let value = (match[2] || "").trim();
+    let shown;
+    if (/^\[.*\]$/.test(value)) {
+      shown = value.slice(1, -1).split(",").map(unquote).filter(Boolean);
+    } else if (!value) {
+      const items = [];
+      while (at + 1 < end && /^\s*-\s+/.test(lines[at + 1])) items.push(unquote(lines[++at].replace(/^\s*-\s+/, "")));
+      shown = items;
+    } else {
+      shown = unquote(value);
+    }
+    fields.push([match[1].trim(), shown]);
+  }
+  const kind = fields.find(([name]) => name.toLowerCase() === "kind");
+  if (!kind || !kind[1] || Array.isArray(kind[1])) return null;
+  return { kind: kind[1], fields: fields.filter(([name, value]) => !/^(kind|title)$/i.test(name) && (Array.isArray(value) ? value.length : value !== "")) };
+}
+
+/// A folder's kind and fields, shown above its README: what the folder is, at a glance.
+function recordCard(text) {
+  const record = readRecord(text);
+  if (!record) return "";
+  const value = (one) => {
+    const link = /^\[\[(.+)\]\]$/.exec(one);
+    return link ? `<a href="#" data-record-link="${esc(link[1])}">${esc(link[1].split("/").pop())}</a>` : esc(one);
+  };
+  const rows = record.fields.map(([name, shown]) => `<dt>${esc(name)}</dt><dd>${Array.isArray(shown) ? shown.map(value).join(", ") : value(shown)}</dd>`).join("");
+  return `<div class="record-card"><span class="record-kind" title="What this folder is: its kind, from the README's front matter">${esc(record.kind)}</span>${rows ? `<dl>${rows}</dl>` : ""}</div>`;
+}
+
+/// Adds the records that link to a folder to its card: the machines at a place, the licenses
+/// for it, whatever names it in a link field.
+async function showLinkedFrom(card, folder) {
+  let related;
+  try { related = await api(`/api/related?path=${encodeURIComponent(folder)}`); } catch { return; }
+  if (!card.isConnected) return;
+  // Links written by name ([[Acme]]) lead where the server found them; those that lead nowhere say so.
+  for (const link of related.linksTo || []) {
+    const inner = link.written.replace(/^\[\[|\]\]$/g, "");
+    for (const anchor of card.querySelectorAll("[data-record-link]")) {
+      if (anchor.dataset.recordLink !== inner) continue;
+      if (link.path !== undefined) {
+        anchor.dataset.recordLink = link.path;
+        if (link.title) anchor.textContent = link.title;
+      } else {
+        anchor.replaceWith(Object.assign(document.createElement("span"), { textContent: `${inner} (not found)`, className: "muted" }));
+      }
+    }
+  }
+  const incoming = related.linkedFrom || [];
+  if (!incoming.length) return;
+  const shown = incoming.slice(0, 12).map((link) => `<a href="#" data-record-link="${esc(link.path)}" data-record-folder="${link.folder ? 1 : 0}" title="${esc(`${link.kind} · ${link.field}`)}">${esc(link.title)}</a>`).join(", ");
+  const more = incoming.length > 12 ? ` and ${incoming.length - 12} more` : "";
+  let list = card.querySelector("dl");
+  if (!list) { list = document.createElement("dl"); card.append(list); }
+  list.insertAdjacentHTML("beforeend", `<dt>Linked from</dt><dd>${shown}${more}</dd>`);
+}
+
 /// Fills in the README below the description, folded when it is long.
 async function showReadme(readme) {
   const key = `${readme.path}\n${readme.modified}`;
@@ -11122,7 +11322,8 @@ async function showReadme(readme) {
     } else {
       const response = await fetch(`/api/raw?path=${encodeURIComponent(readme.path)}&t=${readme.modified}`, { credentials: "same-origin" });
       if (!response.ok) throw new Error("Could not read the README");
-      html = renderMarkdown(await response.text(), parentPath(readme.path));
+      const text = await response.text();
+      html = recordCard(text) + renderMarkdown(text, parentPath(readme.path));
     }
     readmeCache.set(key, html);
   }
@@ -11131,6 +11332,7 @@ async function showReadme(readme) {
   const body = holder.querySelector(".folder-readme-body");
   body.classList.remove("muted");
   body.innerHTML = html;
+  if (body.querySelector(".record-card")) showLinkedFrom(body.querySelector(".record-card"), parentPath(readme.path));
   const more = holder.querySelector("[data-readme-more]");
   const folded = body.scrollHeight > body.clientHeight + 4;
   more.hidden = !folded;
@@ -11151,6 +11353,15 @@ async function addReadme() {
 $("folder-note").addEventListener("click", (event) => {
   const goTo = event.target.closest("[data-note-go]");
   if (goTo) { go(goTo.dataset.noteGo).catch((err) => toast(err.message, true)); return; }
+  const recordLink = event.target.closest("[data-record-link]");
+  if (recordLink) {
+    event.preventDefault();
+    // A link to a folder (no extension) opens the folder; one to a file opens the file.
+    const target = recordLink.dataset.recordLink.replace(/^\//, "");
+    const folder = recordLink.dataset.recordFolder ? recordLink.dataset.recordFolder === "1" : !/\.[^/.]+$/.test(target);
+    (folder ? go(target) : openFileByPath(target)).catch((err) => toast(err.message, true));
+    return;
+  }
   if (event.target.closest("[data-readme-open]")) { const readme = folderReadme(); if (readme) openFileByPath(readme.path).catch((err) => toast(err.message, true)); return; }
   const more = event.target.closest("[data-readme-more]");
   if (more) {
@@ -11255,6 +11466,11 @@ async function refreshAskSettings() {
   else if (data.enabled && !data.ready) line = "Waiting for the model…";
   else if (data.enabled) line = index.working ? `Reading descriptions… ${index.ready} of ${index.described}` : `${index.ready} of ${index.described} described folders ready${index.error ? ` (${index.error})` : ""}.`;
   $("ask-state").textContent = line;
+  const documents = data.documents || {};
+  const reading = documents.status || {};
+  $("ask-documents").checked = !!documents.enabled;
+  $("ask-documents").disabled = !admin || !data.enabled;
+  $("ask-documents-state").textContent = !documents.enabled ? "" : !data.enabled ? "Needs matching by meaning, above." : reading.error ? `Stopped: ${reading.error}` : `${reading.working ? "Reading documents… " : ""}${reading.ready || 0} of ${reading.documents || 0} documents read by meaning.`;
   const list = $("ask-language-list");
   // Built again only when it changes, so a refresh never takes a click away.
   const key = `${admin}:${data.languages.join(",")}`;
@@ -11272,7 +11488,7 @@ async function refreshAskSettings() {
   }));
   }
   clearTimeout(refreshAskSettings.timer);
-  if (!$("settings").hidden && !$("settings-indexing").hidden && data.enabled && (!data.ready || index.working)) {
+  if (!$("settings").hidden && !$("settings-indexing").hidden && data.enabled && (!data.ready || index.working || data.documents?.status?.working)) {
     refreshAskSettings.timer = setTimeout(() => refreshAskSettings().catch(() => {}), 1500);
   }
 }
@@ -11287,6 +11503,10 @@ async function saveAskSettings(change) {
 }
 
 $("ask-model").addEventListener("change", (event) => saveAskSettings({ enabled: event.target.checked }));
+$("ask-documents").addEventListener("change", (event) => {
+  state.meaningOff = false;
+  saveAskSettings({ documents: event.target.checked });
+});
 $("ask-language-list").addEventListener("change", () => {
   const languages = [...$("ask-language-list").querySelectorAll("input:checked")].map((input) => input.value);
   saveAskSettings({ languages: languages.length ? languages : ["en"] });

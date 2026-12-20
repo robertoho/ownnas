@@ -223,9 +223,23 @@ export function mountDocxEditor(container, bytes, { readonly = false, onChange =
   const sideOriginals = new Map();
   const PART_BREAK = '\u0000', NAME_BREAK = '\u0001';
   const currentState = () => [toXml(doc), ...[...sideOriginals.keys()].map(name => name + NAME_BREAK + toXml(model.part(name)))].join(PART_BREAK);
-  const history = [currentState()];
-  let historyIndex = 0, savedXml = history[0];
-  const isDirty = () => history[historyIndex] !== savedXml;
+  /* The history keeps the document as it is now, and for each step only what it changed: where,
+   * and the text there before and after. A big document then keeps a long history in little
+   * memory, where a whole copy a step kept only a few steps of it. */
+  let currentXml = currentState(), savedXml = currentXml, historyIndex = 0;
+  const steps = [];
+  /** A string of its own, not a slice that keeps the whole string it came from in memory. */
+  const own = text => text.length > 12 ? JSON.parse(JSON.stringify(text)) : text;
+  const stepBetween = (from, to) => {
+    const most = Math.min(from.length, to.length);
+    let at = 0, end = 0;
+    while (at < most && from.charCodeAt(at) === to.charCodeAt(at)) at++;
+    while (end < most - at && from.charCodeAt(from.length - 1 - end) === to.charCodeAt(to.length - 1 - end)) end++;
+    return { at, before: own(from.slice(at, from.length - end)), after: own(to.slice(at, to.length - end)) };
+  };
+  const forward = (xml, { at, before, after }) => xml.slice(0, at) + after + xml.slice(at + before.length);
+  const backward = (xml, { at, before, after }) => xml.slice(0, at) + before + xml.slice(at + after.length);
+  const isDirty = () => currentXml !== savedXml;
 
   const el = (tag, className, text) => {
     const node = document.createElement(tag);
@@ -831,13 +845,16 @@ export function mountDocxEditor(container, bytes, { readonly = false, onChange =
   function changed({ typing = false } = {}) {
     syncDom();
     const xml = currentState();
-    if (xml === history[historyIndex]) { updateTools(); return; }
-    const now = Date.now(), coalesce = typing && now - typingAt < 800 && historyIndex === history.length - 1 && historyIndex > 0 && history[historyIndex] !== savedXml;
-    history.splice(historyIndex + 1);
-    if (coalesce) history[historyIndex] = xml; else { history.push(xml); historyIndex++; }
+    if (xml === currentXml) { updateTools(); return; }
+    const now = Date.now(), coalesce = typing && now - typingAt < 800 && historyIndex === steps.length && historyIndex > 0 && currentXml !== savedXml;
+    steps.splice(historyIndex);
+    // Typing in quick succession is one step: the last one, made to end here instead.
+    if (coalesce) steps[historyIndex - 1] = stepBetween(backward(currentXml, steps[historyIndex - 1]), xml);
+    else { steps.push(stepBetween(currentXml, xml)); historyIndex++; }
+    currentXml = xml;
     typingAt = typing ? now : 0;
-    let size = history.reduce((sum, entry) => sum + entry.length * 2, 0);
-    while (history.length > 2 && (history.length > 50 || size > 20 * 1024 * 1024)) { size -= history.shift().length * 2; historyIndex--; }
+    let size = steps.reduce((sum, step) => sum + (step.before.length + step.after.length) * 2, 0);
+    while (steps.length > 1 && (steps.length > 500 || size > 20 * 1024 * 1024)) { const step = steps.shift(); size -= (step.before.length + step.after.length) * 2; historyIndex--; }
     onChange(isDirty()); status.textContent = isDirty() ? 'Unsaved changes' : 'Saved';
     renumber(); showOutline(); showCounts(); updateTools();
   }
@@ -848,11 +865,13 @@ export function mountDocxEditor(container, bytes, { readonly = false, onChange =
     if (saveButton) saveButton.disabled = saving || !onSave;
   }
   function restore(index) {
-    if (readonly || saving || index < 0 || index >= history.length) return;
+    if (readonly || saving || index < 0 || index > steps.length) return;
     flush();
-    if (index >= history.length) return;
+    if (index > steps.length) return;
     const place = caretPlace();
-    const [main, ...sides] = history[index].split(PART_BREAK);
+    while (historyIndex > index) currentXml = backward(currentXml, steps[--historyIndex]);
+    while (historyIndex < index) currentXml = forward(currentXml, steps[historyIndex++]);
+    const [main, ...sides] = currentXml.split(PART_BREAK);
     const xml = parseXml(main);
     doc.replaceChild(doc.importNode(xml.documentElement, true), doc.documentElement);
     const sideStates = new Map(sides.map(entry => [entry.slice(0, entry.indexOf(NAME_BREAK)), entry.slice(entry.indexOf(NAME_BREAK) + 1)]));
@@ -1701,7 +1720,7 @@ export function mountDocxEditor(container, bytes, { readonly = false, onChange =
     if (readonly) return;
     const range = selectionRange();
     toolbar.querySelectorAll('button, select, input').forEach(n => { n.disabled = saving; });
-    undoButton.disabled = saving || (historyIndex === 0 && !syncTimer); redoButton.disabled = saving || historyIndex === history.length - 1;
+    undoButton.disabled = saving || (historyIndex === 0 && !syncTimer); redoButton.disabled = saving || historyIndex === steps.length;
     saveButton.disabled = saving || !onSave || !(isDirty() || syncTimer);
     painterButton.setAttribute('aria-pressed', String(!!painter));
     const tracked = hasTracked();
@@ -1761,7 +1780,7 @@ export function mountDocxEditor(container, bytes, { readonly = false, onChange =
     if (readonly || saving || destroyed || !onSave) return;
     flush(); syncDom();
     if (!isDirty()) return;
-    saving = true; const snapshot = history[historyIndex]; typingAt = 0;
+    saving = true; const snapshot = currentXml; typingAt = 0;
     page.setAttribute('contenteditable', 'false'); updateTools(); status.textContent = 'Saving…';
     try {
       await onSave(model.export());

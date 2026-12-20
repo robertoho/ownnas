@@ -43,7 +43,7 @@ The whole page is one editing surface, so selections run freely across text and 
 Shortcuts (Ctrl or Cmd): S save, Z undo, Shift+Z or Y redo, B, I, U, K link, F find, H replace,
 Enter page break, Shift+7 numbered list, Shift+8 bulleted list. Shift+Enter is a line break.
 
-Undo and redo keep up to 50 snapshots, trimmed to a 20 MB target.
+Undo and redo keep up to 500 steps, each only the stretch of XML it changed, trimmed to a 20 MB target.
 
 ## In OwnNAS
 

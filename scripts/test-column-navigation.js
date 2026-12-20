@@ -13,6 +13,11 @@ const context = {columnGeneration:0,columnEntries:new Map(),state:{path:'Project
 vm.createContext(context);
 vm.runInContext(source.slice(source.indexOf("const FOLDER_ICONS ="), source.indexOf("function sortedEntries(")), context);
 vm.runInContext(source.slice(source.indexOf('async function renderColumns()'),source.indexOf('async function api(')),context);
+// The "Loading…" indicator while the folders above are listed.
+const loadingShown = [];
+Object.assign(context, {loadingToken:0, loadingTimer:0, LOADING_DELAY:180, setTimeout, clearTimeout, fileIconName:entry=>entry.kind,
+  showFilesLoading:on=>loadingShown.push(on)});
+vm.runInContext(source.slice(source.indexOf('function beginFilesLoading()'),source.indexOf('function showFilesLoading(')),context);
 (async()=>{
  await context.renderColumns();
  assert.equal((host.innerHTML.match(/class="finder-column"/g)||[]).length,3);

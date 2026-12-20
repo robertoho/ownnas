@@ -135,6 +135,8 @@ pub struct AppState {
     pub text_index: std::sync::Arc<crate::text_index::TextIndex>,
     /// Folder descriptions read by Ask's model, in the background.
     pub ask: std::sync::Arc<crate::folder_ask::AskIndex>,
+    /// Documents read by Ask's model, so they are found by meaning (`doc_meaning.rs`).
+    pub doc_meaning: std::sync::Arc<crate::doc_meaning::DocIndex>,
     /// Copies of files from before OwnNAS saved over them (`versions.rs`).
     pub versions: PathBuf,
     /// Files uploaded with `flush=later`, not yet made sure of on the disk.
@@ -239,7 +241,7 @@ impl AttemptGate {
 
 #[path = "http_ask.rs"]
 mod ask_routes;
-pub(crate) use ask_routes::answer_question;
+pub(crate) use ask_routes::{answer_question, documents_by_meaning};
 
 pub fn new_state(
     root: PathBuf,
@@ -297,6 +299,7 @@ pub fn new_state(
         file_index: std::sync::Arc::default(),
         text_index: std::sync::Arc::default(),
         ask: std::sync::Arc::default(),
+        doc_meaning: std::sync::Arc::default(),
         versions: crate::versions::store_dir(&data_dir),
         unflushed: std::sync::Mutex::default(),
         flushing: tokio::sync::Mutex::const_new(()),
@@ -492,6 +495,8 @@ pub fn router(state: std::sync::Arc<AppState>) -> Router {
         .route("/api/trash/summary", get(trash_summary))
         .route("/api/bookmarks", get(list_bookmarks).post(add_bookmark).delete(remove_bookmark))
         .route("/api/recent", get(list_recent).post(touch_recent))
+        .route("/api/due", get(list_due))
+        .route("/api/related", get(list_related))
         .route("/api/search", get(search))
         .route("/api/usage", get(folder_usage))
         .route("/api/hash", get(file_hash))
@@ -527,6 +532,7 @@ pub fn router(state: std::sync::Arc<AppState>) -> Router {
         .route("/api/folder-note", get(ask_routes::get_note).post(ask_routes::set_note))
         .route("/api/folder-note/suggest", get(ask_routes::suggest))
         .route("/api/ask", get(ask_routes::ask))
+        .route("/api/search/meaning", get(ask_routes::search_meaning))
         .route("/api/ask/settings", get(ask_routes::settings).post(ask_routes::set_settings))
         .route("/api/protect", post(set_protection))
         .route("/api/annotations", get(get_annotations).post(ack_annotations))
@@ -889,6 +895,7 @@ impl From<FileError> for ApiError {
             FileError::InvalidName => ApiError::new(StatusCode::BAD_REQUEST, "That name is not allowed"),
             FileError::Cancelled => ApiError::new(StatusCode::BAD_REQUEST, "Cancelled"),
             FileError::Rejected(message) => ApiError::new(StatusCode::BAD_REQUEST, message),
+            FileError::Changed => ApiError::new(StatusCode::CONFLICT, "This file was changed somewhere else after you opened it, so it was not saved over. Copy your changes, open the file again, and make them there."),
             FileError::Io(message) => ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message),
         }
     }
@@ -975,6 +982,13 @@ struct CreateBody {
 struct WriteBody {
     path: String,
     content: String,
+    /// The character set the file was opened in, when not UTF-8 (as the preview named it).
+    #[serde(default)]
+    encoding: Option<String>,
+    /// The SHA-256 of the file as it was opened (as the preview gave it): not saved over a
+    /// newer file.
+    #[serde(default)]
+    expected_hash: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -6006,17 +6020,29 @@ async fn write_entry(
     let root = state.root.clone();
     let path = body.path.clone();
     let content = body.content;
+    let encoding = match body.encoding.as_deref().filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case("utf-8")) {
+        Some(name) => Some(crate::text_encoding::by_name(name).ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "OwnNAS cannot save text in that character set"))?),
+        None => None,
+    };
     let keep = keeper(&state, &user, "edit");
-    tokio::task::spawn_blocking(move || {
+    let expected = body.expected_hash.clone();
+    let hash = tokio::task::spawn_blocking(move || {
+        // Not kept in the history when the save is refused: nothing changes.
+        if let Some(expected) = &expected {
+            let now = files::sha256_file(&root, &path).unwrap_or_default();
+            if !now.eq_ignore_ascii_case(expected) {
+                return Err(FileError::Changed);
+            }
+        }
         keep_at(&root, &path, &keep);
-        files::write_text_file(&root, &path, &content)
+        files::write_text_file_as(&root, &path, &content, encoding, expected.as_deref())
     })
         .await
         .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "Could not save the file"))?
         .map_err(ApiError::from)?;
     invalidate_sizes(&state, &parent_rel_path(&body.path));
     record(&state, &user, "edit-file", &body.path);
-    Ok(Json(json!({ "ok": true })))
+    Ok(Json(json!({ "ok": true, "hash": hash })))
 }
 
 #[derive(Deserialize)]
@@ -10491,6 +10517,48 @@ async fn remove_bookmark(
     Ok(Json(json!({ "ok": true })))
 }
 
+/// Deadlines in the records the account can reach that have passed or come within each kind's
+/// notice (`records.rs`), soonest first.
+async fn list_due(State(state): State<std::sync::Arc<AppState>>, headers: HeaderMap) -> Result<impl IntoResponse, ApiError> {
+    let (_, access) = require_access(&state, &headers)?;
+    let (files, more) = {
+        let conn = state.db.lock().unwrap_or_else(|err| err.into_inner());
+        crate::records::markdown_files(&conn, "").map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err))?
+    };
+    let root = state.root.clone();
+    let due = tokio::task::spawn_blocking(move || {
+        let library = crate::records::gather(&root, files, more, &|rel: &str| access.holds(rel));
+        let today = chrono::Local::now().date_naive();
+        let due: Vec<serde_json::Value> = library.due(today, None).iter().take(500).map(|due| due.to_json()).collect();
+        json!({ "today": today.to_string(), "due": due })
+    })
+    .await
+    .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "Could not read the records"))?;
+    Ok(Json(due))
+}
+
+/// The records that link to a folder or file, and what its own record links to, among the
+/// records the account can reach (`records.rs`).
+async fn list_related(State(state): State<std::sync::Arc<AppState>>, headers: HeaderMap, Query(query): Query<PathQuery>) -> Result<impl IntoResponse, ApiError> {
+    let (_, access) = require_access(&state, &headers)?;
+    let target = files::resolve(&state.root, &rel_of(&query.path))?.rel;
+    check_access(&state, &access, &target, Need::Read)?;
+    let (files, more) = {
+        let conn = state.db.lock().unwrap_or_else(|err| err.into_inner());
+        crate::records::markdown_files(&conn, "").map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err))?
+    };
+    let root = state.root.clone();
+    let related = tokio::task::spawn_blocking(move || {
+        let library = crate::records::gather(&root, files, more, &|rel: &str| access.holds(rel));
+        let outgoing: Vec<serde_json::Value> = library.record_at(&target).map(|record| library.links_from(&root, record).iter().map(|link| link.outgoing_json(&library)).collect()).unwrap_or_default();
+        let incoming: Vec<serde_json::Value> = library.links_to(&root, &target).iter().take(200).map(|link| link.incoming_json()).collect();
+        json!({ "path": target, "linksTo": outgoing, "linkedFrom": incoming })
+    })
+    .await
+    .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "Could not read the records"))?;
+    Ok(Json(related))
+}
+
 async fn list_recent(
     State(state): State<std::sync::Arc<AppState>>,
     headers: HeaderMap,
@@ -12249,6 +12317,64 @@ mod tests {
     /// An account limited to some folders (`access.rs`) gets 404 for everything outside them,
     /// 403 for changes in its read-only ones, and lists of only what is inside them, area by area.
     #[tokio::test]
+    async fn text_from_older_windows_programs_is_saved_as_it_came() {
+        let (root, data) = scratch();
+        let state = Arc::new(new_state(root.clone(), data, false, false, false, false, crate::update::UpdateConfig::default()).unwrap());
+        db::create_user(&state.db.lock().unwrap(), "ada", "longenough").unwrap();
+        let app = router(state.clone());
+        std::fs::write(root.join("prices.csv"), b"Caf\xe9;2,50 \x80\r\nTh\xe9;1,80 \x80\r\n").unwrap();
+        let login = Request::builder().method("POST").uri("/api/login").header("content-type", "application/json").header("x-ownnas", "1")
+            .body(Body::from(json!({ "username": "ada", "password": "longenough" }).to_string())).unwrap();
+        let response = app.clone().oneshot(login).await.unwrap();
+        let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string();
+        let send = |method: &str, uri: &str, body: Option<serde_json::Value>| {
+            let request = Request::builder().method(method).uri(uri).header("cookie", &cookie).header("x-ownnas", "1").header("content-type", "application/json");
+            app.clone().oneshot(request.body(body.map_or_else(Body::empty, |body| Body::from(body.to_string()))).unwrap())
+        };
+        let meta: serde_json::Value = serde_json::from_slice(&body_bytes(send("GET", "/api/meta?path=prices.csv", None).await.unwrap()).await).unwrap();
+        assert_eq!(meta["text"]["content"], "Café;2,50 €\r\nThé;1,80 €\r\n", "{meta}");
+        assert_eq!(meta["text"]["encoding"], "windows-1252");
+        let saved = send("POST", "/api/write", Some(json!({ "path": "prices.csv", "content": "Café;2,90 €\r\nThé;1,80 €\r\n", "encoding": "windows-1252" }))).await.unwrap();
+        assert_eq!(saved.status(), StatusCode::OK);
+        assert_eq!(std::fs::read(root.join("prices.csv")).unwrap(), b"Caf\xe9;2,90 \x80\r\nTh\xe9;1,80 \x80\r\n");
+        let refused = send("POST", "/api/write", Some(json!({ "path": "prices.csv", "content": "Café 😀", "encoding": "windows-1252" }))).await.unwrap();
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        assert!(String::from_utf8_lossy(&body_bytes(refused).await).contains("emoji"));
+        assert_eq!(std::fs::read(root.join("prices.csv")).unwrap(), b"Caf\xe9;2,90 \x80\r\nTh\xe9;1,80 \x80\r\n", "left as it was");
+    }
+
+    #[tokio::test]
+    async fn the_text_editor_does_not_save_over_a_newer_file() {
+        let (root, data) = scratch();
+        let state = Arc::new(new_state(root.clone(), data, false, false, false, false, crate::update::UpdateConfig::default()).unwrap());
+        db::create_user(&state.db.lock().unwrap(), "ada", "longenough").unwrap();
+        let app = router(state.clone());
+        std::fs::write(root.join("plan.txt"), "first").unwrap();
+        let login = Request::builder().method("POST").uri("/api/login").header("content-type", "application/json").header("x-ownnas", "1")
+            .body(Body::from(json!({ "username": "ada", "password": "longenough" }).to_string())).unwrap();
+        let response = app.clone().oneshot(login).await.unwrap();
+        let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string();
+        let send = |method: &str, uri: &str, body: Option<serde_json::Value>| {
+            let request = Request::builder().method(method).uri(uri).header("cookie", &cookie).header("x-ownnas", "1").header("content-type", "application/json");
+            app.clone().oneshot(request.body(body.map_or_else(Body::empty, |body| Body::from(body.to_string()))).unwrap())
+        };
+        let read = |response: Response| async move { serde_json::from_slice::<serde_json::Value>(&body_bytes(response).await).unwrap() };
+        let opened = read(send("GET", "/api/meta?path=plan.txt", None).await.unwrap()).await;
+        let hash = opened["text"]["hash"].as_str().expect("the editor is told which version it opened").to_string();
+        let saved = send("POST", "/api/write", Some(json!({ "path": "plan.txt", "content": "second", "expected_hash": hash }))).await.unwrap();
+        assert_eq!(saved.status(), StatusCode::OK);
+        let next = read(saved).await["hash"].as_str().expect("and the version it saved").to_string();
+        // Saved meanwhile from somewhere else: refused, and that save stays.
+        std::fs::write(root.join("plan.txt"), "from an agent").unwrap();
+        let refused = send("POST", "/api/write", Some(json!({ "path": "plan.txt", "content": "third", "expected_hash": next }))).await.unwrap();
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        assert!(String::from_utf8_lossy(&body_bytes(refused).await).contains("changed somewhere else"));
+        assert_eq!(std::fs::read_to_string(root.join("plan.txt")).unwrap(), "from an agent");
+        // Without a version (an older page): saved as before.
+        assert_eq!(send("POST", "/api/write", Some(json!({ "path": "plan.txt", "content": "fourth" }))).await.unwrap().status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
     async fn an_account_limited_to_folders_reaches_nothing_else() {
         let (root, data) = scratch();
         let state = Arc::new(new_state(root.clone(), data, false, false, false, false, crate::update::UpdateConfig::default()).unwrap());
@@ -13279,6 +13405,204 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agents_find_and_fill_records_by_kind() {
+        let (root, data) = scratch();
+        let state = Arc::new(new_state(root.clone(), data, false, false, false, false, crate::update::UpdateConfig::default()).unwrap());
+        for folder in ["Company/_kinds", "Company/Places/HQ/Licenses", "Company/Places/Rome", "Company/Places/Milan", "Secret"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        let files = [
+            ("Company/_kinds/Location.md", "---\ndefines: Location\ndescription: A place we run\nfields:\n  status: active | planned | closed\n  opened: date\n  bays: number - wash bays\nrequired: status\nfolders: Licenses\n---\nOffices and car washes.\n"),
+            ("Company/Places/HQ/README.md", "---\nkind: Location\nstatus: active\nopened: 2015-01-10\n---\n# Head office\n"),
+            ("Company/Places/Rome/README.md", "---\nkind: Location\nstatus: active\nopened: 2021-04-01\nbays: 6\n---\n# Rome\n\nThe first car wash.\n"),
+            ("Company/notes.md", "No front matter here.\n"),
+            ("Secret/README.md", "---\nkind: Location\nstatus: closed\n---\n"),
+        ];
+        for (path, text) in files {
+            std::fs::write(root.join(path), text).unwrap();
+        }
+        let token = {
+            let mut conn = state.db.lock().unwrap();
+            // As the name index would have them.
+            for (path, _) in files {
+                let name = path.rsplit('/').next().unwrap().to_lowercase();
+                conn.execute("INSERT INTO file_index (path, parent, name_lower, dir, size, mtime, kind) VALUES (?1, '', ?2, 0, 1, 0, 'document')", rusqlite::params![path, name]).unwrap();
+            }
+            db::create_user(&conn, "ada", "longenough").unwrap();
+            let ada_id: i64 = conn.query_row("SELECT id FROM users WHERE username = 'ada'", [], |row| row.get(0)).unwrap();
+            crate::agent_keys::create(&mut conn, &root, ada_id, "records", "write", false, &["Company".to_string()], None, chrono::Utc::now().timestamp()).unwrap().1
+        };
+        let app = router(state.clone());
+        let tool = |name: &'static str, arguments: serde_json::Value| {
+            let request = Request::builder().method("POST").uri("/mcp").header("authorization", format!("Bearer {token}")).header("content-type", "application/json")
+                .body(Body::from(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": arguments } }).to_string())).unwrap();
+            let response = app.clone().oneshot(request);
+            async move {
+                let bytes = body_bytes(response.await.unwrap()).await;
+                let reply: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let text = reply["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string();
+                (reply["result"]["isError"] == true, serde_json::from_str::<serde_json::Value>(&text).unwrap_or(json!(text)))
+            }
+        };
+
+        // The kinds, with their fields and how many records each has (not the one out of reach).
+        let (error, kinds) = tool("list_kinds", json!({})).await;
+        assert!(!error, "{kinds}");
+        let location = &kinds["kinds"][0];
+        assert_eq!(location["name"], "Location");
+        assert_eq!(location["records"], 2);
+        assert_eq!(location["withProblems"], 1, "Rome has no Licenses folder");
+        assert_eq!(location["fields"][0], json!({ "name": "status", "type": "choice", "choices": ["active", "planned", "closed"], "required": true }));
+
+        // Found by their fields, sorted, with what is wrong.
+        let (_, found) = tool("find_records", json!({ "kind": "location", "where": { "opened": { "after": "2020" } } })).await;
+        assert_eq!(found["total"], 1);
+        assert_eq!(found["records"][0]["path"], "Company/Places/Rome");
+        assert_eq!(found["records"][0]["fields"]["bays"], "6");
+        let (_, found) = tool("find_records", json!({ "sort": "-opened", "only_problems": true })).await;
+        assert_eq!(found["records"].as_array().unwrap().iter().map(|record| record["path"].as_str().unwrap()).collect::<Vec<_>>(), ["Company/Places/Rome"]);
+        assert_eq!(found["records"][0]["problems"], json!(["It has no Licenses folder."]));
+        let (error, refused) = tool("find_records", json!({ "kind": "Vehicle" })).await;
+        assert!(error && refused.as_str().unwrap().contains("The kinds are: Location"), "{refused}");
+        let (error, _) = tool("find_records", json!({ "where": { "bays": { "near": 3 } } })).await;
+        assert!(error);
+
+        // Filled in: a folder without a README.md gets one; wrong values change nothing.
+        let (error, refused) = tool("set_fields", json!({ "path": "Company/Places/Milan", "kind": "Location", "fields": { "status": "open", "bays": "many" } })).await;
+        assert!(error, "{refused}");
+        let refused = refused.as_str().unwrap();
+        assert!(refused.contains("status should be one of active, planned, closed") && refused.contains("bays should be a number"), "{refused}");
+        assert!(!root.join("Company/Places/Milan/README.md").exists());
+        let (error, set) = tool("set_fields", json!({ "path": "Company/Places/Milan", "kind": "location", "fields": { "status": "Planned", "bays": 4 } })).await;
+        assert!(!error, "{set}");
+        assert_eq!(set["made"], true);
+        assert_eq!(std::fs::read_to_string(root.join("Company/Places/Milan/README.md")).unwrap(), "---\nkind: Location\nstatus: planned\nbays: 4\n---\n# Milan\n");
+        // Found at once, before the name index sees the new file.
+        let (_, found) = tool("find_records", json!({ "where": { "status": "planned" } })).await;
+        assert_eq!(found["records"][0]["path"], "Company/Places/Milan");
+        // Changed: only the fields named, the rest of the README stays; the old text is kept.
+        let (error, set) = tool("set_fields", json!({ "path": "Company/Places/Rome", "fields": { "bays": null, "opened": "2021-05-01" } })).await;
+        assert!(!error, "{set}");
+        assert_eq!(std::fs::read_to_string(root.join("Company/Places/Rome/README.md")).unwrap(), "---\nkind: Location\nstatus: active\nopened: 2021-05-01\n---\n# Rome\n\nThe first car wash.\n");
+        let (_, versions) = tool("list_versions", json!({ "path": "Company/Places/Rome/README.md" })).await;
+        assert!(!versions["versions"].as_array().unwrap().is_empty(), "{versions}");
+        // A plain file, an unknown kind, and a place out of reach are refused.
+        std::fs::write(root.join("Company/report.pdf"), "%PDF-").unwrap();
+        let (error, _) = tool("set_fields", json!({ "path": "Company/report.pdf", "kind": "Location", "fields": { "status": "active" } })).await;
+        assert!(error);
+        let (error, _) = tool("set_fields", json!({ "path": "Company/notes.md", "kind": "Vehicle", "fields": {} })).await;
+        assert!(error);
+        let (error, _) = tool("set_fields", json!({ "path": "Secret", "fields": { "status": "active" } })).await;
+        assert!(error);
+        assert_eq!(std::fs::read_to_string(root.join("Secret/README.md")).unwrap(), "---\nkind: Location\nstatus: closed\n---\n");
+
+        // Listing a record folder says what it is.
+        let (_, listed) = tool("list_folder", json!({ "path": "Company/Places/HQ" })).await;
+        assert_eq!(listed["folder"]["record"]["kind"], "Location");
+        assert_eq!(listed["folder"]["record"]["fields"]["status"], "active");
+
+        // Deadlines: none until a kind marks a field as due.
+        let (_, due) = tool("due_dates", json!({})).await;
+        assert_eq!(due["due"], json!([]));
+        assert!(due["howTo"].is_string());
+        let today = chrono::Local::now().date_naive();
+        let day = |days: i64| (today + chrono::Duration::days(days)).to_string();
+        std::fs::write(root.join("Company/_kinds/License.md"), "---\ndefines: License\nfields:\n  expires: date\n  status: valid | cancelled\ndue: expires\nnotice: 45\ndone when: status = cancelled\n---\n").unwrap();
+        for (name, fields) in [("water.md", format!("expires: {}", day(10))), ("fire.md", format!("expires: {}", day(-3))), ("old.md", format!("expires: {}\nstatus: cancelled", day(-30))), ("later.md", format!("expires: {}", day(200)))] {
+            std::fs::write(root.join("Company/Places/HQ/Licenses").join(name), format!("---\nkind: License\n{fields}\n---\n")).unwrap();
+            crate::records::note_written(&format!("Company/Places/HQ/Licenses/{name}"));
+        }
+        crate::records::note_written("Company/_kinds/License.md");
+        let (error, due) = tool("due_dates", json!({})).await;
+        assert!(!error, "{due}");
+        let listed: Vec<(String, i64)> = due["due"].as_array().unwrap().iter().map(|due| (due["title"].as_str().unwrap().to_string(), due["days"].as_i64().unwrap())).collect();
+        assert_eq!(listed, [("fire".to_string(), -3), ("water".to_string(), 10)]);
+        assert_eq!(due["due"][0]["overdue"], true);
+        let (_, due) = tool("due_dates", json!({ "days": 365, "overdue": false })).await;
+        assert_eq!(due["due"].as_array().unwrap().len(), 2);
+        let (_, kinds) = tool("list_kinds", json!({})).await;
+        assert_eq!(kinds["kinds"][0]["due"], json!(["expires"]));
+
+        // The web app shows the same to people who can reach the records.
+        let login = Request::builder().method("POST").uri("/api/login").header("content-type", "application/json").header("x-ownnas", "1")
+            .body(Body::from(json!({ "username": "ada", "password": "longenough" }).to_string())).unwrap();
+        let cookie = app.clone().oneshot(login).await.unwrap().headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string();
+        let request = Request::builder().method("GET").uri("/api/due").header("cookie", cookie).header("x-ownnas", "1").body(Body::empty()).unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&body_bytes(app.clone().oneshot(request).await.unwrap()).await).unwrap();
+        assert_eq!(reply["due"].as_array().unwrap().iter().map(|due| due["path"].as_str().unwrap()).collect::<Vec<_>>(), ["Company/Places/HQ/Licenses/fire.md", "Company/Places/HQ/Licenses/water.md"]);
+
+        // Where a new file goes: the Licenses folder of the place it names.
+        std::fs::create_dir_all(root.join("Company/Places/Rome/Licenses")).unwrap();
+        let (error, places) = tool("suggest_place", json!({ "name": "Fire certificate Rome 2027.pdf", "kind": "License" })).await;
+        assert!(!error, "{places}");
+        assert_eq!(places["suggested"][0]["folder"], "Company/Places/Rome/Licenses", "{places}");
+        assert_eq!(places["suggested"][0]["can"], "write");
+        assert!(places["suggested"][0]["why"].to_string().contains("Licenses folder of Rome"), "{places}");
+        // A short name (HQ) counts, and the kind is found in the words.
+        let (_, places) = tool("suggest_place", json!({ "name": "HQ license renewal.pdf" })).await;
+        assert_eq!(places["kind"], "License");
+        assert_eq!(places["suggested"][0]["folder"], "Company/Places/HQ/Licenses", "{places}");
+        assert_eq!(places["suggested"][0]["about"]["readme"], serde_json::Value::Null);
+        // About a place, with no kind: the place's folder.
+        let (_, places) = tool("suggest_place", json!({ "name": "Milan opening photos.zip" })).await;
+        assert_eq!(places["suggested"][0]["folder"], "Company/Places/Milan", "{places}");
+        assert_eq!(places["suggested"][0]["about"]["record"]["kind"], "Location");
+        // Nothing to go on; an unknown kind; nothing given.
+        let (_, places) = tool("suggest_place", json!({ "name": "zzqx.bin" })).await;
+        assert!(places["note"].is_string(), "{places}");
+        let (error, _) = tool("suggest_place", json!({ "name": "a.pdf", "kind": "Vehicle" })).await;
+        assert!(error);
+        let (error, _) = tool("suggest_place", json!({})).await;
+        assert!(error);
+
+        // Links: a machine at HQ, by name, and one by path; both ways.
+        std::fs::write(root.join("Company/_kinds/Machine.md"), "---\ndefines: Machine\nfields:\n  site: link\n---\n").unwrap();
+        std::fs::write(root.join("Company/Places/HQ/pump.md"), "---\nkind: Machine\nsite: \"[[HQ]]\"\n---\n").unwrap();
+        std::fs::write(root.join("Company/Places/HQ/dryer.md"), "---\nkind: Machine\nsite: Company/Places/HQ/README.md\n---\n").unwrap();
+        std::fs::write(root.join("Company/Places/HQ/old.md"), "---\nkind: Machine\nsite: \"[[Atlantis]]\"\n---\n").unwrap();
+        for name in ["Company/_kinds/Machine.md", "Company/Places/HQ/pump.md", "Company/Places/HQ/dryer.md", "Company/Places/HQ/old.md"] {
+            crate::records::note_written(name);
+        }
+        let (error, related) = tool("related", json!({ "path": "Company/Places/HQ" })).await;
+        assert!(!error, "{related}");
+        assert_eq!(related["record"]["kind"], "Location");
+        let from: Vec<&str> = related["linkedFrom"].as_array().unwrap().iter().map(|link| link["path"].as_str().unwrap()).collect();
+        assert_eq!(from, ["Company/Places/HQ/dryer.md", "Company/Places/HQ/pump.md"]);
+        let (_, related) = tool("related", json!({ "path": "Company/Places/HQ/old.md" })).await;
+        assert_eq!(related["linksTo"][0]["missing"], true, "{related}");
+        let (_, related) = tool("related", json!({ "path": "Company/Places/HQ/pump.md" })).await;
+        assert_eq!(related["linksTo"][0]["path"], "Company/Places/HQ");
+        assert_eq!(related["linksTo"][0]["title"], "Head office", "the heading names it");
+        let (_, found) = tool("find_records", json!({ "kind": "Machine", "links_to": "Company/Places/HQ", "problems": true })).await;
+        assert_eq!(found["total"], 2, "{found}");
+        let (_, found) = tool("find_records", json!({ "kind": "Machine", "only_problems": true })).await;
+        assert_eq!(found["records"][0]["problems"][0], "site points to [[Atlantis]], which is not in the library.");
+        let (error, _) = tool("related", json!({ "path": "Secret" })).await;
+        assert!(error);
+        let login = Request::builder().method("POST").uri("/api/login").header("content-type", "application/json").header("x-ownnas", "1")
+            .body(Body::from(json!({ "username": "ada", "password": "longenough" }).to_string())).unwrap();
+        let cookie = app.clone().oneshot(login).await.unwrap().headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string();
+        let request = Request::builder().method("GET").uri("/api/related?path=Company%2FPlaces%2FHQ").header("cookie", cookie).header("x-ownnas", "1").body(Body::empty()).unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&body_bytes(app.clone().oneshot(request).await.unwrap()).await).unwrap();
+        assert_eq!(reply["linkedFrom"].as_array().unwrap().len(), 2, "{reply}");
+
+        // Documents by meaning, while it is off: agents are told how to turn it on, the page
+        // hears it is off and stays quiet.
+        let (error, off) = tool("search_meaning", json!({ "query": "pump maintenance" })).await;
+        assert!(error && off.as_str().unwrap().contains("Settings → Indexing → Ask"), "{off}");
+        let login = Request::builder().method("POST").uri("/api/login").header("content-type", "application/json").header("x-ownnas", "1")
+            .body(Body::from(json!({ "username": "ada", "password": "longenough" }).to_string())).unwrap();
+        let cookie = app.clone().oneshot(login).await.unwrap().headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string();
+        let request = Request::builder().method("GET").uri("/api/search/meaning?q=pump").header("cookie", cookie.clone()).header("x-ownnas", "1").body(Body::empty()).unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&body_bytes(app.clone().oneshot(request).await.unwrap()).await).unwrap();
+        assert!(reply["off"].is_string(), "{reply}");
+        let request = Request::builder().method("POST").uri("/api/ask/settings").header("cookie", cookie).header("x-ownnas", "1").header("content-type", "application/json")
+            .body(Body::from(json!({ "documents": true }).to_string())).unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&body_bytes(app.clone().oneshot(request).await.unwrap()).await).unwrap();
+        assert_eq!(reply["documents"]["enabled"], true, "{reply}");
+    }
+
+    #[tokio::test]
     async fn agents_offer_files_for_folders_they_may_only_read() {
         let (root, data) = scratch();
         let state = Arc::new(new_state(root.clone(), data, false, false, false, false, crate::update::UpdateConfig::default()).unwrap());
@@ -13622,7 +13946,7 @@ mod tests {
             out.finish().unwrap().into_inner()
         };
         std::fs::write(root.join("Bots/book.xlsx"), zipped(&[
-            ("xl/workbook.xml", "<workbook><sheets><sheet name=\"Plan\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"),
+            ("xl/workbook.xml", "<workbook xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Plan\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"),
             ("xl/_rels/workbook.xml.rels", "<Relationships><Relationship Id=\"rId1\" Target=\"worksheets/sheet1.xml\"/></Relationships>"),
             ("xl/worksheets/sheet1.xml", "<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c></row></sheetData></worksheet>"),
             ("xl/styles.xml", "<styleSheet><cellXfs count=\"1\"><xf numFmtId=\"0\"/></cellXfs></styleSheet>"),
@@ -13642,6 +13966,45 @@ mod tests {
             statement.query_map([id], |row| row.get(0)).unwrap().map(Result::unwrap).collect()
         };
         assert_eq!(&changes[3..], ["set_cells", "edit_text", "add_paragraphs"], "every change is recorded");
+    }
+
+    #[tokio::test]
+    async fn agents_read_and_change_text_in_its_own_character_set() {
+        let (root, data) = scratch();
+        let state = Arc::new(new_state(root.clone(), data, false, false, false, false, crate::update::UpdateConfig::default()).unwrap());
+        std::fs::create_dir_all(root.join("Bots")).unwrap();
+        std::fs::write(root.join("Bots/prices.csv"), b"Caf\xe9;2,50 \x80\r\n").unwrap();
+        std::fs::write(root.join("Bots/names.txt"), [0xFF, 0xFE, b'J', 0, 0xF6, 0, b'r', 0, b'g', 0]).unwrap();
+        let token = {
+            let mut conn = state.db.lock().unwrap();
+            db::create_user(&conn, "ada", "longenough").unwrap();
+            let ada_id: i64 = conn.query_row("SELECT id FROM users WHERE username = 'ada'", [], |row| row.get(0)).unwrap();
+            crate::agent_keys::create(&mut conn, &root, ada_id, "bot", "write", false, &["Bots".to_string()], None, chrono::Utc::now().timestamp()).unwrap().1
+        };
+        let app = router(state.clone());
+        let tool = |name: &'static str, arguments: serde_json::Value| {
+            let request = Request::builder().method("POST").uri("/mcp").header("host", "nas.example:8443").header("authorization", format!("Bearer {token}")).header("content-type", "application/json")
+                .body(Body::from(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": arguments } }).to_string())).unwrap();
+            let response = app.clone().oneshot(request);
+            async move {
+                let reply: serde_json::Value = serde_json::from_slice(&body_bytes(response.await.unwrap()).await).unwrap();
+                (reply["result"]["isError"] == true, reply["result"]["content"].clone())
+            }
+        };
+        let (error, read) = tool("read_text", json!({ "path": "Bots/prices.csv" })).await;
+        assert!(!error, "{read}");
+        assert_eq!(read[1]["text"], "Café;2,50 €\r\n");
+        let (_, read) = tool("read_text", json!({ "path": "Bots/names.txt" })).await;
+        assert_eq!(read[1]["text"], "Jörg");
+        let (error, answer) = tool("edit_text", json!({ "path": "Bots/prices.csv", "find": "2,50 €", "replace": "2,90 €" })).await;
+        assert!(!error, "{answer}");
+        assert_eq!(std::fs::read(root.join("Bots/prices.csv")).unwrap(), b"Caf\xe9;2,90 \x80\r\n", "in Windows-1252 still");
+        let (error, answer) = tool("edit_text", json!({ "path": "Bots/names.txt", "find": "Jörg", "replace": "Jörg 😀" })).await;
+        assert!(!error, "UTF-16 holds anything: {answer}");
+        assert_eq!(std::fs::read(root.join("Bots/names.txt")).unwrap()[..2], [0xFF, 0xFE]);
+        let (error, answer) = tool("edit_text", json!({ "path": "Bots/prices.csv", "find": "Café", "replace": "Café ☕" })).await;
+        assert!(error && answer.to_string().contains("windows-1252"), "{answer}");
+        assert_eq!(std::fs::read(root.join("Bots/prices.csv")).unwrap(), b"Caf\xe9;2,90 \x80\r\n", "left as it was");
     }
 
     #[tokio::test]

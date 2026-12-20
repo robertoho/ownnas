@@ -66,6 +66,57 @@ function direct(node, local) {
 }
 const flag = value => value === '1' || value === 'true';
 
+/** A cell's text formatted in parts (rich text) as runs of { text, rPr }, or null for text
+ *  formatted all one way (or no text). */
+function richRuns(model, cell) {
+  const type = cell.getAttribute('t');
+  const holder = type === 's' ? model.sharedItems?.[Number(direct(cell, 'v')?.textContent)] : type === 'inlineStr' ? direct(cell, 'is') : null;
+  const parts = holder ? kids(holder, 'r') : [];
+  if (!parts.length) return null;
+  const runs = parts.map(r => ({ text: kids(r, 't').map(t => t.textContent || '').join(''), rPr: direct(r, 'rPr') }));
+  const lead = direct(holder, 't');
+  if (lead?.textContent) runs.unshift({ text: lead.textContent, rPr: null });
+  return runs;
+}
+
+/** Runs for `text`, an edit of the runs' text: a character kept keeps its run's formatting, a
+ *  new one takes the one before it (or after it, at the start). Text mostly new takes the first
+ *  run's formatting, as typing over a whole selection does. */
+function editedRuns(runs, text) {
+  const old = runs.map(run => run.text).join('');
+  const owner = [];
+  runs.forEach((run, index) => { for (let k = 0; k < run.text.length; k++) owner.push(index); });
+  // Which old character each new one is: the longest common subsequence, when it is small
+  // enough to work out, else the common start and end.
+  const from = new Array(text.length).fill(-1);
+  let kept = 0;
+  if ((old.length + 1) * (text.length + 1) <= 4_000_000) {
+    const width = text.length + 1, table = new Uint16Array((old.length + 1) * width);
+    for (let i = old.length - 1; i >= 0; i--) for (let j = text.length - 1; j >= 0; j--) {
+      table[i * width + j] = old[i] === text[j] ? table[(i + 1) * width + j + 1] + 1 : Math.max(table[(i + 1) * width + j], table[i * width + j + 1]);
+    }
+    for (let i = 0, j = 0; i < old.length && j < text.length;) {
+      if (old[i] === text[j]) { from[j++] = i++; kept++; } else if (table[(i + 1) * width + j] >= table[i * width + j + 1]) i++; else j++;
+    }
+  } else {
+    let at = 0, end = 0;
+    while (at < Math.min(old.length, text.length) && old[at] === text[at]) { from[at] = at; at++; }
+    while (end < Math.min(old.length, text.length) - at && old[old.length - 1 - end] === text[text.length - 1 - end]) { from[text.length - 1 - end] = old.length - 1 - end; end++; }
+    kept = at + end;
+  }
+  if (kept * 2 < old.length) return [{ text, rPr: runs[0].rPr }];
+  const look = new Array(text.length);
+  for (let j = 0; j < text.length; j++) look[j] = from[j] >= 0 ? owner[from[j]] : j > 0 ? look[j - 1] : -1;
+  const first = look.find(index => index >= 0) ?? 0;
+  const out = [];
+  for (let j = 0; j < text.length; j++) {
+    const index = look[j] >= 0 ? look[j] : first;
+    if (out.length && out[out.length - 1].index === index) out[out.length - 1].text += text[j];
+    else out.push({ index, text: text[j], rPr: runs[index].rPr });
+  }
+  return out;
+}
+
 function textOf(node) {
   // Phonetic runs (<rPh>) are reading hints, not part of the text.
   return [...node.getElementsByTagNameNS(MAIN, 't')].filter(t => t.parentNode.localName !== 'rPh').map(item => item.textContent || '').join('');
@@ -430,10 +481,10 @@ export function openXlsx(bytes) {
   const relsXml = parseXml(strFromU8(parts['xl/_rels/workbook.xml.rels']), 'Workbook relationships');
   const relationships = new Map([...relsXml.getElementsByTagNameNS(PKG_REL, 'Relationship')]
     .map(rel => [rel.getAttribute('Id'), { target: rel.getAttribute('Target'), type: rel.getAttribute('Type') || '' }]));
-  const sharedStrings = [];
+  const sharedStrings = [], sharedItems = [];
   if (parts['xl/sharedStrings.xml']) {
     const stringsXml = parseXml(strFromU8(parts['xl/sharedStrings.xml']), 'Shared strings');
-    for (const item of stringsXml.getElementsByTagNameNS(MAIN, 'si')) sharedStrings.push(textOf(item));
+    for (const item of stringsXml.getElementsByTagNameNS(MAIN, 'si')) { sharedStrings.push(textOf(item)); sharedItems.push(item); }
   }
   const theme = readTheme(parts);
   const styles = readStyles(parts, theme);
@@ -459,7 +510,7 @@ export function openXlsx(bytes) {
   if (!sheets.length) throw new Error('No readable worksheets were found.');
   const view = direct(direct(workbookXml.documentElement, 'bookViews'), 'workbookView');
   const model = {
-    parts, workbookXml, relsXml, sheets, sharedStrings, styles, date1904,
+    parts, workbookXml, relsXml, sheets, sharedStrings, sharedItems, styles, date1904,
     activeSheet: Math.min(sheets.length - 1, Number(view?.getAttribute('activeTab') || 0)),
     computed: new Map(), failed: new Set(), trees: new Map(), touched: new Set(), stylesTouched: false, edited: false,
     export() { return exportWorkbook(model); },
@@ -1471,13 +1522,13 @@ function sheetLinks(model, sheet) {
     .filter(Boolean);
 }
 
-/** Why rows or columns cannot be inserted into or deleted from a sheet, or null when they can. */
+/** Why rows or columns cannot be inserted into or deleted from a sheet at all, or null when they
+ *  can (pivot tables and threaded comments move with their cells, as everything else does). */
 export function structureBlocked(model, sheet) {
-  const types = new Set(sheetLinks(model, sheet).map(link => link.type));
-  if (types.has('pivotTable')) return 'This sheet has pivot tables; rows and columns cannot be inserted or deleted in it here yet.';
-  if (types.has('threadedComment')) return 'This sheet has threaded comments; rows and columns cannot be inserted or deleted in it here yet.';
   return null;
 }
+
+const THREADED = 'http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments';
 
 /** Turns every shared formula in the workbook into plain ones, so each can move on its own. */
 function unshareAll(model) {
@@ -1508,6 +1559,20 @@ export function restructure(model, index, axis, at, count) {
   const last = axis === 'row' ? LAST_ROW : LAST_COL;
   if (count > 0 && (axis === 'row' ? sheet.maxRow : sheet.maxCol) + count > last) {
     throw new Error(`There is no room to insert ${axis === 'row' ? 'rows' : 'columns'}: cells would be pushed off the end of the sheet.`);
+  }
+  // Pivot tables move as a whole, but rows and columns cannot go into or out of the middle of one
+  // (Excel does not allow that either).
+  const pivots = sheetLinks(model, sheet).filter(link => link.type === 'pivotTable' && model.parts[link.path])
+    .map(link => ({ path: link.path, xml: parseXml(strFromU8(model.parts[link.path]), 'Pivot table') }));
+  for (const pivot of pivots) {
+    const area = parseArea(direct(pivot.xml.documentElement, 'location')?.getAttribute('ref') || '');
+    if (!area) continue;
+    const [lo, hi] = axis === 'row' ? [area.r1, area.r2] : [area.c1, area.c2];
+    const through = count > 0 ? at > lo && at <= hi : !(at - count - 1 < lo || at > hi);
+    if (through) {
+      const name = pivot.xml.documentElement.getAttribute('name') || '';
+      throw new Error(`That would cut through the pivot table ${name}: insert or delete ${axis === 'row' ? 'rows above or below' : 'columns before or after'} it instead.`);
+    }
   }
   // Tables: rows may come and go (a table grows or shrinks), but not their headers; columns inside
   // one become new table columns, or take theirs with them.
@@ -1631,11 +1696,40 @@ export function restructure(model, index, axis, at, count) {
       }
     }
   }
+  for (const pivot of pivots) {
+    const location = direct(pivot.xml.documentElement, 'location');
+    const next = location && moveSqref(location.getAttribute('ref') || '', axis, at, count);
+    if (next) location.setAttribute('ref', next);
+    model.parts[pivot.path] = strToU8(serialize(pivot.xml));
+  }
+  // Pivot tables built from this sheet's cells: their range grows and shrinks as formulas' do, and
+  // Excel reads it again on opening, as what it kept of it is out of date.
+  for (const path of Object.keys(model.parts).filter(name => /^xl\/pivotCache\/pivotCacheDefinition[^/]*\.xml$/.test(name))) {
+    const xml = parseXml(strFromU8(model.parts[path]), 'Pivot cache');
+    let moved = false;
+    for (const source of xml.getElementsByTagNameNS(MAIN, 'worksheetSource')) {
+      if ((source.getAttribute('sheet') || '').toLowerCase() !== sheet.name.toLowerCase() || !source.hasAttribute('ref')) continue;
+      const next = moveSqref(source.getAttribute('ref'), axis, at, count);
+      if (next && next !== source.getAttribute('ref')) { source.setAttribute('ref', next); moved = true; }
+    }
+    if (moved) {
+      xml.documentElement.setAttribute('refreshOnLoad', '1');
+      model.parts[path] = strToU8(serialize(xml));
+    }
+  }
   // Comments move with their cells (and go with them): in their list, and in the VML Excel draws
-  // them with, which is edited as text (Excel's VML is not always well-formed XML).
+  // them with, which is edited as text (Excel's VML is not always well-formed XML). Threaded
+  // comments, kept apart from the plain ones that stand for them, move too, replies and all.
   for (const link of sheetLinks(model, sheet)) {
     if (!model.parts[link.path]) continue;
-    if (link.type === 'comments') {
+    if (link.type === 'threadedComment') {
+      const xml = parseXml(strFromU8(model.parts[link.path]), 'Threaded comments');
+      for (const node of [...xml.getElementsByTagNameNS(THREADED, 'threadedComment')]) {
+        const next = moveSqref(node.getAttribute('ref') || '', axis, at, count);
+        if (next) node.setAttribute('ref', next); else node.remove();
+      }
+      model.parts[link.path] = strToU8(serialize(xml));
+    } else if (link.type === 'comments') {
       const xml = parseXml(strFromU8(model.parts[link.path]), 'Comments');
       for (const node of [...xml.getElementsByTagNameNS(MAIN, 'comment')]) {
         const next = moveSqref(node.getAttribute('ref') || '', axis, at, count);
@@ -4356,16 +4450,19 @@ export function mountXlsxEditor(container, bytes, { readonly = false, name = 'Sp
     }
     s.shared.delete(si);
   }
-  function writeInput(s, row, col, text, touch, styleIndex = null) {
-    writeParsed(s, row, col, parseInput(text, { ...separators, date1904: model.date1904 }), touch, styleIndex);
+  /** `keepRuns`: the cell's text is being edited, so text formatted in parts (rich text) keeps
+   *  its formatting where its characters stay. */
+  function writeInput(s, row, col, text, touch, styleIndex = null, keepRuns = false) {
+    writeParsed(s, row, col, parseInput(text, { ...separators, date1904: model.date1904 }), touch, styleIndex, keepRuns);
   }
   /** Writes an entry as `parseInput` reads one ({ kind, value, format }) into a cell. */
-  function writeParsed(s, row, col, parsed, touch, styleIndex = null) {
+  function writeParsed(s, row, col, parsed, touch, styleIndex = null, keepRuns = false) {
     const ref = refName(row, col);
     const existing = s.cells.get(ref);
     if (parsed.kind === 'empty' && !existing && styleIndex == null) return;
     touch(ref);
     if (existing) unshare(s, existing, touch);
+    const runs = keepRuns && parsed.kind === 'text' && existing ? richRuns(model, existing) : null;
     const cell = cellElement(s, row, col);
     if (styleIndex != null) {
       if (styleIndex) cell.setAttribute('s', String(styleIndex)); else cell.removeAttribute('s');
@@ -4392,10 +4489,20 @@ export function mountXlsxEditor(container, bytes, { readonly = false, name = 'Sp
     } else if (parsed.kind === 'text') {
       cell.setAttribute('t', 'inlineStr');
       const is = doc.createElementNS(MAIN, 'is');
-      const t = doc.createElementNS(MAIN, 't');
-      if (/^\s|\s$|\n/.test(parsed.value)) t.setAttributeNS(XML, 'xml:space', 'preserve');
-      t.textContent = parsed.value;
-      is.append(t);
+      const textNode = text => {
+        const t = doc.createElementNS(MAIN, 't');
+        if (/^\s|\s$|\n/.test(text)) t.setAttributeNS(XML, 'xml:space', 'preserve');
+        t.textContent = text;
+        return t;
+      };
+      if (runs) {
+        for (const run of editedRuns(runs, parsed.value)) {
+          const r = doc.createElementNS(MAIN, 'r');
+          if (run.rPr) r.append(doc.importNode(run.rPr, true));
+          r.append(textNode(run.text));
+          is.append(r);
+        }
+      } else is.append(textNode(parsed.value));
       cell.append(is);
     } else if (!cell.getAttribute('s') || cell.getAttribute('s') === '0') {
       cell.remove();
@@ -5356,7 +5463,7 @@ export function mountXlsxEditor(container, bytes, { readonly = false, name = 'Sp
     const text = editText(anchor.row, anchor.col);
     if (!test(text)) { findNext(1); return; }
     const s = sheet();
-    transaction(touch => writeInput(s, anchor.row, anchor.col, replaced(text), touch));
+    transaction(touch => writeInput(s, anchor.row, anchor.col, replaced(text), touch, null, true));
     findNext(1);
   }
   function replaceAll() {
@@ -5366,7 +5473,7 @@ export function mountXlsxEditor(container, bytes, { readonly = false, name = 'Sp
     const done = structural(() => {
       for (const { index, row, col } of list) {
         const s = model.sheets[index];
-        writeInput(s, row, col, replaced(editText(row, col, s)), ignore);
+        writeInput(s, row, col, replaced(editText(row, col, s)), ignore, null, true);
         model.touched.add(s);
       }
     });
@@ -5888,7 +5995,7 @@ export function mountXlsxEditor(container, bytes, { readonly = false, name = 'Sp
     if (index !== active && model.sheets[index]) showSheet(index);
     if (value !== original && index === active) {
       const s = sheet();
-      transaction(touch => writeInput(s, row, col, value, touch));
+      transaction(touch => writeInput(s, row, col, value, touch, null, true));
     }
     if (dr || dc) move(dr, dc); else selectionChanged();
     if (warning) notice(warning);

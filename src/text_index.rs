@@ -121,6 +121,37 @@ impl Default for TextIndex {
     }
 }
 
+/// When a reader learns to find more in some kinds of file, they are read again: each step, by
+/// number, with the extensions it reads again. The last step done is kept in the settings.
+const READ_AGAIN: [(u32, &[&str]); 6] = [
+    // Every row and column of spreadsheets, not only the first 2000 rows and 60 columns.
+    (2, &crate::documents::WORKBOOK_FORMATS),
+    // Word documents without their deleted (tracked) words, and text boxes once.
+    (3, &crate::documents::WORD_FORMATS),
+    // RTF in its own code page (Cyrillic, Greek, Japanese…), not always as Western.
+    (4, &["rtf"]),
+    // Text files in Windows-1252 or UTF-16, read in their character set.
+    (5, &["csv", "tsv", "txt"]),
+    // Old Word documents with their headers, footnotes, comments and text boxes.
+    (6, &["doc"]),
+    // Pages, Numbers and Keynote, read for the first time.
+    (7, &crate::documents::APPLE_FORMATS),
+];
+
+/// Forgets what was read of files whose reader has improved since, so the next pass reads them
+/// again. Returns how many were forgotten.
+pub fn read_again(conn: &Connection) -> Result<usize, String> {
+    let done = crate::db::get_setting(conn, "text_index_readers")?.and_then(|value| value.parse::<u32>().ok()).unwrap_or(1);
+    let mut forgotten = 0;
+    for (step, extensions) in READ_AGAIN.iter().filter(|(step, _)| *step > done) {
+        for extension in *extensions {
+            forgotten += conn.execute("DELETE FROM content_text WHERE lower(path) GLOB ?1", params![format!("*.{extension}")]).map_err(|err| err.to_string())?;
+        }
+        crate::db::set_setting(conn, "text_index_readers", Some(&step.to_string()))?;
+    }
+    Ok(forgotten)
+}
+
 /// Creates the full-text table. Returns false when SQLite was built without FTS5.
 pub fn ensure(conn: &Connection) -> bool {
     conn.execute_batch(
@@ -164,7 +195,16 @@ impl TextIndex {
         names: Arc<crate::file_index::FileIndex>,
         speed: impl Fn() -> Speed + Send + 'static,
     ) {
-        let available = crate::db::connect(&db_path).map(|conn| ensure(&conn)).unwrap_or(false);
+        let available = crate::db::connect(&db_path)
+            .map(|conn| {
+                let made = ensure(&conn);
+                if made {
+                    // Startup reads every changed file anyway, so these are found in the first pass.
+                    let _ = read_again(&conn);
+                }
+                made
+            })
+            .unwrap_or(false);
         {
             let mut status = self.status.lock().unwrap_or_else(|err| err.into_inner());
             status.ocr = ocr;
@@ -347,10 +387,8 @@ fn read_text(full: &Path, rel: &str, kind: &str, cache_dir: &Path, ocr: bool) ->
             use std::io::Read;
             let mut bytes = Vec::new();
             std::fs::File::open(full).ok()?.take(MAX_TEXT_FILE).read_to_end(&mut bytes).ok()?;
-            if bytes.contains(&0) {
-                return None;
-            }
-            String::from_utf8_lossy(&bytes).into_owned()
+            // In the character set it was written in (UTF-16 and Windows-1252 too).
+            crate::text_encoding::decode(&bytes, true)?.0
         }
         // PDFs and photos share the cache searches used before, so nothing read is read twice.
         "pdf" | "image" => crate::content_index::extract_for_search(full, kind, cache_dir, ocr)?.0,
@@ -499,6 +537,21 @@ mod tests {
         assert_eq!(paths("", "50%"), ["Home/notes.txt"]);
         assert!(paths("Work", "invoice").is_empty(), "only under the folder");
         assert_eq!(search(&conn, "", "ñandú", &crate::search_terms::Formats::default(), 10).unwrap()[0].snippet.as_deref().map(|s| s.contains("Ñandú")), Some(true));
+    }
+
+    #[test]
+    fn improved_readers_read_their_files_again_once() {
+        let conn = conn();
+        add(&conn, "Work/Stock.XLSX", "file", "first rows");
+        add(&conn, "Work/old.ods", "file", "cells");
+        add(&conn, "Work/report.docx", "file", "words");
+        let count = || conn.query_row("SELECT count(*) FROM content_text", [], |row| row.get::<_, i64>(0)).unwrap();
+        add(&conn, "Work/notes.md", "text", "plain");
+        assert_eq!(read_again(&conn).unwrap(), 3);
+        assert_eq!(count(), 1, "only the files whose reader improved are forgotten");
+        add(&conn, "Work/Stock.XLSX", "file", "every row");
+        assert_eq!(read_again(&conn).unwrap(), 0, "once");
+        assert_eq!(count(), 2);
     }
 
     #[test]

@@ -2126,6 +2126,7 @@ button.preview-path:hover { color: var(--text); text-decoration: underline; back
   border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--line));
   background: color-mix(in srgb, var(--accent) 10%, var(--bg-2));
 }
+.preview-changed { margin-top: 0.35rem; }
 .notes-changed p {
   margin: 0;
   font-size: 0.84rem;
@@ -5055,6 +5056,11 @@ body.is-remotes .app > .explorer-status-bar { display: none; }
 .folder-readme.is-open .folder-readme-body { max-height: none; }
 .folder-readme.is-folded:not(.is-open) .folder-readme-body { -webkit-mask-image: linear-gradient(#000 75%, transparent); mask-image: linear-gradient(#000 75%, transparent); }
 .folder-readme-more { margin-top: 0.3rem; font-size: 0.82rem; }
+.record-card { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.35rem 0.8rem; margin: 0 0 0.6rem; padding: 0.45rem 0.6rem; border: 1px solid var(--line); border-radius: 8px; font-size: 0.86rem; }
+.record-kind { font-weight: 600; padding: 0.05rem 0.5rem; border-radius: 999px; background: color-mix(in srgb, var(--accent) 28%, transparent); }
+.record-card dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.15rem 0.7rem; margin: 0; flex: 1 1 16rem; }
+.record-card dt { color: var(--muted); }
+.record-card dd { margin: 0; overflow-wrap: anywhere; }
 .folder-note-tools { display: flex; flex-wrap: wrap; gap: 0.5rem 1rem; align-items: center; }
 .folder-note-leave { display: flex; gap: 0.4rem; align-items: baseline; font-size: 0.88rem; }
 .search-hit-description { font-size: 0.78rem; color: var(--text); opacity: 0.85; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
@@ -5075,3 +5081,16 @@ body.is-remotes .app > .explorer-status-bar { display: none; }
 .ask-languages legend { padding: 0 0.3rem; font-size: 0.88rem; }
 .ask-language-list label { display: flex; flex-direction: row; gap: 0.4rem; align-items: center; margin: 0; }
 .ask-language-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(9rem, 1fr)); gap: 0.25rem 0.8rem; font-size: 0.88rem; }
+
+/* Deadlines in records (records.rs): the status bar's pill and its list. */
+.due-pill.is-overdue #due-pill-open { color: var(--danger); }
+.due-pill .update-dot { background: var(--accent); }
+.due-pill.is-overdue .update-dot { background: var(--danger); }
+.due-list li { display: grid; grid-template-columns: 6.5rem 1fr auto; gap: 0.6rem; align-items: baseline; }
+.due-list .due-when { font-variant-numeric: tabular-nums; }
+.due-list .due-when.is-overdue { color: var(--danger); font-weight: 600; }
+.due-list .due-what { min-width: 0; overflow-wrap: anywhere; }
+.due-list .due-what small { display: block; color: var(--muted); }
+.due-hint { margin-top: 0; font-size: 0.86rem; }
+@media (max-width: 640px) { .due-list li { grid-template-columns: 1fr auto; } .due-list .due-when { grid-column: 1 / -1; } }
+.search-meaning-head { grid-column: 1 / -1; margin: 0.6rem 0 0.1rem; font-size: 0.82rem; font-weight: 600; letter-spacing: 0.02em; }

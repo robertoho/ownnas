@@ -1,10 +1,11 @@
-// NODE_PATH is not used by ESM; override ODT_TEST_DOM to use another jsdom install.
+// NODE_PATH is not used by ESM: set XLSX_TEST_DOM (as for test-xlsx-editor.mjs) to a jsdom/lib/api.js,
+// or ODT_TEST_DOM to use another jsdom for this script only.
 // Browser-only behaviour (the toolbar's formatting commands, Enter and Backspace) is not covered:
 // jsdom has no editing commands. These checks cover rendering, writing edits back, and the package.
 import assert from 'node:assert/strict';
 import { pathToFileURL } from 'node:url';
 import { Buffer } from 'node:buffer';
-const { JSDOM } = await import(pathToFileURL(process.env.ODT_TEST_DOM || '/tmp/ownnas-docx-test/node_modules/jsdom/lib/api.js'));
+const { JSDOM } = await import(pathToFileURL(process.env.ODT_TEST_DOM || process.env.XLSX_TEST_DOM || '/tmp/ownnas-docx-test/node_modules/jsdom/lib/api.js'));
 const dom = new JSDOM('<div id="editor"></div>');
 for (const key of ['window', 'document', 'DOMParser', 'XMLSerializer', 'Event', 'Node', 'NodeFilter', 'getComputedStyle']) globalThis[key] = key === 'window' ? dom.window : dom.window[key];
 const { zipSync, unzipSync, strToU8, strFromU8 } = await import('../web/vendor/three/addons/libs/fflate.module.js');

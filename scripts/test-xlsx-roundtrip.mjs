@@ -28,9 +28,16 @@ const { unzipSync, strFromU8 } = await import('../web/vendor/three/addons/libs/f
 
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'ownnas-xlsx-'));
 execFileSync('python3', [path.join(here, 'xlsx-fixtures.py'), work]);
+// LibreOffice with a profile of its own. With the user's profile, a LibreOffice they have open
+// does the conversions instead (soffice hands them over and exits), and what it saves can differ:
+// it once dropped the Sales sheet's frozen row. The user's profile is left alone, too.
+const profile = pathToFileURL(path.join(work, 'libreoffice-profile')).href;
+const soffice = (...args) => execFileSync(SOFFICE, [`-env:UserInstallation=${profile}`, '--headless', ...args], { stdio: 'ignore' });
 // The same workbook as LibreOffice writes it.
 const libre = path.join(work, 'libre');
-execFileSync(SOFFICE, ['--headless', '--convert-to', 'xlsx:Calc MS Excel 2007 XML', '--outdir', libre, path.join(work, 'rich.xlsx')], { stdio: 'ignore' });
+soffice('--convert-to', 'xlsx:Calc MS Excel 2007 XML', '--outdir', libre, path.join(work, 'rich.xlsx'));
+// The editor can only keep what LibreOffice wrote.
+assert.equal(openpyxlView(path.join(libre, 'rich.xlsx')).freeze, 'A2', "LibreOffice's own copy keeps the frozen row");
 
 const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
 
@@ -197,7 +204,7 @@ function parseCsv(text) {
 /** The values LibreOffice calculates, sheet by sheet (CSV rows). */
 function libreValues(file) {
   const out = fs.mkdtempSync(path.join(work, 'csv-'));
-  execFileSync(SOFFICE, ['--headless', '--convert-to', 'csv:Text - txt - csv (StarCalc):44,34,76,1,,0,false,true,false,false,false,-1', '--outdir', out, file], { stdio: 'ignore' });
+  soffice('--convert-to', 'csv:Text - txt - csv (StarCalc):44,34,76,1,,0,false,true,false,false,false,-1', '--outdir', out, file);
   const sheets = {};
   for (const name of fs.readdirSync(out)) {
     const sheet = name.slice(path.basename(file, '.xlsx').length + 1, -'.csv'.length);
@@ -228,7 +235,7 @@ for (const [label, source] of [['openpyxl', path.join(work, 'rich.xlsx')], ['Lib
   assert.deepEqual(view.notesRules, [['D2:D4', '"Yes,No"'], ['A2:A4', 'containsText', 'a']], `${label}: validation and conditional formatting added`);
   // LibreOffice reads them too: what it saves keeps them.
   const again = path.join(work, `again-${label}`);
-  execFileSync(SOFFICE, ['--headless', '--convert-to', 'xlsx:Calc MS Excel 2007 XML', '--outdir', again, file], { stdio: 'ignore' });
+  soffice('--convert-to', 'xlsx:Calc MS Excel 2007 XML', '--outdir', again, file);
   const reread = openpyxlView(path.join(again, path.basename(file)));
   assert.equal(reread.texts['Sales!B2'], 'Checked twice', `${label}: LibreOffice reads the new comment`);
   assert.equal(reread.texts['Sheet3!A1'], 'First note', `${label}: and the one on the new sheet`);

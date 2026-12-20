@@ -34,6 +34,8 @@ pub enum FileError {
     InvalidName,
     Cancelled,
     Rejected(&'static str),
+    /// Saved from somewhere else since it was opened, so not saved over.
+    Changed,
     Io(&'static str),
 }
 
@@ -389,6 +391,14 @@ pub fn create_file(root: &Path, parent_rel: &str, name: &str, kind: &str) -> Res
 
 /// Overwrites a text file with UTF-8 content (Markdown, CSV, source, etc.).
 pub fn write_text_file(root: &Path, rel: &str, content: &str) -> Result<(), FileError> {
+    write_text_file_as(root, rel, content, None, None).map(|_| ())
+}
+
+/// Saves text in the character set the file was in (`None`: UTF-8), so opening and saving a
+/// file written by an older Windows program changes only what was edited. With `expected`, the
+/// SHA-256 of the file as the editor opened it: a file changed since is left as it is. Gives the
+/// SHA-256 of what was saved.
+pub fn write_text_file_as(root: &Path, rel: &str, content: &str, encoding: Option<&'static encoding_rs::Encoding>, expected: Option<&str>) -> Result<String, FileError> {
     const MAX_BYTES: usize = 1024 * 1024;
     if content.len() > MAX_BYTES {
         return Err(FileError::Rejected(
@@ -424,15 +434,21 @@ pub fn write_text_file(root: &Path, rel: &str, content: &str) -> Result<(), File
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     ));
-    fs::write(&tmp, content.as_bytes()).map_err(map_io)?;
-    if target.full.exists() {
-        fs::remove_file(&target.full).map_err(map_io)?;
+    let bytes = crate::text_encoding::encode(content, encoding).map_err(|_| FileError::Rejected("This file is saved in an older character set, which cannot hold some of the characters typed (such as emoji). Take them out to save it."))?;
+    if let Some(expected) = expected {
+        let now = fs::read(&target.full).map(|old| hex::encode(Sha256::digest(&old))).unwrap_or_default();
+        if !now.eq_ignore_ascii_case(expected) {
+            return Err(FileError::Changed);
+        }
     }
+    let hash = hex::encode(Sha256::digest(&bytes));
+    fs::write(&tmp, bytes).map_err(map_io)?;
+    // Renamed over the file, which replaces it at once (on Windows too).
     if let Err(err) = fs::rename(&tmp, &target.full) {
         let _ = fs::remove_file(&tmp);
         return Err(map_io(err));
     }
-    Ok(())
+    Ok(hash)
 }
 
 pub fn rename_entry(root: &Path, rel: &str, new_name: &str) -> Result<String, FileError> {

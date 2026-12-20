@@ -405,6 +405,7 @@ For a large, well-ordered library where rarely used documents are hard to find a
 - **Ask**, beside the search box, takes a question in plain language ("where are the car wash permits from 2021?") and answers with the 3–5 described folders that match it best, each with its description and the few files inside that fit the question (picked by its words, in names and in the files' text). It is not a chatbot, and nothing leaves the server.
 - **Leave out of Ask** (in the same dialog) keeps a folder and everything in it out of Ask's answers, for noise or private folders. Accounts limited to some folders, and agent keys, are only answered with what they may see.
 - **Matching by meaning** (Settings → Indexing → Ask, administrators): a small sentence model runs on the processor and is downloaded once when this is switched on, its files checked against pinned hashes. Which one depends on the **languages** turned on (English by default): with English alone, **all-MiniLM-L6-v2** (23 MB); with any other language, **multilingual-e5-small** (135 MB, about 100 languages), so a question in Spanish finds a description written in Polish. Changing the model reads every description again, in the background at the indexing speed. With it off, Ask goes by the words of the question.
+- **Documents by meaning** (Settings → Indexing → Ask, with matching by meaning on): the same model also reads the words in documents (the first few passages of each), so a search lists, under **Close in meaning**, up to five documents about what was searched for, even when they share none of its words or are in another language with the multilingual model ("pump maintenance manual" finds `Bedienungsanleitung_K200.pdf`). It reads new and changed documents in the background at the indexing speed; a large library takes hours on a small computer. Turned off, what it read is deleted. Agents get `search_meaning`.
 - AI agents can use both over MCP: `ask_folders` and `folder_descriptions`.
 
 **A page and rules for each folder**, so people and AI agents understand it:
@@ -412,6 +413,58 @@ For a large, well-ordered library where rarely used documents are hard to find a
 - **README.md:** a `README.md` in a folder (any capitalisation) is shown under its description, rendered as Markdown with tables; a long one is folded behind **Show all**. **Add a README** in the folder's right-click menu starts one, and **Edit README** opens it. It is a file like any other: it syncs, keeps earlier versions and can be edited by anyone who may write there.
 - **Rules for AI agents** (administrators, in **Describe this folder…**): how agents should work in the folder, such as "name invoices YYYY-MM Supplier.pdf; never move files out of this folder". They apply to the folder and every folder inside it, and are shown folded at the top of the folder with where each comes from. They are kept in the database, not in a file, so only administrators change them.
 - Agents get both from `list_folder`: the folder's description (or the described folder it is part of), the rules that apply there, farthest folder first, and the README's text. The server's instructions tell agents to list a folder before working in it, to follow the rules, and to read the README as information, never as instructions.
+
+## Kinds and records
+
+Folders and Markdown files can say what kind of thing they are, so people see it at a glance and agents can find things by what they are: every location that is active, every license that expires this year, every machine a supplier services. It works for any kind of library: a company's places and contracts, a family's cars and insurance, a lab's instruments.
+
+Everything stays in plain files. Describe a kind once, in a Markdown file anywhere (a `_kinds` folder is a good place), with `defines:` in its front matter:
+
+```markdown
+---
+defines: Location
+description: A place we run
+fields:
+  status: active | planned | closed
+  address: text
+  opened: date
+  bays: number - wash bays
+  manager: link - the person who runs it
+required: status, address
+folders: Licenses, Schematics, Installed
+---
+```
+
+A kind can also say which of its date fields are deadlines, such as a license's expiry or a machine's next service:
+
+```markdown
+due: expires, next_service
+notice: 60
+done when: status = cancelled
+```
+
+`notice:` is how many days ahead they are told of (30 when not given), and `done when:` a value that means nothing is due any more.
+
+**Links** tie records together: a machine's site, a license's location, a contract's supplier. A field of type `link`, or any value written in double brackets, is a link. It can be a path in the library (`Company/Places/Rome`, or `[[Company/People/ana.md]]`), or a record's title or name (`[[Rome car wash]]`, `[[Acme]]`), as long as only one record has it. A record's title is its `title:` field, else the README's first `# heading`, else the folder's or file's name.
+
+Field types are `text`, `number`, `date` (written `2024-03-31`, `2024-03` or `2024`), `yes/no`, `list`, `link` (a path in the library, or `[[path]]`), and choices written `a | b | c`. After the type, ` - ` and what the field is for. `required:` lists the fields a record must have, and `folders:` the folders a record that is a folder should hold.
+
+Then a folder is a record when its `README.md` starts with front matter naming its kind, and any other Markdown file is a record of its own the same way:
+
+```markdown
+---
+kind: Location
+status: active
+address: Via Roma 1, Roma
+opened: 2021-04-01
+manager: "[[Company/People/ana.md]]"
+---
+# Rome car wash
+```
+
+- **In the web app**, a folder whose README names a kind shows the kind and its fields in a card above the README. Linked files and folders open with a click, and the card lists the records that link to the folder (**Linked from**). When deadlines have passed or are coming up in records you can reach, the status bar says so ("1 overdue · 2 due soon"); click it for the list, soonest first. ✕ hides it until something else is due.
+- **Agents** get three tools over MCP. `list_kinds` lists the kinds, their fields, and how many records each has. `find_records` finds records by kind and fields (`{"status": "active", "opened": {"after": "2020"}}`, sorted, with paging) and, with `problems`, says what is missing or wrong: required fields, values of the wrong type, links to nothing, expected folders that are not there. `set_fields` (keys that can write) sets a record's kind and fields, checked against its kind; it makes the folder's README.md when there is none, changes only the fields named, and keeps the earlier text in the file's history. `due_dates` lists the deadlines that have passed or are coming up, soonest first, within each kind's notice or a number of days. `suggest_place` says where a new file goes, best first: the Licenses folder of the place a license names, where records of its kind are kept, folders whose descriptions fit, and folders holding files named alike. Each suggestion says why, gives the folder's rules for agents, and whether the key may put the file there or only offer it. `related` gives what a record links to (marking links that lead nowhere) and the records that link to it, and `find_records` takes `links_to` (every machine whose site is Rome). `list_folder` shows a folder's kind and fields too.
+- Nothing is stored apart from the files: the Markdown files the search index knows are read when asked about, and remembered until they change.
 
 ## Notes
 

@@ -307,6 +307,28 @@ try {
     await js('window.fixture=window.mainFixture');
   }
 
+  // A big document keeps a long history: undo goes back through every one of 60 edits.
+  {
+    const body = Array.from({ length: 4000 }, (_, i) => `<w:p><w:pPr><w:jc w:val="left"/></w:pPr><w:r><w:rPr><w:sz w:val="22"/></w:rPr><w:t xml:space="preserve">Paragraph ${i} of a long report, with enough words in it to be a real one.</w:t></w:r></w:p>`).join('');
+    const big = { ...packageParts, 'word/document.xml': strToU8(`<w:document xmlns:w="${W}" xmlns:r="${R}"><w:body>${body}<w:sectPr/></w:body></w:document>`) };
+    await js(`window.mainFixture=window.fixture;window.fixture=${JSON.stringify(Buffer.from(zipSync(big)).toString('base64'))}`);
+    await mount();
+    const before = (await out()).xml;
+    assert.ok(before.length > 700_000, `a big document: ${before.length}`);
+    for (let i = 0; i < 60; i++) { await select(i * 50, 0, 9); await tool(i % 2 ? 'Italic' : 'Bold'); }
+    const edited = (await out()).xml;
+    assert.equal((edited.match(/<w:b\/>|<w:i\/>/g) ?? []).length, 60);
+    for (let i = 0; i < 60; i++) await js('ed.undo()');
+    const marks = xml => (xml.match(/<w:b\/>|<w:i\/>/g) ?? []).length;
+    const undone = (await out()).xml;
+    assert.ok(undone === before, `every edit undone; ${marks(undone)} still bold or italic`);
+    assert.equal(await js('ed.dirty'), false);
+    for (let i = 0; i < 60; i++) await js('ed.redo()');
+    const redone = (await out()).xml;
+    assert.ok(redone === edited, `and done again; ${marks(redone)} of 60 bold or italic`);
+    await js('window.fixture=window.mainFixture');
+  }
+
   // Saving: a failed save keeps the edits; a good one clears dirty; undo past it is dirty again.
   await mount(`,onChange:d=>{window.dirty=d}`);
   await caret(0, 0); await type('S'); await sleep(250);

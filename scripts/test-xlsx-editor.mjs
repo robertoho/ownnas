@@ -12,7 +12,7 @@ Object.defineProperty(dom.window.HTMLElement.prototype, 'clientHeight', { get() 
 Object.defineProperty(dom.window.HTMLElement.prototype, 'clientWidth', { get() { return 800; } });
 dom.window.HTMLCanvasElement.prototype.getContext = () => null;
 const { zipSync, unzipSync, strToU8, strFromU8 } = await import('../web/vendor/three/addons/libs/fflate.module.js');
-const { addConditionalRule, conditionalFormats, conditionalRules, fillSeries, linkTarget, mountXlsxEditor, removeConditional, setValidation, sqrefText, subtractArea, openXlsx, parseInput, readHtmlTable, restructure } = await import('../web/xlsx-editor.js');
+const { addConditionalRule, conditionalFormats, conditionalRules, fillSeries, linkTarget, mountXlsxEditor, removeConditional, setValidation, sqrefText, structureBlocked, subtractArea, openXlsx, parseInput, readHtmlTable, restructure } = await import('../web/xlsx-editor.js');
 
 const { parseRef } = await import('../web/sheet-formula.js');
 const serializeNode = node => new XMLSerializer().serializeToString(node);
@@ -1209,6 +1209,76 @@ editor.destroy();
   assert.match(tableXml, /ref="A1:D2".*<tableColumns count="4">.*name="Column2"\/><tableColumn id="3" name="Price"\/>/s, 'a deleted column takes its table column');
   assert.match(serializeNode(book.sheets[0].root), /<f>SUM\(#REF!\)<\/f>.*<f>SUM\(Sales\[Price\]\)<\/f>/s, 'and formulas naming it');
   assert.throws(() => restructure(book, 0, 'col', 1, -4), /every column of Sales/);
+}
+
+// Text with formatting inside a cell (part bold, part red) keeps it when the text is edited.
+{
+  const rich = `<worksheet xmlns="${NS}"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="inlineStr"><is><r><t>plain </t></r><r><rPr><color rgb="FFFF0000"/></rPr><t>red</t></r></is></c><c r="C1" t="s"><v>0</v></c></row></sheetData></worksheet>`;
+  const strings = `<sst xmlns="${NS}" count="2" uniqueCount="1"><si><r><rPr><b/><sz val="11"/></rPr><t>Bold</t></r><r><t xml:space="preserve"> and plain</t></r><phoneticPr fontId="1"/></si></sst>`;
+  const richBytes = zipSync(Object.fromEntries(Object.entries({ ...files, 'xl/worksheets/sheet1.xml': rich, 'xl/sharedStrings.xml': strings }).map(([name, text]) => [name, strToU8(text)])));
+  let richSaved = null;
+  const editorRich = mountXlsxEditor(container, richBytes, { onSave: async data => { richSaved = data; } });
+  await new Promise(resolve => requestAnimationFrame(resolve));
+  const richGrid = container.querySelector('.xlsx-scroll');
+  const enter = (keys, value) => {
+    richGrid.focus();
+    richGrid.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', ctrlKey: true, bubbles: true }));
+    for (const key of keys) richGrid.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+    richGrid.dispatchEvent(new KeyboardEvent('keydown', { key: 'F2', bubbles: true }));
+    const field = container.querySelector('.xlsx-cell-editor');
+    field.value = value;
+    field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  };
+  enter([], 'Bolder and plain text');
+  enter(['ArrowRight'], 'plain red!');
+  enter(['ArrowRight', 'ArrowRight'], 'All new');
+  await editorRich.save();
+  const richXml = strFromU8(unzipSync(richSaved)['xl/worksheets/sheet1.xml']);
+  const cellXml = ref => richXml.match(new RegExp(`<c r="${ref}"[^>]*>.*?</c>`))?.[0] ?? '';
+  assert.match(cellXml('A1'), /<is><r><rPr><b\/><sz val="11"\/><\/rPr><t>Bolder<\/t><\/r><r><t xml:space="preserve"> and plain text<\/t><\/r><\/is>/, `the bold stays bold, and grows: ${cellXml('A1')}`);
+  assert.match(cellXml('B1'), /<is><r><t xml:space="preserve">plain <\/t><\/r><r><rPr><color rgb="FFFF0000"\/><\/rPr><t>red!<\/t><\/r><\/is>/, cellXml('B1'));
+  assert.match(cellXml('C1'), /<is><r><rPr><b\/><sz val="11"\/><\/rPr><t>All new<\/t><\/r><\/is>/, `all of it changed: the first run's look: ${cellXml('C1')}`);
+  editorRich.destroy();
+}
+
+// Rows and columns go in and out of sheets with pivot tables and threaded comments: the pivot
+// table's place and its data's range move, and threaded comments move with their cells.
+{
+  const REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+  const TC = 'http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments';
+  const rels = items => `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${items}</Relationships>`;
+  const book = openXlsx(zipSync(Object.fromEntries(Object.entries({
+    ...files,
+    'xl/workbook.xml': `<workbook xmlns="${NS}" xmlns:r="${REL}"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/><sheet name="Report" sheetId="2" r:id="rId2"/></sheets><pivotCaches><pivotCache cacheId="1" r:id="rId3"/></pivotCaches></workbook>`,
+    'xl/_rels/workbook.xml.rels': rels(`<Relationship Id="rId1" Type="${REL}/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="${REL}/worksheet" Target="worksheets/sheet2.xml"/><Relationship Id="rId3" Type="${REL}/pivotCacheDefinition" Target="pivotCache/pivotCacheDefinition1.xml"/>`),
+    'xl/worksheets/sheet1.xml': `<worksheet xmlns="${NS}"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Item</t></is></c><c r="B1" t="inlineStr"><is><t>Qty</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>Pen</t></is></c><c r="B2"><v>2</v></c></row><row r="3"><c r="A3" t="inlineStr"><is><t>Ink</t></is></c><c r="B3"><v>5</v></c></row></sheetData></worksheet>`,
+    'xl/worksheets/sheet2.xml': `<worksheet xmlns="${NS}"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Report</t></is></c></row><row r="2"><c r="D2"><v>1</v></c></row></sheetData></worksheet>`,
+    'xl/worksheets/_rels/sheet2.xml.rels': rels(`<Relationship Id="rId1" Type="${REL}/pivotTable" Target="../pivotTables/pivotTable1.xml"/><Relationship Id="rId2" Type="http://schemas.microsoft.com/office/2017/10/relationships/threadedComment" Target="../threadedComments/threadedComment1.xml"/>`),
+    'xl/pivotTables/pivotTable1.xml': `<pivotTableDefinition xmlns="${NS}" name="Sales" cacheId="1"><location ref="A3:B6" firstHeaderRow="1" firstDataRow="1" firstDataCol="1"/></pivotTableDefinition>`,
+    'xl/pivotCache/pivotCacheDefinition1.xml': `<pivotCacheDefinition xmlns="${NS}" xmlns:r="${REL}" r:id="rId1"><cacheSource type="worksheet"><worksheetSource ref="A1:B3" sheet="Data"/></cacheSource></pivotCacheDefinition>`,
+    'xl/threadedComments/threadedComment1.xml': `<ThreadedComments xmlns="${TC}"><threadedComment ref="D2" id="{1}"><text>Check</text></threadedComment><threadedComment ref="D2" id="{2}" parentId="{1}"><text>Done</text></threadedComment><threadedComment ref="A8" id="{3}"><text>Below</text></threadedComment></ThreadedComments>`,
+  }).map(([name, text]) => [name, strToU8(text)]))));
+  const part = name => strFromU8(book.parts[name]);
+  assert.equal(structureBlocked(book, book.sheets[1]), null, 'no longer refused');
+  // Rows above the pivot table move it down; columns before it move it right.
+  restructure(book, 1, 'row', 2, 1);
+  assert.match(part('xl/pivotTables/pivotTable1.xml'), /<location ref="A4:B7"/);
+  assert.match(part('xl/threadedComments/threadedComment1.xml'), /ref="D3" id="\{1\}".*ref="D3" id="\{2\}".*ref="A9"/s);
+  restructure(book, 1, 'col', 1, 1);
+  assert.match(part('xl/pivotTables/pivotTable1.xml'), /<location ref="B4:C7"/);
+  assert.match(part('xl/threadedComments/threadedComment1.xml'), /ref="E3".*ref="E3".*ref="B9"/s);
+  // Not through the pivot table, which Excel does not allow either.
+  assert.throws(() => restructure(book, 1, 'row', 5, 1), /pivot table Sales/);
+  assert.throws(() => restructure(book, 1, 'col', 3, -1), /pivot table Sales/);
+  // A row deleted with a comment's cell takes the comment and its replies.
+  restructure(book, 1, 'row', 3, -1);
+  assert.doesNotMatch(part('xl/threadedComments/threadedComment1.xml'), /Check|Done/);
+  assert.match(part('xl/threadedComments/threadedComment1.xml'), /ref="B8"/);
+  assert.match(part('xl/pivotTables/pivotTable1.xml'), /<location ref="B3:C6"/);
+  // Rows put in the pivot table's data make its range bigger, and it is read again on opening.
+  restructure(book, 0, 'row', 3, 2);
+  assert.match(part('xl/pivotCache/pivotCacheDefinition1.xml'), /<worksheetSource ref="A1:B5" sheet="Data"\/>/);
+  assert.match(part('xl/pivotCache/pivotCacheDefinition1.xml'), /refreshOnLoad="1"/);
 }
 
 const readonly = mountXlsxEditor(container, bytes, { readonly: true });

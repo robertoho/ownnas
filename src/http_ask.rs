@@ -255,6 +255,41 @@ pub(super) async fn ask(State(state): State<Arc<AppState>>, headers: HeaderMap, 
     Ok(Json(answer))
 }
 
+/// Documents close in meaning to the words searched for (`doc_meaning.rs`), as search hits.
+/// `{"off": "why"}` when documents are not read by meaning, so the page stays quiet.
+pub(super) async fn search_meaning(State(state): State<Arc<AppState>>, headers: HeaderMap, Query(query): Query<AskQuery>) -> Result<impl IntoResponse, ApiError> {
+    let (_, access) = require_access(&state, &headers)?;
+    let question: String = query.q.trim().chars().take(300).collect();
+    if question.is_empty() {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "Say what to look for"));
+    }
+    let scope = files::resolve(&state.root, &rel_of(&query.path))?.rel;
+    let worker = state.clone();
+    let answer = tokio::task::spawn_blocking(move || -> serde_json::Value {
+        let root = worker.root.clone();
+        let reachable = |path: &str| access.holds(path) && (!access.limited() || access.check(&root, path, Need::Read).is_ok());
+        match documents_by_meaning(&worker, &question, &scope, &reachable, 5) {
+            Err(why) => json!({ "off": why }),
+            Ok(hits) => {
+                let conn = worker.db.lock().unwrap_or_else(|err| err.into_inner());
+                let hits: Vec<serde_json::Value> = hits
+                    .into_iter()
+                    .map(|hit| {
+                        let row: Option<(String, i64, i64)> = conn.query_row("SELECT kind, size, mtime FROM file_index WHERE path = ?1", [&hit.path], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).ok();
+                        let (kind, size, modified) = row.unwrap_or(("file".into(), 0, 0));
+                        let name = hit.path.rsplit('/').next().unwrap_or(&hit.path).to_string();
+                        json!({ "path": hit.path, "name": name, "dir": false, "kind": kind, "size": size, "modified": modified, "matchedContent": hit.snippet, "score": hit.score })
+                    })
+                    .collect();
+                json!({ "hits": hits })
+            }
+        }
+    })
+    .await
+    .map_err(|_| failed("Could not search".into()))?;
+    Ok(Json(answer))
+}
+
 /// Has the background reader turn new descriptions into vectors with the current model.
 pub(super) fn start_ask_index(state: &AppState) {
     let media = state.media.clone();
@@ -281,15 +316,47 @@ pub(super) fn start_ask_index(state: &AppState) {
             Err("Ask's model is not available on this device".to_string())
         }
     });
-    state.ask.start(state.db_path.clone(), move || media.speed(), current, embed);
+    state.ask.start(state.db_path.clone(), move || media.speed(), current.clone(), embed.clone());
+    // Documents, with the same model, when they are turned on too.
+    let media = state.media.clone();
+    state.doc_meaning.start(state.db_path.clone(), move || media.speed(), current, embed);
+}
+
+/// A question read by Ask's model, when it is on and here: the model's id and the question's
+/// vector. Blocking.
+pub(crate) fn question_meaning(state: &AppState, conn: &rusqlite::Connection, question: &str) -> Option<(&'static str, Vec<f32>)> {
+    let model = current_model(state, conn)?;
+    #[cfg(ownnas_ml)]
+    return state.models.describe_sentence(crate::ml::Feature::for_text_model(model), question, true, 2).ok().map(|vector| (model.id, vector));
+    #[cfg(not(ownnas_ml))]
+    {
+        let _ = (model, question);
+        None
+    }
+}
+
+/// Documents close in meaning to a question, among what `reachable` allows; `Err` saying why
+/// when documents are not read by meaning (off, or still being read for the first time).
+/// Blocking.
+pub(crate) fn documents_by_meaning(state: &AppState, question: &str, scope: &str, reachable: &dyn Fn(&str) -> bool, limit: usize) -> Result<Vec<crate::doc_meaning::Hit>, String> {
+    let conn = db::connect(&state.db_path).map_err(|err| err.to_string())?;
+    if !crate::doc_meaning::enabled(&conn) || !folder_ask::enabled(&conn) {
+        return Err("Documents are not read by meaning on this server. An administrator can turn it on in Settings → Indexing → Ask (Ask's model, then Documents by meaning).".to_string());
+    }
+    let (model, vector) = question_meaning(state, &conn, question).ok_or_else(|| "Ask's model is not ready yet (it may still be downloading).".to_string())?;
+    let hits = crate::doc_meaning::search(&conn, model, &vector, scope, reachable, limit)?;
+    if hits.is_empty() && crate::doc_meaning::count(&conn, Some(model)).1 == 0 {
+        return Err("Documents are still being read by meaning for the first time: try again later.".to_string());
+    }
+    Ok(hits)
 }
 
 /// Ask's settings and how far it is, for Settings and the search box.
 pub(super) async fn settings(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<impl IntoResponse, ApiError> {
     let (user, _) = require_user(&state, &headers)?;
-    let (enabled, languages) = {
+    let (enabled, languages, documents_on) = {
         let conn = state.db.lock().unwrap_or_else(|err| err.into_inner());
-        (folder_ask::enabled(&conn), folder_ask::languages(&conn))
+        (folder_ask::enabled(&conn), folder_ask::languages(&conn), crate::doc_meaning::enabled(&conn))
     };
     let model = folder_ask::model_for(&languages);
     #[cfg(ownnas_ml)]
@@ -310,6 +377,7 @@ pub(super) async fn settings(State(state): State<Arc<AppState>>, headers: Header
         "ready": ready,
         "download": download,
         "index": state.ask.status(),
+        "documents": { "enabled": documents_on, "status": state.doc_meaning.status() },
         "canChange": user.is_admin,
     })))
 }
@@ -317,6 +385,8 @@ pub(super) async fn settings(State(state): State<Arc<AppState>>, headers: Header
 #[derive(Deserialize)]
 pub(super) struct AskSettingsBody {
     enabled: Option<bool>,
+    /// Documents read by meaning too (`doc_meaning.rs`).
+    documents: Option<bool>,
     languages: Option<Vec<String>>,
 }
 
@@ -340,6 +410,14 @@ pub(super) async fn set_settings(State(state): State<Arc<AppState>>, headers: He
             }
             db::set_setting(&conn, folder_ask::SETTING_ON, Some(if on { "1" } else { "0" })).map_err(failed)?;
         }
+        if let Some(on) = body.documents {
+            db::set_setting(&conn, crate::doc_meaning::SETTING_ON, Some(if on { "1" } else { "0" })).map_err(failed)?;
+            if !on {
+                // Their vectors can be made again; off, they only take room.
+                let _ = conn.execute("DELETE FROM doc_vectors", []);
+                let _ = conn.execute("DELETE FROM doc_meaning", []);
+            }
+        }
         (folder_ask::enabled(&conn), folder_ask::languages(&conn))
     };
     let model = folder_ask::model_for(&languages);
@@ -361,5 +439,6 @@ pub(super) async fn set_settings(State(state): State<Arc<AppState>>, headers: He
         }
     }
     state.ask.wake();
+    state.doc_meaning.wake();
     Ok(settings(State(state), headers).await?.into_response())
 }

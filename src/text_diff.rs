@@ -93,20 +93,33 @@ fn tidy_document(text: &str) -> String {
 }
 
 /// A file under a name with the extension its reader wants: a hard link, or a copy.
-struct Named {
-    path: PathBuf,
+/// A file under a name with the extension it needs (readers go by the extension): the file
+/// itself when it has it, else a link to it in `scratch`, gone when this is dropped. A link costs
+/// nothing however big the file; only when no link can be made is the file copied.
+pub(crate) struct Named {
+    pub(crate) path: PathBuf,
     made: bool,
 }
 
 impl Named {
-    fn new(path: &Path, extension: &str, scratch: &Path) -> Result<Self, String> {
+    pub(crate) fn new(path: &Path, extension: &str, scratch: &Path) -> Result<Self, String> {
         if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case(extension)) {
             return Ok(Self { path: path.to_path_buf(), made: false });
         }
         std::fs::create_dir_all(scratch).map_err(|_| "Could not prepare the comparison".to_string())?;
         let unique = format!("{}-{}.{extension}", std::process::id(), rand::random::<u64>());
         let named = scratch.join(unique);
-        if std::fs::hard_link(path, &named).is_err() {
+        let linked = std::fs::hard_link(path, &named).is_ok() || {
+            #[cfg(unix)]
+            {
+                std::path::absolute(path).is_ok_and(|target| std::os::unix::fs::symlink(target, &named).is_ok())
+            }
+            #[cfg(not(unix))]
+            {
+                false
+            }
+        };
+        if !linked {
             std::fs::copy(path, &named).map_err(|_| "Could not prepare the comparison".to_string())?;
         }
         Ok(Self { path: named, made: true })

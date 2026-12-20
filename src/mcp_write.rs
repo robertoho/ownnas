@@ -48,7 +48,7 @@ pub fn tools() -> Vec<Value> {
         json!({
             "name": "append_rows",
             "title": "Add rows to a table",
-            "description": "Adds rows after the last row of a CSV or TSV file, or of a sheet of a spreadsheet (xlsx). Numbers stay numbers. What the file held is kept in its history.",
+            "description": "Adds rows after the last row of a CSV or TSV file, or after the last row with something in it of a sheet of a spreadsheet (xlsx), where empty rows formatted ahead are filled in. Numbers stay numbers. What the file held is kept in its history.",
             "inputSchema": { "type": "object", "required": ["path", "rows"], "properties": {
                 "path": path("The CSV, TSV or xlsx file."),
                 "sheet": { "type": "string", "description": "For a spreadsheet: the sheet's name. Leave out for the first." },
@@ -59,7 +59,7 @@ pub fn tools() -> Vec<Value> {
         json!({
             "name": "set_cells",
             "title": "Set cells of a spreadsheet",
-            "description": "Sets cells of a sheet of a spreadsheet (xlsx), each by its reference (B4), in place: the sheet's look, the other sheets and the formulas stay. Numbers are stored as numbers, \"2026-12-04\" (or with a time, \"2026-12-04T09:30\") as a date shown as one, true and false as such, text starting with = as a formula (\"=SUM(B2:B9)\"), and null empties a cell. A cell holding a formula is refused, so no formula is lost. Formulas are worked out again when the file is opened. read_table lists the sheets. What the file held is kept in its history.",
+            "description": "Sets cells of a sheet of a spreadsheet (xlsx), each by its reference (B4), in place: the sheet's look, the other sheets and the formulas stay. Numbers are stored as numbers, \"2026-12-04\" (or with a time, \"2026-12-04T09:30\") as a date shown as one, true and false as such, text starting with = as a formula (\"=SUM(B2:B9)\"), and null empties a cell. A cell holding a formula, filled by an array formula, or hidden inside merged cells is refused, so nothing is lost or hidden. Formulas are worked out again when the file is opened. read_table lists the sheets. What the file held is kept in its history.",
             "inputSchema": { "type": "object", "required": ["path", "cells"], "properties": {
                 "path": path("The xlsx file."),
                 "sheet": { "type": "string", "description": "The sheet's name. Leave out for the first." },
@@ -132,6 +132,17 @@ pub fn tools() -> Vec<Value> {
             } },
             "annotations": changes,
         }),
+        json!({
+            "name": "set_fields",
+            "title": "Set a record's fields",
+            "description": "Says what a folder or Markdown file is, and fills in its fields: its kind (see list_kinds) and values such as status, address or an expiry date. For a folder they are kept in the front matter of its README.md (made if there is none); for a Markdown file, in its own. Only the fields named change; null takes one out. Values are checked against the kind: a number, a date written 2024-03-31, yes or no, one of its choices, or a link to a path in the library. What the file held is kept in its history.",
+            "inputSchema": { "type": "object", "required": ["path"], "properties": {
+                "path": path("The folder, or the Markdown file, the record is about."),
+                "kind": { "type": "string", "description": "Its kind, as list_kinds names it. Needed for a record that has none yet." },
+                "fields": { "type": "object", "description": "Field names and their values: text, a number, true or false, a list of text, or null to take the field out. Example: {\"status\": \"active\", \"opened\": \"2021-04-01\"}." },
+            } },
+            "annotations": changes,
+        }),
     ];
     tools.push(crate::mcp_links::write_tool());
     tools.push(crate::mcp_import::tool());
@@ -154,6 +165,7 @@ pub(crate) async fn run(state: &Arc<AppState>, key: &AgentKey, name: &str, args:
         "add_paragraphs" => add_paragraphs(state, key, &args.path(), &args.texts("paragraphs"), args.raw().get("style").and_then(Value::as_str)).await,
         "upload_file" => upload_file(state, key, &args.path(), &args.text("name"), &args.text("base64"), args.raw().get("replace").and_then(Value::as_bool).unwrap_or(false)).await,
         "copy" => copy(state, key, &args.path(), &args.text("to")).await,
+        "set_fields" => set_fields(state, key, &args.path(), &args.text("kind"), args.raw().get("fields")).await,
         "create_note" => create_note(state, key, &args.text("title"), &args.text("text"), &args.texts("checklist")).await,
         "append_to_note" => append_to_note(state, key, &args.path(), &args.text("text")).await,
         "tick_item" => tick_item(state, key, &args.path(), &args.text("item"), args.raw().get("done").and_then(Value::as_bool).unwrap_or(true)).await,
@@ -174,8 +186,59 @@ pub(crate) fn after_write(state: &AppState, key: &AgentKey, action: &str, rel: &
     let _ = crate::db::log_event(&conn, None, &format!("agent: {}", key.name), action, rel);
 }
 
+/// A file an agent read before changing it, with a fingerprint of what it held then, so a
+/// change made meanwhile (saved from an editor, say) is not written over.
+pub(crate) struct Read {
+    found: agent_keys::Allowed,
+    seen: Option<[u8; 32]>,
+    /// The character set its text is in, when not UTF-8: changes are written back in it.
+    encoding: Option<&'static encoding_rs::Encoding>,
+}
+
+impl std::ops::Deref for Read {
+    type Target = agent_keys::Allowed;
+    fn deref(&self) -> &agent_keys::Allowed {
+        &self.found
+    }
+}
+
+fn fingerprint(bytes: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).into()
+}
+
+/// Puts `bytes` in place of the file at `full` all at once: written beside it under a hidden
+/// name, stored to the disk, then renamed over it, so a crash leaves the old file or the new
+/// one, never part of one. Refused, with nothing changed, when the file no longer holds what was
+/// `seen`. The file keeps its permissions.
+pub(crate) fn replace_file(full: &Path, bytes: &[u8], seen: Option<[u8; 32]>) -> Result<(), Stop> {
+    let unwritable = || Stop::Failed("Could not write the file.".to_string());
+    if let Some(seen) = seen {
+        let now = std::fs::read(full).map_err(|_| unwritable())?;
+        if fingerprint(&now) != seen {
+            return failed("The file changed while you were working on it (it was saved from somewhere else). Read it again and make your change again.");
+        }
+    }
+    let parent = full.parent().ok_or_else(unwritable)?;
+    let temp = parent.join(format!(".ownnas-agent-{}-{}.tmp", std::process::id(), rand::random::<u64>()));
+    let written = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        file.write_all(bytes)?;
+        if let Ok(meta) = std::fs::metadata(full) {
+            let _ = file.set_permissions(meta.permissions());
+        }
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, full)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written.map_err(|_| unwritable())
+}
+
 /// A text file the key may change: allowed, a file, and small enough to work on.
-async fn text_file(state: &Arc<AppState>, key: &AgentKey, path: &str) -> Result<(agent_keys::Allowed, String), Stop> {
+async fn text_file(state: &Arc<AppState>, key: &AgentKey, path: &str) -> Result<(Read, String), Stop> {
     let found = allowed(state, key, path).await?;
     let full = found.full.clone();
     let text = blocking(move || {
@@ -187,21 +250,24 @@ async fn text_file(state: &Arc<AppState>, key: &AgentKey, path: &str) -> Result<
             return failed("That file is too large to change here.");
         }
         let bytes = std::fs::read(&full).map_err(|_| Stop::Failed("Could not read that file.".to_string()))?;
-        if bytes.contains(&0) {
-            return failed("That file is not text. Only text files can be changed here.");
-        }
-        String::from_utf8(bytes).map_err(|_| Stop::Failed("That file is not UTF-8 text. Only text files can be changed here.".to_string()))
+        let seen = fingerprint(&bytes);
+        // In the character set it was written in: UTF-8, or UTF-16 or Windows-1252 from older
+        // Windows programs.
+        let (text, encoding) = crate::text_encoding::decode(&bytes, false).ok_or_else(|| Stop::Failed("That file is not text. Only text files can be changed here.".to_string()))?;
+        Ok((text, seen, encoding))
     })
     .await?;
-    Ok((found, text))
+    Ok((Read { found, seen: Some(text.1), encoding: text.2 }, text.0))
 }
 
-/// Writes `text` over a file that exists, keeping what it held first.
-async fn overwrite(state: &Arc<AppState>, key: &AgentKey, found: &agent_keys::Allowed, text: String) -> Result<Option<i64>, Stop> {
-    let version = keep(state, key, &found.full, &found.rel)?;
-    let full = found.full.clone();
-    blocking(move || std::fs::write(&full, text).map_err(|_| Stop::Failed("Could not write the file.".to_string()))).await?;
-    Ok(version)
+/// Writes `text` over a file that exists, keeping what it held first, in the character set it
+/// was in.
+async fn overwrite(state: &Arc<AppState>, key: &AgentKey, found: &Read, text: String) -> Result<Option<i64>, Stop> {
+    let bytes = crate::text_encoding::encode(&text, found.encoding).map_err(|c| {
+        let set = found.encoding.map(crate::text_encoding::name).unwrap_or_default();
+        Stop::Failed(format!("That file is in an older character set ({set}), which cannot hold \u{201c}{c}\u{201d}. Leave it out, or use write_file with replace: true to write the whole file again in UTF-8."))
+    })?;
+    overwrite_bytes(state, key, found, bytes).await
 }
 
 /// What `write_file` may write.
@@ -235,7 +301,9 @@ async fn write_file(state: &Arc<AppState>, key: &AgentKey, path: &str, text: &st
         if !replace {
             return failed("There is a file with that name already. Pass replace: true to replace it, or use edit_text.");
         }
-        let (found, _) = text_file(state, key, &rel).await?;
+        let (mut found, _) = text_file(state, key, &rel).await?;
+        // A whole new text: written in UTF-8, whatever the file was in.
+        found.encoding = None;
         let version = overwrite(state, key, &found, text.to_string()).await?;
         after_write(state, key, "agent-write", &found.rel);
         return done(json!({ "path": found.rel, "replaced": true }), json!({ "kind": "version", "path": found.rel, "version": version }));
@@ -253,6 +321,158 @@ async fn write_file(state: &Arc<AppState>, key: &AgentKey, path: &str, text: &st
     }
     after_write(state, key, "agent-create", &rel);
     done(json!({ "path": rel, "replaced": false }), json!({ "kind": "created", "path": rel }))
+}
+
+/// Writes a record's kind and fields into the front matter of a folder's README.md (made when
+/// there is none) or of a Markdown file, checked against its kind.
+async fn set_fields(state: &Arc<AppState>, key: &AgentKey, path: &str, kind: &str, fields: Option<&Value>) -> Result<Done, Stop> {
+    let fields = match fields {
+        None | Some(Value::Null) => serde_json::Map::new(),
+        Some(Value::Object(fields)) => fields.clone(),
+        Some(_) => return failed("fields must be an object of field names and values, such as {\"status\": \"active\"}."),
+    };
+    let kind = kind.trim();
+    if fields.is_empty() && kind.is_empty() {
+        return failed("Give the fields to set, or the kind.");
+    }
+    let target = allowed(state, key, path).await?;
+    let (library, _) = crate::mcp_records::library(state, key, "").await?;
+    // The Markdown file the fields go in: the folder's README.md, or the file itself.
+    let (file, folder) = if target.full.is_dir() {
+        let readme = std::fs::read_dir(&target.full).ok().and_then(|entries| entries.filter_map(Result::ok).map(|entry| entry.file_name().to_string_lossy().to_string()).find(|name| crate::records::is_readme(name)));
+        let name = readme.unwrap_or_else(|| "README.md".to_string());
+        (if target.rel.is_empty() { name } else { format!("{}/{name}", target.rel) }, true)
+    } else {
+        let lower = target.rel.to_ascii_lowercase();
+        if !lower.ends_with(".md") && !lower.ends_with(".markdown") {
+            return failed("Fields are kept in Markdown: give a folder (its README.md holds them) or a .md file. For another file, set the fields on its folder, or on a Markdown file about it.");
+        }
+        (target.rel.clone(), false)
+    };
+    let exists = target.full.is_file() || state.root.join(&file).is_file();
+    let (found, text) = if exists { let (found, text) = text_file(state, key, &file).await?; (Some(found), text) } else { (None, String::new()) };
+    let had = crate::records::split_front(&text).map(|(front, _)| crate::records::parse_front(front)).unwrap_or_default();
+    let had_kind = had.iter().find(|(name, _)| name.eq_ignore_ascii_case("kind")).map(|(_, value)| value.as_str().unwrap_or_default().trim().to_string()).unwrap_or_default();
+    if had.iter().any(|(name, _)| name.eq_ignore_ascii_case("defines")) {
+        return failed("That file describes a kind: change it with edit_text.");
+    }
+    let kind_name = if kind.is_empty() { had_kind.clone() } else { kind.to_string() };
+    if kind_name.is_empty() {
+        return failed("It has no kind yet: give one with kind (list_kinds lists them).");
+    }
+    let Some(kind_def) = library.kind(&kind_name).cloned() else {
+        let known: Vec<&str> = library.kinds.iter().map(|kind| kind.name.as_str()).collect();
+        return failed(&if known.is_empty() { format!("There is no kind named {kind_name}: no kinds are described yet. {}", crate::records::HOW) } else { format!("There is no kind named {kind_name}. The kinds are: {}. To add one, describe it with write_file.", known.join(", ")) });
+    };
+    let mut changes: Vec<(String, Option<Value>)> = Vec::new();
+    if !kind.is_empty() || had_kind.is_empty() {
+        changes.push(("kind".to_string(), Some(json!(kind_def.name))));
+    }
+    let mut wrong = Vec::new();
+    for (name, value) in &fields {
+        let name = name.trim();
+        if !crate::records::valid_field_name(name) || ["kind", "defines"].iter().any(|taken| taken.eq_ignore_ascii_case(name)) {
+            wrong.push(format!("\u{201c}{name}\u{201d} cannot be a field's name (a letter, then letters, digits, spaces, _ or -; kind is given apart)."));
+            continue;
+        }
+        let def = kind_def.field(name);
+        let name = def.map_or(name.to_string(), |def| def.name.clone());
+        let tidy = |text: String| -> Result<String, String> {
+            match def {
+                Some(def) if !text.trim().is_empty() => crate::records::check_value(&state.root, def, &text).map(|_| crate::records::tidy_value(def, &text)),
+                _ => Ok(text.trim().to_string()),
+            }
+        };
+        let value = match value {
+            Value::Null => None,
+            Value::Bool(yes) => Some(Value::String(if *yes { "yes" } else { "no" }.to_string())),
+            Value::Number(number) => Some(Value::String(number.to_string())),
+            Value::String(text) if text.contains('\n') => {
+                wrong.push(format!("{name} must be on one line."));
+                continue;
+            }
+            Value::String(text) => Some(Value::String(text.clone())),
+            Value::Array(items) if items.iter().all(|item| item.is_string() || item.is_number()) => Some(Value::Array(items.iter().map(|item| Value::String(item.as_str().map_or_else(|| item.to_string(), str::to_string))).collect())),
+            _ => {
+                wrong.push(format!("{name} must be text, a number, yes or no, a list of text, or null."));
+                continue;
+            }
+        };
+        let value = match value {
+            Some(Value::String(text)) => match tidy(text) {
+                Ok(text) if text.is_empty() => None,
+                Ok(text) => Some(Value::String(text)),
+                Err(why) => {
+                    wrong.push(why);
+                    continue;
+                }
+            },
+            Some(Value::Array(items)) => {
+                let mut kept = Vec::new();
+                for item in items {
+                    match tidy(item.as_str().unwrap_or_default().to_string()) {
+                        Ok(text) if !text.is_empty() => kept.push(Value::String(text)),
+                        Ok(_) => {}
+                        Err(why) => wrong.push(why),
+                    }
+                }
+                Some(Value::Array(kept))
+            }
+            other => other,
+        };
+        changes.push((name, value));
+    }
+    if !wrong.is_empty() {
+        return failed(&format!("Nothing was changed: {}", wrong.join(" ")));
+    }
+    let (record_path, _) = if folder { (target.rel.clone(), true) } else { (file.clone(), false) };
+    let changed = crate::records::set_front(&text, &changes);
+    let (made, undo) = match found {
+        Some(found) => {
+            if changed == text {
+                (false, None)
+            } else {
+                let version = overwrite(state, key, &found, changed.clone()).await?;
+                after_write(state, key, "agent-edit", &found.rel);
+                (false, Some(json!({ "kind": "version", "path": found.rel, "version": version })))
+            }
+        }
+        None => {
+            let name = file.rsplit('/').next().unwrap_or(&file).to_string();
+            if !key.allows_name(&name) {
+                return failed("This key cannot make Markdown files, so it cannot make the folder's README.md.");
+            }
+            let title = if record_path.is_empty() { "Library".to_string() } else { record_path.rsplit('/').next().unwrap_or(&record_path).to_string() };
+            let body = crate::records::set_front(&format!("# {title}\n"), &changes);
+            let full = state.root.join(&file);
+            let written = body.clone();
+            blocking(move || {
+                let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(&full).map_err(|_| Stop::Failed("Could not make the folder's README.md.".to_string()))?;
+                out.write_all(written.as_bytes()).map_err(|_| Stop::Failed("Could not write the folder's README.md.".to_string()))
+            })
+            .await?;
+            if allowed(state, key, &file).await.is_err() {
+                let _ = std::fs::remove_file(state.root.join(&file));
+                return Err(Stop::Refused);
+            }
+            after_write(state, key, "agent-create", &file);
+            (true, Some(json!({ "kind": "created", "path": file })))
+        }
+    };
+    crate::records::note_written(&file);
+    let record = if folder { crate::records::folder_record(&state.root, &record_path) } else { None };
+    let fields_now = record.as_ref().map(|record| json!(record.fields)).unwrap_or_else(|| {
+        let text = std::fs::read_to_string(state.root.join(&file)).unwrap_or_default();
+        let mut map = crate::records::split_front(&text).map(|(front, _)| crate::records::parse_front(front)).unwrap_or_default();
+        map.retain(|name, _| !name.eq_ignore_ascii_case("kind") && !name.eq_ignore_ascii_case("title"));
+        json!(map)
+    });
+    let missing: Vec<String> = kind_def.required.iter().filter(|name| fields_now.as_object().is_none_or(|map| !map.iter().any(|(key, value)| key.eq_ignore_ascii_case(name) && !value.as_str().is_some_and(|text| text.trim().is_empty())))).map(|name| format!("{name} is missing.")).collect();
+    let answer = json!({ "path": record_path, "file": file, "made": made, "changed": undo.is_some(), "kind": kind_def.name, "fields": fields_now, "problems": missing });
+    match undo {
+        Some(undo) => done(answer, undo),
+        None => crate::mcp_organise::unchanged(answer),
+    }
 }
 
 async fn edit_text(state: &Arc<AppState>, key: &AgentKey, path: &str, find: &str, replace: Option<&str>, all: bool) -> Result<Done, Stop> {
@@ -469,7 +689,7 @@ async fn tick_item(state: &Arc<AppState>, key: &AgentKey, path: &str, item: &str
 }
 
 /// A file the key may change, as bytes (for documents and spreadsheets).
-async fn binary_file(state: &Arc<AppState>, key: &AgentKey, path: &str) -> Result<(agent_keys::Allowed, Vec<u8>), Stop> {
+async fn binary_file(state: &Arc<AppState>, key: &AgentKey, path: &str) -> Result<(Read, Vec<u8>), Stop> {
     let found = allowed(state, key, path).await?;
     let full = found.full.clone();
     let bytes = blocking(move || {
@@ -483,13 +703,26 @@ async fn binary_file(state: &Arc<AppState>, key: &AgentKey, path: &str) -> Resul
         std::fs::read(&full).map_err(|_| Stop::Failed("Could not read that file.".to_string()))
     })
     .await?;
-    Ok((found, bytes))
+    let seen = Some(fingerprint(&bytes));
+    Ok((Read { found, seen, encoding: None }, bytes))
 }
 
-async fn overwrite_bytes(state: &Arc<AppState>, key: &AgentKey, found: &agent_keys::Allowed, bytes: Vec<u8>) -> Result<Option<i64>, Stop> {
+async fn overwrite_bytes(state: &Arc<AppState>, key: &AgentKey, found: &Read, bytes: Vec<u8>) -> Result<Option<i64>, Stop> {
+    // Checked before a version is kept, so a refused change leaves nothing behind.
+    if let Some(seen) = found.seen {
+        let full = found.full.clone();
+        blocking(move || {
+            let now = std::fs::read(&full).map_err(|_| Stop::Failed("Could not read that file.".to_string()))?;
+            if fingerprint(&now) != seen {
+                return failed("The file changed while you were working on it (it was saved from somewhere else). Read it again and make your change again.");
+            }
+            Ok(())
+        })
+        .await?;
+    }
     let version = keep(state, key, &found.full, &found.rel)?;
-    let full = found.full.clone();
-    blocking(move || std::fs::write(&full, bytes).map_err(|_| Stop::Failed("Could not write the file.".to_string()))).await?;
+    let (full, seen) = (found.full.clone(), found.seen);
+    blocking(move || replace_file(&full, &bytes, seen)).await?;
     Ok(version)
 }
 
@@ -574,7 +807,7 @@ async fn upload_file(state: &Arc<AppState>, key: &AgentKey, folder: &str, name: 
     let rel = if place.rel.is_empty() { name.to_string() } else { format!("{}/{name}", place.rel) };
     let target = place.full.join(name);
     if replace && target.is_file() {
-        let found = allowed(state, key, &rel).await?;
+        let found = Read { found: allowed(state, key, &rel).await?, seen: None, encoding: None };
         let version = overwrite_bytes(state, key, &found, bytes).await?;
         after_write(state, key, "agent-upload", &found.rel);
         return done(json!({ "path": found.rel, "replaced": true }), json!({ "kind": "version", "path": found.rel, "version": version }));
@@ -608,5 +841,37 @@ mod tests {
         let row = [json!("plain"), json!("a, b"), json!("say \"hi\""), json!(12.5), json!(null), json!(true)];
         assert_eq!(delimited(&row, ','), "plain,\"a, b\",\"say \"\"hi\"\"\",12.5,,true");
         assert_eq!(delimited(&row, '\t'), "plain\ta, b\t\"say \"\"hi\"\"\"\t12.5\t\ttrue");
+    }
+}
+
+#[cfg(test)]
+mod replace_tests {
+    use super::*;
+
+    #[test]
+    fn files_are_replaced_whole_and_not_over_a_newer_save() {
+        let dir = std::env::temp_dir().join(format!("ownnas-replace-{}-{}", std::process::id(), rand::random::<u32>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("notes.txt");
+        std::fs::write(&file, "first").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o640)).unwrap();
+        let seen = fingerprint(b"first");
+        #[cfg(unix)]
+        let before = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&file).unwrap());
+        replace_file(&file, b"second", Some(seen)).unwrap_or_else(|_| panic!("replaced"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "second");
+        #[cfg(unix)]
+        {
+            let meta = std::fs::metadata(&file).unwrap();
+            assert_ne!(std::os::unix::fs::MetadataExt::ino(&meta), before, "a new file renamed into place, not the old one written over");
+            assert_eq!(std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777, 0o640, "its permissions kept");
+        }
+        // Saved meanwhile from somewhere else: refused, and the newer save stays.
+        let Err(Stop::Failed(message)) = replace_file(&file, b"third", Some(seen)) else { panic!("refused") };
+        assert!(message.contains("changed while you were working"), "{message}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "second");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file left");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

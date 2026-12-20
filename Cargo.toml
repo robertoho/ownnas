@@ -47,6 +47,11 @@ lofty = "0.25"
 roxmltree = "0.21"
 cfb = "0.15"
 calamine = { version = "0.39", default-features = false }
+# Character sets of older files (RTF code pages, CSV saved by Windows); calamine uses them too.
+encoding_rs = "0.8"
+codepage = "0.1"
+# Pages, Numbers and Keynote keep their parts Snappy-compressed.
+snap = "1"
 sevenz-rust2 = { version = "0.24", default-features = false, features = ["bzip2", "ppmd"] }
 unrar = "0.5"
 bzip2 = "0.5"

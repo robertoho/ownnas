@@ -162,6 +162,11 @@ pub(crate) fn done(answer: Value, undo: Value) -> Result<Done, Stop> {
     Ok(Done { content: as_text(&answer), undo: Some(undo) })
 }
 
+/// A call that changed nothing, so there is nothing to undo.
+pub(crate) fn unchanged(answer: Value) -> Result<Done, Stop> {
+    Ok(Done { content: as_text(&answer), undo: None })
+}
+
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
@@ -259,7 +264,7 @@ fn targets(name: &str, args: &Args<'_>) -> Vec<(String, Option<String>)> {
     match name {
         "add_tags" | "remove_tags" | "rename_many" => args.texts("paths").into_iter().map(|path| (path, None)).collect(),
         "create_folder" => vec![(args.path(), Some(args.text("name")))],
-        "rename" | "move_to_trash" | "edit_text" | "append_rows" | "set_cells" | "add_paragraphs" | "append_to_note" | "tick_item" | "sort_into_folders" => vec![(args.path(), None)],
+        "rename" | "move_to_trash" | "edit_text" | "set_fields" | "append_rows" | "set_cells" | "add_paragraphs" | "append_to_note" | "tick_item" | "sort_into_folders" => vec![(args.path(), None)],
         "move" => vec![(args.path(), None), (args.text("to"), None)],
         "copy" => vec![(args.text("to"), None)],
         "upload_file" | "import_url" => vec![(args.path(), Some(args.text("name")))],
@@ -329,6 +334,7 @@ fn summarize(name: &str, args: &Args<'_>) -> String {
         "set_cells" => format!("Set {} cell(s) in {}", args.raw().get("cells").and_then(Value::as_object).map_or(0, |cells| cells.len()), args.path()),
         "append_rows" => format!("Add {} row(s) to {}", args.raw().get("rows").and_then(Value::as_array).map_or(0, Vec::len), args.path()),
         "copy" => format!("Copy {} into {}", args.path(), args.text("to")),
+        "set_fields" => format!("Set {} on {}", args.raw().get("fields").and_then(Value::as_object).map_or_else(|| "the kind".to_string(), |fields| fields.keys().cloned().collect::<Vec<_>>().join(", ")), args.path()),
         "add_paragraphs" => format!("Add {} paragraph(s) to {}", args.texts("paragraphs").len(), args.path()),
         "upload_file" => format!("Upload {} into {}", args.text("name"), args.path()),
         "import_url" => format!("Import {} into {}", args.text("url"), if args.path().is_empty() { "/".to_string() } else { args.path() }),
@@ -592,6 +598,7 @@ pub(crate) fn file_error(err: FileError) -> Stop {
             FileError::IsADirectory => "That is a folder.",
             FileError::Rejected(why) | FileError::Io(why) => why,
             FileError::Cancelled => "That was stopped.",
+            FileError::Changed => "The file changed while you were working on it (it was saved from somewhere else). Read it again and make your change again.",
         }
         .to_string(),
     )

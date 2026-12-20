@@ -165,12 +165,16 @@ try {
   assert.equal(socket.status, 401, 'terminals must refuse an agent key');
 
   // The protocol.
-  assert.equal((await mcp(key, 'ping', {}, { origin: 'https://evil.example' })).status, 403);
+  // A web page cannot reach /mcp through a browser: only requests without a key are checked for
+  // their Origin, as a browser never adds a key by itself (0.9.22).
+  const fromPage = await fetch(`${base}/mcp`, { method: 'POST', headers: { 'content-type': 'application/json', origin: 'https://evil.example' }, body: '{"jsonrpc":"2.0","id":1,"method":"ping"}' });
+  assert.equal(fromPage.status, 403);
+  assert.equal((await mcp(key, 'ping', {}, { origin: 'https://evil.example' })).status, 200, 'a key is let through whatever its Origin');
   assert.equal((await mcp(key, 'ping', {}, { 'mcp-protocol-version': '1999-01-01' })).status, 400);
   assert.equal((await fetch(`${base}/mcp`, { headers: { authorization: `Bearer ${key}` } })).status, 405);
   const init = await mcp(key, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
   assert.equal(init.json.result.protocolVersion, '2025-06-18');
-  assert.deepEqual(init.json.result.capabilities, { tools: {}, prompts: {}, resources: {} });
+  assert.deepEqual(init.json.result.capabilities, { tools: { listChanged: true }, prompts: {}, resources: {} });
   assert.match(init.json.result.instructions, /"docs"/);
   const newer = await mcp(key, 'initialize', { protocolVersion: '2099-01-01', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
   assert.notEqual(newer.json.result.protocolVersion, '2099-01-01');
@@ -182,8 +186,8 @@ try {
   assert.equal(notJson.status, 400);
   assert.equal((await mcp(key, 'tools/call', { name: 'run_shell', arguments: {} })).json.error.code, -32602);
   const tools = (await mcp(key, 'tools/list')).json.result.tools;
-  const READING = ['album_photos', 'find_duplicates', 'folder_usage', 'get_info', 'get_thumbnail', 'list_albums', 'list_folder', 'list_notes', 'list_people', 'list_versions', 'person_photos', 'photo_search',
-    'photos_taken', 'read_note', 'read_table', 'read_text', 'read_version', 'recent_files', 'search', 'similar_photos'];
+  const READING = ['album_photos', 'ask_folders', 'download_link', 'find_duplicates', 'folder_descriptions', 'folder_usage', 'get_info', 'get_thumbnail', 'list_albums', 'list_folder', 'list_notes',
+    'list_people', 'list_versions', 'person_photos', 'photo_search', 'photos_taken', 'read_note', 'read_table', 'read_text', 'read_version', 'recent_files', 'search', 'similar_photos'];
   assert.deepEqual(tools.map((t) => t.name).sort(), READING, 'a read key sees no organising tools');
   assert.ok(tools.every((t) => t.annotations.readOnlyHint === true && t.inputSchema.type === 'object'));
   // Reading tools say what they answer, and their answers come as that data too.
@@ -370,7 +374,7 @@ try {
   // A read key cannot change anything.
   const readOnly = await tool(key, 'add_tags', { paths: ['docs/plan.txt'], tags: ['x'] });
   assert.equal(readOnly.isError, true);
-  assert.match(readOnly.content[0].text, /can only read/);
+  assert.match(readOnly.content[0].text, /cannot organise/);
 
   // The log has what happened, refusals too, and never a secret.
   const log = (await api('GET', '/api/agent-keys/log?limit=1000')).json.entries;
@@ -418,7 +422,8 @@ try {
   assert.equal(organiser.status, 200, JSON.stringify(organiser.json));
   const tidy = organiser.json.token;
   const tidyTools = (await mcp(tidy, 'tools/list')).json.result.tools.map((t) => t.name);
-  for (const name of ['add_tags', 'remove_tags', 'create_folder', 'rename', 'move', 'move_to_trash', 'create_album', 'add_to_album', 'remove_from_album']) {
+  for (const name of ['add_tags', 'remove_tags', 'create_folder', 'rename', 'rename_many', 'move', 'move_to_trash', 'sort_into_folders', 'create_album', 'add_to_album', 'remove_from_album',
+    'pending_changes']) {
     assert.ok(tidyTools.includes(name), name);
   }
   assert.match((await mcp(tidy, 'initialize', { protocolVersion: '2025-06-18', capabilities: {} })).json.result.instructions, /organise/);
@@ -543,8 +548,9 @@ try {
   const writerKey = (await api('POST', '/api/agent-keys', { name: 'writer', folders: ['notes'], level: 'write' })).json;
   const writer = writerKey.token;
   const writeTools = (await mcp(writer, 'tools/list')).json.result.tools.map((t) => t.name);
-  for (const name of ['write_file', 'edit_text', 'append_rows', 'copy', 'move', 'add_tags']) assert.ok(writeTools.includes(name), name);
-  assert.equal(tidyTools.includes('write_file'), false, 'organise keys cannot write');
+  const WRITING = ['write_file', 'edit_text', 'append_rows', 'add_paragraphs', 'set_cells', 'upload_file', 'upload_link', 'import_url', 'copy', 'create_note', 'append_to_note', 'tick_item'];
+  for (const name of [...WRITING, 'move', 'add_tags']) assert.ok(writeTools.includes(name), name);
+  for (const name of WRITING) assert.equal(tidyTools.includes(name), false, `organise keys cannot write: ${name}`);
   assert.match((await tool(tidy, 'write_file', { path: 'work/x.txt', text: 'x' })).content[0].text, /cannot write/);
   const read = async (rel) => fs.readFile(path.join(library, rel), 'utf8');
 
@@ -672,7 +678,29 @@ try {
   assert.equal((await setLimits({ readOnly: ['docs'] })).status, 400, 'only its own folders');
   assert.equal((await setLimits({ tools: ['run_shell'] })).status, 400);
   assert.equal((await setLimits({ tools: [] })).status, 400);
+  // Tools that change are announced (0.9.22): an agent listening on GET /mcp hears
+  // notifications/tools/list_changed when its key's tools change.
+  const listening = new AbortController();
+  const events = await plainFetch(`${base}/mcp`, { headers: { authorization: `Bearer ${limited}`, accept: 'text/event-stream' }, signal: listening.signal });
+  assert.equal(events.status, 200);
+  assert.match(events.headers.get('content-type'), /^text\/event-stream/);
+  const reader = events.body.getReader();
+  const heard = (async () => {
+    const decoder = new TextDecoder();
+    let text = '';
+    while (!text.includes('notifications/tools/list_changed')) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      text += decoder.decode(value, { stream: true });
+    }
+    return text;
+  })();
   assert.equal((await setLimits({ tools: ['list_folder', 'read_text', 'write_file'], readOnly: ['notes'] })).status, 200);
+  const deaf = setTimeout(() => listening.abort(), 10_000);
+  assert.match(await heard, /"method":"notifications\/tools\/list_changed"/, 'the change is announced');
+  clearTimeout(deaf);
+  await reader.cancel();
+  listening.abort();
   assert.deepEqual((await mcp(limited, 'tools/list')).json.result.tools.map((t) => t.name).sort(), ['list_folder', 'read_text', 'write_file']);
   assert.match((await tool(limited, 'search', { query: 'plan' })).content[0].text, /not given that tool/);
   assert.equal((await api('GET', '/api/agent-keys')).json.keys.find((k) => k.id === limitedKey.id).readOnly[0], 'notes');

@@ -607,7 +607,7 @@ pub(crate) async fn run(state: &Arc<AppState>, key: &AgentKey, name: &str, args:
         let found = allowed(state, key, &library).await?;
         let version = crate::mcp_write::keep(state, key, &found.full, &found.rel)?;
         let target = found.full.clone();
-        blocking(move || std::fs::write(&target, page).map_err(|_| Stop::Failed("Could not write the journal page.".to_string()))).await?;
+        blocking(move || crate::mcp_write::replace_file(&target, page.as_bytes(), None)).await?;
         crate::mcp_write::after_write(state, key, "agent-journal", &found.rel);
         done(json!({ "path": found.rel, "topic": handle(&rel) }), json!({ "kind": "version", "path": found.rel, "version": version }))
     } else {

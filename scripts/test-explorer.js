@@ -41,8 +41,12 @@ const today = new Date(2026, 9, 2, 12);
 assert.equal(context.dateGroup({modified: new Date(2026,9,1,12).getTime()/1000}, today), 'Yesterday');
 context.applyDetailWidths();
 assert.ok(calls.some(([key,value]) => key === '--detail-columns' && value.includes('minmax(280px, 1fr)')));
-const start = source.indexOf('window.addEventListener("keydown", (event) => {');
-vm.runInContext(source.slice(start, source.indexOf('window.addEventListener("paste"', start)), context);
+// The file list's own keydown handler is the one right before the paste handler (an earlier
+// one handles the page's shortcuts).
+const end = source.indexOf('window.addEventListener("paste"');
+const start = source.lastIndexOf('window.addEventListener("keydown", (event) => {', end);
+Object.assign(context, { IS_MAC: true, galleryOpen: () => false, remotesOpen: () => false, editPath() {} });
+vm.runInContext(source.slice(start, end), context);
 function press(key, extra = {}) {
   let prevented = false;
   handler({ key, metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, isComposing: false,
@@ -65,7 +69,8 @@ nodes.files = host; nodes.empty = {}; nodes.banner = {};
 Object.assign(context, {
   entryIcon: () => '<svg/>', typeIcon: () => '<svg></svg>', formatDate: () => 'date', formatDateShort: () => 'date',
   formatSize: n => `${n} B`, formatFolderSize: () => 'Folder', tagColor: () => 'red', tagInitials: tag => tag,
-  observeModelThumbnails: () => {}, updateSelectionSummary: () => {},
+  observeModelThumbnails: () => {}, updateSelectionSummary: () => {}, agentMark: () => '',
+  fileIconName: entry => entry.kind,
 });
 Object.assign(context.state, {view: 'list', entries, truncated: false, clipboard: null, selected: new Set(), folderSizes: new Map(), groupBy: 'type', collapsedGroups: new Set()});
 const renderStart = source.indexOf('function renderFiles()');
