@@ -1652,6 +1652,8 @@ async fn me(
         "admin": user.is_admin,
         // The web app hides changes either way: the whole server, or this account, is read-only.
         "readonly": state.readonly || user.read_only,
+        // What the page may not keep in an upload's name: only what this server's disk refuses.
+        "names": { "windows": cfg!(windows), "maxBytes": crate::files::NAME_MAX_BYTES },
         "accountReadOnly": user.read_only,
         // Kept to some folders: the web app hides what such an account cannot use.
         "folders": Access::of(&user).limited().then(|| user.folders.clone()),
@@ -2298,6 +2300,20 @@ async fn list(
         for (index, _, row) in unchanged {
             listing.entries[index].measured_size = Some(row.bytes);
             listing.entries[index].measured_truncated = Some(row.truncated);
+        }
+    }
+    // How many items each folder holds directly, as Finder shows, from the name index.
+    if state.file_index.ready() {
+        let folders: Vec<String> = listing.entries.iter().filter(|entry| entry.dir).map(|entry| entry.path.clone()).take(5000).collect();
+        if !folders.is_empty() {
+            let worker = state.clone();
+            let counts = tokio::task::spawn_blocking(move || own_connection(&worker).ok().and_then(|conn| crate::file_index::child_counts(&conn, &folders).ok())).await.ok().flatten().unwrap_or_default();
+            for entry in listing.entries.iter_mut().filter(|entry| entry.dir) {
+                if let Some((files, folders)) = counts.get(&entry.path) {
+                    entry.item_files = Some(*files);
+                    entry.item_folders = Some(*folders);
+                }
+            }
         }
     }
     let mut payload = serde_json::to_value(listing).map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "Could not list folder"))?;
@@ -3568,14 +3584,9 @@ async fn backup_has(
     Ok(Json(json!({ "path": found })))
 }
 
-/// A name safe to use as one folder or file name.
+/// A name from a phone, kept exactly unless the disk cannot store it (`files::storable_name`).
 fn safe_name(raw: &str, fallback: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c })
-        .collect();
-    let cleaned = cleaned.trim().trim_matches('.').trim().to_string();
-    if cleaned.is_empty() { fallback.to_string() } else { cleaned.chars().take(120).collect() }
+    crate::files::storable_name(raw, fallback)
 }
 
 /// One photo or video from a phone, filed as `<backup folder>/<phone>/<year>/<month>/<name>`.
@@ -10816,16 +10827,26 @@ async fn folder_usage(
         .map_err(ApiError::from)?;
         // Bring the index (and so the folder cards) up to date with what was found.
         state.file_index.reindex(&rel);
-        return Ok(Json(usage));
+        return Ok(Json(serde_json::to_value(&usage).unwrap_or_default()));
     }
-    let usage = tokio::task::spawn_blocking({
+    let (usage, counts) = tokio::task::spawn_blocking({
         let state = state.clone();
         let rel = rel.clone();
-        move || folder_size(&state, &rel, slow)
+        move || {
+            let usage = folder_size(&state, &rel, slow)?;
+            // Files and folders at every level, as Finder's Get Info counts them.
+            let counts = if state.file_index.ready() { own_connection(&state).ok().and_then(|conn| crate::file_index::folder_counts(&conn, &rel).ok().flatten()) } else { None };
+            Ok::<_, ApiError>((usage, counts))
+        }
     })
     .await
     .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "Could not measure the folder"))??;
-    Ok(Json(usage))
+    let mut answer = serde_json::to_value(&usage).map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "Could not measure the folder"))?;
+    if let Some((files, folders)) = counts {
+        answer["allFiles"] = json!(files);
+        answer["allFolders"] = json!(folders);
+    }
+    Ok(Json(answer))
 }
 
 /// A folder's size, everything inside counted. From the file index when it covers the folder
@@ -11990,8 +12011,14 @@ mod backup_name_tests {
         assert_eq!(super::year_month(0), (1970, 1));
         assert_eq!(super::year_month(1_700_000_000), (2023, 11));
         assert_eq!(super::year_month(951_825_600), (2000, 2), "29 Feb 2000");
-        assert_eq!(super::safe_name("../Pixel: 8?", "Phone"), "_Pixel_ 8_");
-        assert_eq!(super::safe_name("  ", "Phone"), "Phone");
+        if cfg!(windows) {
+            assert_eq!(super::safe_name("Pixel: 8?", "Phone"), "Pixel_ 8_");
+        } else {
+            assert_eq!(super::safe_name("Pixel: 8?", "Phone"), "Pixel: 8?", "kept as it is");
+        }
+        assert_eq!(super::safe_name("../Pixel", "Phone"), ".._Pixel");
+        assert_eq!(super::safe_name("..", "Phone"), "Phone");
+        assert_eq!(super::safe_name("Zdjęcie  źródło .jpg", "x"), "Zdjęcie  źródło .jpg");
     }
 }
 
@@ -13402,6 +13429,44 @@ mod tests {
         // before the key is known.
         let request = Request::builder().method("POST").uri("/mcp").header("content-type", "application/json").body(Body::from(vec![b' '; 2 * 1024 * 1024])).unwrap();
         assert_eq!(app.clone().oneshot(request).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn folders_show_how_many_items_they_hold() {
+        let (root, data) = scratch();
+        let state = Arc::new(new_state(root.clone(), data, false, false, false, false, crate::update::UpdateConfig::default()).unwrap());
+        for folder in ["Work/A/Deep", "Work/B", "Work/.cache"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        for file in ["Work/one.txt", "Work/A/two.txt", "Work/A/Deep/three.txt", "Work/.DS_Store", "Work/.cache/x"] {
+            std::fs::write(root.join(file), b"12345").unwrap();
+        }
+        {
+            let conn = state.db.lock().unwrap();
+            db::create_user(&conn, "ada", "longenough").unwrap();
+        }
+        state.file_index.start(state.db_path.clone(), root.clone(), || crate::media_index::Speed::Fast);
+        for _ in 0..200 {
+            if state.file_index.ready() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(state.file_index.ready());
+        let app = router(state.clone());
+        let login = Request::builder().method("POST").uri("/api/login").header("content-type", "application/json").header("x-ownnas", "1")
+            .body(Body::from(json!({ "username": "ada", "password": "longenough" }).to_string())).unwrap();
+        let cookie = app.clone().oneshot(login).await.unwrap().headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string();
+        let get = |uri: &str| Request::builder().uri(uri).header("cookie", cookie.clone()).header("x-ownnas", "1").body(Body::empty()).unwrap();
+        let listing: serde_json::Value = serde_json::from_slice(&body_bytes(app.clone().oneshot(get("/api/list?path=Work")).await.unwrap()).await).unwrap();
+        let entry = |name: &str| listing["entries"].as_array().unwrap().iter().find(|entry| entry["name"] == name).cloned().unwrap_or_default();
+        // Directly inside, hidden items left out, as Finder counts them.
+        assert_eq!((entry("A")["itemFiles"].clone(), entry("A")["itemFolders"].clone()), (json!(1), json!(1)), "{listing}");
+        assert_eq!((entry("B")["itemFiles"].clone(), entry("B")["itemFolders"].clone()), (json!(0), json!(0)));
+        assert!(entry("one.txt").get("itemFiles").is_none());
+        // Everything inside, at every level.
+        let usage: serde_json::Value = serde_json::from_slice(&body_bytes(app.clone().oneshot(get("/api/usage?path=Work")).await.unwrap()).await).unwrap();
+        assert_eq!((usage["allFiles"].clone(), usage["allFolders"].clone()), (json!(3), json!(3)), "{usage}");
     }
 
     #[tokio::test]

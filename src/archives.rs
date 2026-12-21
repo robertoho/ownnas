@@ -263,8 +263,8 @@ impl Unpack {
                 // macOS's hidden companions of files (AppleDouble) and folder settings.
                 _ if part.starts_with("._") || part == ".DS_Store" => return Ok(None),
                 _ => {
-                    let clean: String = part.chars().map(|c| if c == ':' || c.is_control() { '_' } else { c }).collect();
-                    target.push(if files::valid_new_component(&clean) { clean } else { "_".into() });
+                    // As written in the archive, unless the disk cannot take it.
+                    target.push(files::storable_name(part, "_"));
                     parts += 1;
                 }
             }

@@ -5094,3 +5094,4 @@ body.is-remotes .app > .explorer-status-bar { display: none; }
 .due-hint { margin-top: 0; font-size: 0.86rem; }
 @media (max-width: 640px) { .due-list li { grid-template-columns: 1fr auto; } .due-list .due-when { grid-column: 1 / -1; } }
 .search-meaning-head { grid-column: 1 / -1; margin: 0.6rem 0 0.1rem; font-size: 0.82rem; font-weight: 600; letter-spacing: 0.02em; }
+.explorer-status-bar .folder-totals { font-variant-numeric: tabular-nums; }

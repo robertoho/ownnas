@@ -14,7 +14,7 @@ const nodes = {
 };
 const context = {
   loadGen:0, loadingToken:0, loadingTimer:0, setTimeout, clearTimeout, state:{path:'',filter:'Report',searchHits:[{path:'Reports',dir:true}],entries:[],me:{readonly:false},selected:new Set()},
-  $:id=>nodes[id], observeModelThumbnails(){}, renderFiles(){renders++}, renderCrumbs(){},syncUndo(){},syncBookmarkBtn(){},scheduleFolderSizes(){},closePreview(){},inTrashPath:()=>false,
+  $:id=>nodes[id], observeModelThumbnails(){}, renderFiles(){renders++}, renderCrumbs(){},syncUndo(){},syncBookmarkBtn(){},scheduleFolderSizes(){},refreshFolderTotals(){},closePreview(){},inTrashPath:()=>false,
   document:{querySelector:()=>({scrollTop:42})}, window:{confirm:()=>false},
   api:async()=>({path:'Reports',entries:[{name:'AnnualReport.docx',dir:false}]}),
   closeLibrary(){},closeSettings(){},pathToHash:path=>'#/'+path,location:{hash:'#/Reports'},toast(){},

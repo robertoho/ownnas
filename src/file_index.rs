@@ -523,6 +523,53 @@ pub fn folder_total(conn: &Connection, rel: &str) -> Result<Option<(u64, u64, Ve
     Ok(Some((bytes.max(0) as u64, files.max(0) as u64, packages)))
 }
 
+/// How many files and folders are directly inside each of `folders` (library paths), from the
+/// index, hidden ones (names starting with a dot) left out, as Finder and Explorer count them.
+/// Folders the index does not know are left out of the answer.
+pub fn child_counts(conn: &Connection, folders: &[String]) -> Result<std::collections::HashMap<String, (u64, u64)>, String> {
+    let mut counts = std::collections::HashMap::new();
+    let mut stmt = conn
+        .prepare("SELECT COALESCE(SUM(dir = 0), 0), COALESCE(SUM(dir = 1), 0) FROM file_index WHERE parent = ?1 AND name_lower NOT LIKE '.%'")
+        .map_err(|err| err.to_string())?;
+    let mut known = conn.prepare("SELECT 1 FROM file_index WHERE path = ?1 AND dir = 1").map_err(|err| err.to_string())?;
+    for folder in folders {
+        if inside_package(folder) || is_package(name_of(folder)) || !known.exists([folder]).unwrap_or(false) {
+            continue;
+        }
+        let (files, dirs): (i64, i64) = stmt.query_row([folder], |row| Ok((row.get(0)?, row.get(1)?))).map_err(|err| err.to_string())?;
+        counts.insert(folder.clone(), (files.max(0) as u64, dirs.max(0) as u64));
+    }
+    Ok(counts)
+}
+
+/// How many files and folders `rel` holds at every level, from the index, hidden ones (and
+/// what is inside hidden folders) left out. `None` when `rel` is not in the index yet.
+pub fn folder_counts(conn: &Connection, rel: &str) -> Result<Option<(u64, u64)>, String> {
+    let sql = |err: rusqlite::Error| err.to_string();
+    if inside_package(rel) {
+        return Ok(None);
+    }
+    if !rel.is_empty() {
+        let known: Option<i64> = conn.query_row("SELECT 1 FROM file_index WHERE path = ?1 AND dir = 1", [rel], |row| row.get(0)).optional().map_err(sql)?;
+        if known.is_none() {
+            return Ok(None);
+        }
+    }
+    // What follows `rel/` in each path: hidden when any of its names starts with a dot.
+    let (range, args): (&str, Vec<rusqlite::types::Value>) = if rel.is_empty() {
+        ("path != '' AND path NOT LIKE '.%' AND path NOT LIKE '%/.%'", Vec::new())
+    } else {
+        (
+            "path >= ?1 AND path < ?2 AND substr(path, ?3) NOT LIKE '.%' AND substr(path, ?3) NOT LIKE '%/.%'",
+            vec![format!("{rel}/").into(), format!("{rel}0").into(), ((rel.chars().count() + 2) as i64).into()],
+        )
+    };
+    let (files, dirs): (i64, i64) = conn
+        .query_row(&format!("SELECT COALESCE(SUM(dir = 0), 0), COALESCE(SUM(dir = 1), 0) FROM file_index WHERE {range}"), rusqlite::params_from_iter(args.iter()), |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(sql)?;
+    Ok(Some((files.max(0) as u64, dirs.max(0) as u64)))
+}
+
 /// Files and folders under `rel` whose names have `query` in them (lower case; an empty query
 /// takes every name), folders and the shallowest first. Narrowed to sizes or formats, only the
 /// files that fit; with a size range, the largest first.
@@ -725,6 +772,20 @@ mod tests {
         assert_eq!(folder_total(&library.conn, "Fotos/2016").unwrap().map(|t| (t.0, t.1)), Some((3, 1)));
         assert_eq!(folder_total(&library.conn, "").unwrap().map(|t| (t.0, t.1)), Some((9, 3)));
         assert_eq!(folder_total(&library.conn, "Nope").unwrap(), None, "not indexed");
+        // Counted as Finder does: hidden names and what is in hidden folders left out.
+        fs::create_dir_all(library.root.join("lib/Fotos/.thumbs")).unwrap();
+        fs::write(library.root.join("lib/Fotos/.thumbs/x.jpg"), b"x").unwrap();
+        fs::write(library.root.join("lib/Fotos/.DS_Store"), b"x").unwrap();
+        fs::create_dir_all(library.root.join("lib/Fotos/Empty")).unwrap();
+        scan_all(&library, "", true);
+        // Fotos: a.jpg and 2016/2016-09-26/b.jpg; folders 2016, 2016-09-26, the photo library, Empty.
+        assert_eq!(folder_counts(&library.conn, "Fotos").unwrap(), Some((2, 4)));
+        let children = child_counts(&library.conn, &["Fotos".to_string(), "Fotos/Empty".to_string(), "Nope".to_string()]).unwrap();
+        assert_eq!(children["Fotos"], (1, 3), "a.jpg; 2016, the photo library, Empty");
+        assert_eq!(children["Fotos/Empty"], (0, 0));
+        assert!(!children.contains_key("Nope"));
+        assert_eq!(folder_counts(&library.conn, "").unwrap(), Some((3, 6)), "and Fotos, Fotos2 and c.jpg");
+        assert_eq!(folder_counts(&library.conn, "Nope").unwrap(), None);
     }
 
     #[test]

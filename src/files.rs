@@ -92,6 +92,12 @@ pub struct Entry {
     pub measured_size: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub measured_truncated: Option<bool>,
+    /// For a folder, the files and folders directly inside it (hidden ones left out), from the
+    /// search index when it knows the folder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item_files: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item_folders: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -241,6 +247,8 @@ pub fn list_dir(root: &Path, rel: &str, show_hidden: bool, ffmpeg: bool) -> Resu
             tags: Vec::new(),
             measured_size: None,
             measured_truncated: None,
+            item_files: None,
+            item_folders: None,
         });
     }
     entries.sort_by(|a, b| {
@@ -1483,8 +1491,10 @@ fn parent_rel(rel: &str) -> Option<String> {
 }
 
 pub(crate) fn clean_parts(rel: &str) -> Result<Vec<String>, FileError> {
-    let rel = rel.trim().replace('\\', "/");
-    if rel.contains('\0') || rel.contains(':') || rel.starts_with('/') {
+    // Not trimmed: a name may begin or end with spaces. A colon is a drive (`C:`) only on Windows;
+    // elsewhere it is part of a name.
+    let rel = rel.replace('\\', "/");
+    if rel.contains('\0') || (cfg!(windows) && rel.contains(':')) || rel.starts_with('/') {
         return Err(FileError::Forbidden);
     }
     let mut parts = Vec::new();
@@ -1503,15 +1513,58 @@ pub(crate) fn clean_parts(rel: &str) -> Result<Vec<String>, FileError> {
     Ok(parts)
 }
 
+/// The longest name the disk takes, in bytes of UTF-8 (255 on Linux's and the Mac's disks; on
+/// Windows 255 UTF-16 units, which is at least as many).
+pub const NAME_MAX_BYTES: usize = 255;
+
+/// Whether `name` can be one file or folder name, as it is: OwnNAS never changes a name, so it
+/// takes every name the server's own disk takes. Only `/` and `\` (which separate folders in a
+/// path), control characters, `.` and `..`, and names longer than the disk allows are refused;
+/// on a Windows server also what Windows forbids (`< > : " | ? *`, a dot or space at the end,
+/// and device names such as CON or NUL).
 pub(crate) fn valid_new_component(name: &str) -> bool {
     !name.is_empty()
         && name != "."
         && name != ".."
-        && name.len() <= 200
-        && !name.ends_with('.')
-        && !name.ends_with(' ')
-        && !name.contains(['/', '\\', ':', '\0'])
+        && name.len() <= NAME_MAX_BYTES
+        && !name.contains(['/', '\\', '\0'])
         && !name.chars().any(|c| c.is_control())
+        && (!cfg!(windows) || windows_name_ok(name))
+}
+
+/// What Windows itself refuses in a name (checked on Windows servers, and by the Windows app).
+pub fn windows_name_ok(name: &str) -> bool {
+    if name.contains(['<', '>', ':', '"', '|', '?', '*']) || name.ends_with('.') || name.ends_with(' ') {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.as_bytes()[3].is_ascii_digit() && stem.as_bytes()[3] != b'0');
+    !device
+}
+
+/// A name from elsewhere (a phone, an archive), kept exactly as it is when the disk takes it;
+/// otherwise only what cannot be stored changes: `/`, `\\` and control characters (and, on a
+/// Windows server, what Windows forbids) become `_`, and a name too long is shortened, keeping
+/// its extension. `fallback` when nothing is left.
+pub fn storable_name(raw: &str, fallback: &str) -> String {
+    if valid_new_component(raw) {
+        return raw.to_string();
+    }
+    let forbidden = |c: char| c == '/' || c == '\\' || c.is_control() || (cfg!(windows) && "<>:\"|?*".contains(c));
+    let mut name: String = raw.chars().map(|c| if forbidden(c) { '_' } else { c }).collect();
+    if cfg!(windows) {
+        name = name.trim_end_matches(['.', ' ']).to_string();
+    }
+    if name.len() > NAME_MAX_BYTES {
+        let extension = name.rfind('.').filter(|dot| *dot > 0 && name.len() - dot <= 16).map(|dot| name[dot..].to_string()).unwrap_or_default();
+        let mut stem = name[..name.len() - extension.len()].to_string();
+        while stem.len() + extension.len() > NAME_MAX_BYTES {
+            stem.pop();
+        }
+        name = format!("{stem}{extension}");
+    }
+    if valid_new_component(&name) { name } else { fallback.to_string() }
 }
 
 fn finalize_new_filename(name: &str, ext: &str) -> Result<String, FileError> {
@@ -2864,11 +2917,11 @@ pub fn compress_selection(
 fn shared_parent_rel(rels: &[String]) -> Result<String, FileError> {
     let mut parent: Option<String> = None;
     for rel in rels {
-        let trimmed = rel.trim().trim_start_matches('/').to_string();
+        let trimmed = rel.trim_start_matches('/').to_string();
         if trimmed.is_empty() {
             return Err(FileError::Rejected("Compress items inside a folder, not the library root"));
         }
-        if trimmed.contains("..") {
+        if trimmed.split(['/', '\\']).any(|part| part == "..") {
             return Err(FileError::Forbidden);
         }
         let this_parent = trimmed
@@ -3493,6 +3546,44 @@ mod tests {
         let inside = search(&root, "Photos Library.photoslibrary", "photo cache", &options).unwrap();
         assert_eq!(inside[0].path, "Photos Library.photoslibrary/resources/Photo Cache");
         assert!(search(&root, "", "photoslibrary", &options).unwrap().iter().any(|hit| hit.dir));
+    }
+
+    #[test]
+    fn names_are_kept_exactly() {
+        let root = scratch();
+        // Polish letters, both Unicode forms of "ż", double spaces, spaces and dots at the ends.
+        let names = ["Zdjęcie źródło  łąka.jpg", "z\u{307}ółw.txt", "\u{17c}ółw.txt", " leading.txt", "trailing.txt ", "v1..2.txt", "..dots"];
+        for name in names {
+            fs::write(root.join(name), name).unwrap();
+            assert!(resolve(&root, name).unwrap().full.is_file(), "{name:?} opens");
+        }
+        make_dir(&root, "", "Faktury  2024 ").unwrap();
+        assert!(root.join("Faktury  2024 ").is_dir());
+        assert_eq!(rename_entry(&root, "v1..2.txt", "v1..3 (final).txt").unwrap(), "v1..3 (final).txt");
+        let long = "ł".repeat(127); // 254 bytes: more than the 200 refused before
+        make_dir(&root, "", &long).unwrap();
+        assert!(make_dir(&root, "", &"ł".repeat(128)).is_err(), "longer than the disk takes");
+        for bad in ["a/b", "a\\b", "a\nb", ".", ".."] {
+            assert!(!valid_new_component(bad), "{bad:?}");
+        }
+        if cfg!(windows) {
+            assert!(!valid_new_component("a:b.txt") && !valid_new_component("end.") && !valid_new_component("CON"));
+        } else {
+            fs::write(root.join("time 12:30.txt"), b"x").unwrap();
+            assert!(resolve(&root, "time 12:30.txt").is_ok(), "a colon is part of a name here");
+            assert_eq!(rename_entry(&root, "time 12:30.txt", "time 12:31 ?*<>|\".txt").unwrap(), "time 12:31 ?*<>|\".txt");
+            assert!(valid_new_component("end.") && valid_new_component("CON"));
+        }
+        // From elsewhere: kept, or only what cannot be stored changed.
+        assert_eq!(storable_name("Zdjęcie  źródło .jpg", "x"), "Zdjęcie  źródło .jpg");
+        assert_eq!(storable_name("a/b\tc", "x"), "a_b_c");
+        assert_eq!(storable_name("..", "x"), "x");
+        let shortened = storable_name(&format!("{}.jpeg", "ż".repeat(200)), "x");
+        assert!(shortened.len() <= NAME_MAX_BYTES && shortened.ends_with(".jpeg"));
+        // Compressing an item whose name has two dots in a row.
+        let cancel = CancelFlag::new();
+        let archive = compress_selection(&root, &["v1..3 (final).txt".to_string()], "zip", &cancel).unwrap();
+        assert!(root.join(&archive).is_file(), "{archive}");
     }
 
     #[test]

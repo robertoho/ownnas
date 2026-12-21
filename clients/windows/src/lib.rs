@@ -114,6 +114,20 @@ pub fn ignored(name: &str) -> bool {
     ownnas_core::local::ignored(name) || name.ends_with(".tmp") || name.starts_with("~WRL")
 }
 
+/// Whether Windows can hold a file or folder with this name. Names from a Mac or Linux server
+/// can have characters Windows refuses (`a:b.txt`, `why?.pdf`) or end with a dot or space; such
+/// an item stays on the server as it is, and is left out here (renaming it would change the
+/// server's name too).
+pub fn windows_can_name(name: &str) -> bool {
+    if name.is_empty() || name.contains(['<', '>', ':', '"', '/', '\\', '|', '?', '*']) || name.chars().any(|c| c.is_control()) || name.ends_with('.') || name.ends_with(' ') {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.as_bytes()[3].is_ascii_digit() && stem.as_bytes()[3] != b'0');
+    !device && name.encode_utf16().count() <= 255
+}
+
 /// A local folder name for a server's place: its shared folder name, safe for Windows.
 pub fn folder_name(name: &str) -> String {
     let clean: String = name.chars().map(|c| if r#"<>:"/\|?*"#.contains(c) || c.is_control() { '_' } else { c }).collect();
@@ -124,6 +138,16 @@ pub fn folder_name(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn knows_what_windows_cannot_name() {
+        for name in ["Zdjęcie źródło.jpg", "a..b.txt", ".hidden", "Con Edison.pdf", "COM0.txt", "notes. txt"] {
+            assert!(windows_can_name(name), "{name}");
+        }
+        for name in ["a:b.txt", "why?.pdf", "end.", "end ", "CON", "nul.txt", "COM1", "lpt9.log", "a\\b"] {
+            assert!(!windows_can_name(name), "{name}");
+        }
+    }
 
     #[test]
     fn versions_go_with_placeholders_and_come_back() {

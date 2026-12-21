@@ -68,7 +68,7 @@ const host = { style: { setProperty() {} }, setAttribute() {}, querySelectorAll:
 nodes.files = host; nodes.empty = {}; nodes.banner = {};
 Object.assign(context, {
   entryIcon: () => '<svg/>', typeIcon: () => '<svg></svg>', formatDate: () => 'date', formatDateShort: () => 'date',
-  formatSize: n => `${n} B`, formatFolderSize: () => 'Folder', tagColor: () => 'red', tagInitials: tag => tag,
+  formatSize: n => `${n} B`, formatFolderSize: () => 'Folder', folderSubText: () => 'Folder', tagColor: () => 'red', tagInitials: tag => tag,
   observeModelThumbnails: () => {}, updateSelectionSummary: () => {}, agentMark: () => '',
   fileIconName: entry => entry.kind,
 });

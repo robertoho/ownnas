@@ -2,6 +2,18 @@
 
 What changed in each version of the OwnNAS server. The apps say what is new in their own stores.
 
+## Unreleased
+
+### New
+
+- Item counts, as in Finder and Explorer. Folders show how many items they hold ("12 items · 3.4 GB"; hover for how many are folders and files), and the status bar shows the folders and files in the open folder and, under "In all", the files, folders and size inside it at every level. Hidden items are not counted.
+
+### Fixed
+
+- Names are kept exactly as they are. OwnNAS takes every file and folder name the server's disk takes: colons, double spaces, spaces and dots at the ends, and names up to 255 bytes (200 before; about 127 Polish letters now) are no longer changed or refused when uploading, renaming, making folders, unpacking ZIP files or backing up phones. Files already there with such names open, too. Only `/`, `\`, control characters, and on a Windows server what Windows forbids, still cannot be used.
+- Compressing works for items with two dots in a row in their names ("v1..2.txt").
+- Windows app: a server name Windows cannot hold ("a:b.txt") no longer keeps its whole folder from opening; that item stays on the server and is left out, and the log says so.
+
 ## 0.9.39
 
 Faster:

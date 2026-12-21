@@ -413,6 +413,22 @@ function formatFolderSize(info) {
   return info.truncated ? `${label}+` : label;
 }
 
+// "12 items · 3.4 GB" under a folder, as Finder and Explorer show: what is directly inside it
+// (hidden items left out), then the size of everything inside it.
+function folderSubText(entry, info) {
+  const size = info ? formatFolderSize(info) : "";
+  if (!entry || entry.itemFiles == null) return size || "Folder";
+  const items = entry.itemFiles + entry.itemFolders;
+  const count = items ? `${items.toLocaleString()} ${items === 1 ? "item" : "items"}` : "Empty";
+  return size ? `${count} · ${size}` : count;
+}
+
+function folderItemsTitle(entry) {
+  if (!entry || entry.itemFiles == null) return "";
+  const part = (n, one, many) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+  return `${part(entry.itemFolders, "folder", "folders")} and ${part(entry.itemFiles, "file", "files")} directly inside`;
+}
+
 function invalidateFolderSizes() {
   state.folderSizes.clear();
 }
@@ -981,7 +997,7 @@ function renderFiles() {
         : entry.original
           ? `From ${esc(entry.original)}`
           : entry.dir
-            ? esc(formatFolderSize(cachedSize))
+            ? esc(folderSubText(entry, cachedSize))
             : esc(formatSize(entry.size, false));
     const createdLabel = formatDateShort(entry.created || entry.modified);
     const modifiedLabel = formatDateShort(entry.modified);
@@ -1096,6 +1112,7 @@ async function showListing(path, options, gen) {
   syncBookmarkBtn();
   $("empty-trash-btn").hidden = !(state.me && !state.me.readonly && inTrashPath(state.path));
   scheduleFolderSizes();
+  refreshFolderTotals();
   // An item to show selected once its folder is in (from the search's "open the folder").
   const reveal = state.reveal;
   state.reveal = "";
@@ -1164,15 +1181,30 @@ function applyFolderSize(path, info) {
   if (!sub) return;
   const text = sub.textContent || "";
   if (text === "OwnNAS trash" || text === "OwnNAS archive" || text.startsWith("From ")) return;
-  sub.textContent = formatFolderSize(info);
-  sub.title = info && info.truncated ? "Count stopped early" : "";
   const entry = state.entries.find((item) => item.path === path);
+  sub.textContent = folderSubText(entry, info);
+  sub.title = [folderItemsTitle(entry), info && info.truncated ? "Size count stopped early" : ""].filter(Boolean).join("; ");
   if (entry) {
     entry.size = (info && info.bytes) || 0;
     entry.measuredSize = (info && info.bytes) || 0;
     entry.measuredTruncated = !!(info && info.truncated);
   }
   if (state.selected.has(path)) updateSelectionSummary();
+}
+
+// The status bar's "In all": files, folders and bytes at every level inside the open folder,
+// from the server's index (shown only when it knows the folder).
+async function refreshFolderTotals() {
+  const path = state.path;
+  if (state.folderTotals && state.folderTotals.path !== path) state.folderTotals = null;
+  try {
+    const usage = await api(`/api/usage?path=${encodeURIComponent(path)}&slow=1`);
+    if (state.path !== path) return;
+    state.folderTotals = usage.allFiles == null ? null : { path, files: usage.allFiles, folders: usage.allFolders, bytes: usage.bytes || 0, truncated: !!usage.truncated };
+  } catch {
+    if (state.path === path) state.folderTotals = null;
+  }
+  updateSelectionSummary();
 }
 
 function scheduleFolderSizes() {
@@ -1501,7 +1533,24 @@ function updateSelectionSummary() {
   const visible = sortedEntries().length;
   const itemCount = !state.listed ? "Loading…" : `${visible} ${visible === 1 ? "item" : "items"}`;
   const folderTotal = state.truncated ? state.total : state.entries.length;
-  $("folder-summary").textContent = visible === folderTotal ? itemCount : `${itemCount} of ${folderTotal}`;
+  let summary = visible === folderTotal ? itemCount : `${itemCount} of ${folderTotal}`;
+  if (state.listed && visible) {
+    const shown = sortedEntries();
+    const folders = shown.filter((entry) => entry.dir).length;
+    const files = shown.length - folders;
+    if (folders && files) summary += ` (${folders.toLocaleString()} ${folders === 1 ? "folder" : "folders"}, ${files.toLocaleString()} ${files === 1 ? "file" : "files"})`;
+  }
+  $("folder-summary").textContent = summary;
+  const totals = state.folderTotals && state.folderTotals.path === state.path ? state.folderTotals : null;
+  const totalsEl = $("folder-totals");
+  if (totalsEl) {
+    totalsEl.hidden = !totals;
+    if (totals) {
+      const part = (n, one, many) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+      totalsEl.textContent = `In all: ${part(totals.files, "file", "files")}, ${part(totals.folders, "folder", "folders")} · ${formatSize(totals.bytes, false)}${totals.truncated ? "+" : ""}`;
+      totalsEl.title = "Everything inside this folder, at every level (hidden items left out of the counts)";
+    }
+  }
   const el = $("selection-summary");
   if (!el) return;
   const entries = selectedEntries();
@@ -5623,21 +5672,24 @@ async function pasteClipboard(dest) {
   else toast("Already in this folder");
 }
 
-const NAME_BYTES = 200;
-
-/// A file or folder name the server can store: tabs and line breaks (long e-mail subjects are
-/// folded with them) become spaces, other control characters go, : and \ become -, and a name
-/// may not end with a dot or space nor be longer than 200 bytes (the extension is kept).
+/// A file or folder name as the server will store it: exactly as it is, unless the server's disk
+/// cannot take it (it says what that is, in /api/me's `names`). Then only what cannot be stored
+/// changes: tabs and line breaks (long e-mail subjects are folded with them) become spaces,
+/// other control characters go, \ becomes -, on a Windows server also < > : " | ? * and a dot
+/// or space at the end, and a name longer than the disk allows is shortened (keeping the
+/// extension).
 function safeUploadPart(part) {
-  let name = part.replace(/[\t\r\n]+/g, " ").replace(/[\u0000-\u001f\u007f]/g, "").replace(/[:\\]/g, "-").replace(/ {2,}/g, " ");
-  name = name.replace(/[ .]+$/, "").trim();
+  const rules = (state.me && state.me.names) || { windows: false, maxBytes: 255 };
+  let name = part.replace(/[\t\r\n]+/g, " ").replace(/[\u0000-\u001f\u007f]/g, "").replace(/\\/g, "-");
+  if (rules.windows) name = name.replace(/[<>:"|?*]/g, "-").replace(/[ .]+$/, "");
   const bytes = (text) => new TextEncoder().encode(text).length;
-  if (bytes(name) > NAME_BYTES) {
+  const most = rules.maxBytes || 255;
+  if (bytes(name) > most) {
     const dot = name.lastIndexOf(".");
-    const extension = dot > 0 && name.length - dot <= 10 ? name.slice(dot) : "";
+    const extension = dot > 0 && name.length - dot <= 16 ? name.slice(dot) : "";
     let stem = name.slice(0, name.length - extension.length);
-    while (stem && bytes(stem + extension) > NAME_BYTES) stem = [...stem].slice(0, -1).join("");
-    name = stem.replace(/[ .]+$/, "") + extension;
+    while (stem && bytes(stem + extension) > most) stem = [...stem].slice(0, -1).join("");
+    name = stem + extension;
   }
   return name === "." || name === ".." || !name ? "unnamed" : name;
 }
@@ -9059,8 +9111,8 @@ function clipboardHasFiles(clipboardData) {
 }
 
 function pasteFileName(file) {
-  const raw = (file.name || "").trim();
-  if (raw && raw !== "blob") return raw.includes("/") ? raw.split("/").pop() : raw;
+  const raw = file.name || "";
+  if (raw.trim() && raw !== "blob") return raw.includes("/") ? raw.split("/").pop() : raw;
   const type = file.type || "";
   const ext = type === "image/png" ? "png"
     : type === "image/jpeg" ? "jpg"

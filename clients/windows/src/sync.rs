@@ -30,7 +30,7 @@ use ownnas_core::api::{Api, ApiError};
 use ownnas_core::browse::Entry;
 use ownnas_core::model::Stamp;
 
-use crate::{blob_stamp, file_time, ignored, local_path, log, server_path, stamp_blob, Account};
+use crate::{blob_stamp, file_time, ignored, local_path, windows_can_name, log, server_path, stamp_blob, Account};
 
 /// The Explorer registration of an account's place.
 pub fn root_id(account: &Account) -> Result<SyncRootId, String> {
@@ -277,6 +277,9 @@ impl Engine {
             return self.trace(|| format!("{}: its folder is not here", entry.path));
         }
         if !path.exists() {
+            if !windows_can_name(&entry.name) {
+                return self.trace(|| format!("{}: Windows cannot show this name, so it stays on the server only", entry.path));
+            }
             self.trace(|| format!("{}: new here", entry.path));
             return self.create(parent, entry);
         }
@@ -598,6 +601,14 @@ impl SyncFilter for Filter {
             .entries
             .iter()
             .filter(|entry| !ignored(&entry.name) && !folder.join(&entry.name).exists())
+            // One name Windows cannot hold would fail the whole folder: leave it out, and say so.
+            .filter(|entry| {
+                let ok = windows_can_name(&entry.name);
+                if !ok {
+                    self.0.note(&format!("{}: Windows cannot show this name, so it stays on the server only", entry.path));
+                }
+                ok
+            })
             .map(Engine::placeholder)
             .collect();
         ticket.pass_with_placeholder(&mut items).map_err(|_| CloudErrorKind::InvalidRequest)
