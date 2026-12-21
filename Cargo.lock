@@ -3314,7 +3314,7 @@ dependencies = [
 
 [[package]]
 name = "ownnas"
-version = "0.9.40"
+version = "0.9.41"
 dependencies = [
  "apache-avro",
  "argon2",
@@ -3387,7 +3387,7 @@ dependencies = [
 
 [[package]]
 name = "ownnas-cloud"
-version = "0.9.40"
+version = "0.9.41"
 dependencies = [
  "clap",
  "cloud-filter",
@@ -3430,7 +3430,7 @@ dependencies = [
 
 [[package]]
 name = "ownnas-mount"
-version = "0.9.40"
+version = "0.9.41"
 dependencies = [
  "clap",
  "fuser",
@@ -3443,7 +3443,7 @@ dependencies = [
 
 [[package]]
 name = "ownnas-sync"
-version = "0.9.40"
+version = "0.9.41"
 dependencies = [
  "clap",
  "ownnas-core",
@@ -3454,7 +3454,7 @@ dependencies = [
 
 [[package]]
 name = "ownnascli"
-version = "0.9.40"
+version = "0.9.41"
 dependencies = [
  "clap",
  "libc",
