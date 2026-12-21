@@ -2,6 +2,12 @@
 
 What changed in each version of the OwnNAS server. The apps say what is new in their own stores.
 
+## Unreleased
+
+### New
+
+- Folder history. **Keep history…** on a folder keeps snapshots of it as a whole, whatever changes it (a program writing its project files on the server, the apps, agents, or the page): after changes once the folder is quiet, hourly, or daily, kept for 3 months to ever, with names and patterns left out. **History…** shows each snapshot with what was new, changed or gone, opens and downloads files as they were, and puts a file, a folder, or the whole folder back, as a copy or in its place (what was there goes to the Trash). It needs restic 0.17 or newer, and keeps its store in OwnNAS's data folder. Agents get folder_history.
+
 ## 0.9.41
 
 ### Fixed

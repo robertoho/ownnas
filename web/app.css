@@ -5095,3 +5095,30 @@ body.is-remotes .app > .explorer-status-bar { display: none; }
 @media (max-width: 640px) { .due-list li { grid-template-columns: 1fr auto; } .due-list .due-when { grid-column: 1 / -1; } }
 .search-meaning-head { grid-column: 1 / -1; margin: 0.6rem 0 0.1rem; font-size: 0.82rem; font-weight: 600; letter-spacing: 0.02em; }
 .explorer-status-bar .folder-totals { font-variant-numeric: tabular-nums; }
+.keep-history-dialog { width: min(36rem, calc(100vw - 2rem)); }
+.keep-history-dialog form { display: grid; gap: 0.7rem; }
+.keep-history-dialog label { display: grid; gap: 0.3rem; }
+.keep-history-dialog textarea { font-family: var(--mono, ui-monospace, monospace); }
+.keep-history-rules { margin-top: -0.3rem; font-size: 0.85em; }
+.history-dialog { width: min(46rem, calc(100vw - 2rem)); }
+.history-bar { display: flex; gap: 0.4rem; flex-wrap: wrap; margin: 0.3rem 0 0.6rem; }
+.history-list, .history-items { list-style: none; margin: 0.2rem 0; padding: 0; display: grid; gap: 0.4rem; max-height: min(55vh, 32rem); overflow: auto; }
+.history-snapshot { border: 1px solid var(--line); border-radius: 8px; padding: 0.5rem 0.7rem; display: grid; gap: 0.35rem; }
+.history-snapshot-head { display: flex; justify-content: space-between; gap: 0.6rem; flex-wrap: wrap; align-items: center; }
+.history-snapshot-head .muted { font-size: 0.85em; }
+.history-counts { font-variant-numeric: tabular-nums; font-size: 0.85em; }
+.history-counts .added { color: var(--ok, #3fb950); }
+.history-counts .removed { color: var(--danger); }
+.history-actions { display: flex; gap: 0.3rem; flex-wrap: wrap; }
+.history-changes { list-style: none; margin: 0; padding: 0.3rem 0 0; display: grid; gap: 0.15rem; font-size: 0.88em; max-height: 14rem; overflow: auto; border-top: 1px solid var(--line); }
+.history-changes li { display: flex; gap: 0.5rem; align-items: baseline; }
+.history-changes .how { width: 1.2rem; text-align: center; font-weight: 600; flex: none; }
+.history-changes .how-add { color: var(--ok, #3fb950); }
+.history-changes .how-remove { color: var(--danger); }
+.history-changes .path { overflow-wrap: anywhere; flex: 1; }
+.history-browse-bar { display: flex; gap: 0.6rem; align-items: center; margin-bottom: 0.4rem; flex-wrap: wrap; }
+.history-browse-where { font-weight: 600; overflow-wrap: anywhere; }
+.history-items li { display: flex; justify-content: space-between; gap: 0.6rem; align-items: center; border-bottom: 1px solid var(--line); padding: 0.25rem 0; flex-wrap: wrap; }
+.history-items .name { overflow-wrap: anywhere; }
+.history-items button.link { background: none; border: none; padding: 0; color: var(--accent); cursor: pointer; font: inherit; text-align: left; }
+.history-mark { color: var(--accent); }

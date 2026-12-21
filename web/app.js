@@ -1010,7 +1010,10 @@ function renderFiles() {
     const lock = entry.protected
       ? `<svg class="protected-mark" viewBox="0 0 16 16" width="12" height="12" role="img" aria-label="Protected from deletion"><title>${entry.protected === "inside" ? "In a folder protected from deletion" : "Protected from deletion"}</title><path d="${ICON_LOCK}" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`
       : "";
-    const lockAndShare = lock + agentMark(entry);
+    const historyMark = entry.history
+      ? `<svg class="protected-mark history-mark" viewBox="0 0 16 16" width="12" height="12" role="img" aria-label="Keeps its history"><title>Keeps its history (right-click: History…)</title><path d="${MENU_ICONS.history}" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`
+      : "";
+    const lockAndShare = lock + historyMark + agentMark(entry);
     const tags = entry.tags || [];
     const shownTags = tags.slice(0, 3);
     const tagStack = shownTags.length
@@ -1086,6 +1089,7 @@ async function showListing(path, options, gen) {
   state.path = data.path || "";
   state.entries = data.entries || [];
   state.note = data.note || null;
+  state.historyOf = data.historyOf || null;
   state.truncated = !!data.truncated;
   state.total = data.total || state.entries.length;
   if (data.rootName) state.me.rootName = data.rootName;
@@ -1357,6 +1361,8 @@ const MENU_ICONS = {
   folderWith: `${ICON_FOLDER} M8 8v5 M5.5 10.5H10.5`,
   newfile: `${ICON_FILE} M8 8v4 M6 10h4`,
   describeFolder: "M3 4.5h10 M3 8h10 M3 11.5h6",
+  history: "M2.75 8a5.25 5.25 0 1 0 1.54-3.71 M2.5 2.75v2h2 M8 5v3.25l2 1.25",
+  keepHistory: "M2.75 8a5.25 5.25 0 1 0 1.54-3.71 M2.5 2.75v2h2 M8 5v3.25l2 1.25",
   addReadme: "M4 2.5h5.5l2.5 2.5v8.5H4z M6 8h4 M6 10.5h4",
   folderAppearance: "M8 2a6 6 0 1 0 0 12c1 0 1.5-.6 1.5-1.4 0-.9-.8-1.1-.8-2 0-.8.7-1.3 1.6-1.3H12a2.5 2.5 0 0 0 2.5-2.5C14.5 4.3 11.6 2 8 2z M5 7.5h.01 M7 4.75h.01 M10 5h.01",
   protect: ICON_LOCK,
@@ -1876,6 +1882,8 @@ function openSelectionMenu(x, y, pasteInto) {
     }
     if (write && customizableFolder({ path: state.path, dir: true, kind: 'folder' })) buttons.push('<button type="button" data-menu="folderAppearance">Customize folder…</button>');
     if (write && customizableFolder({ path: state.path, dir: true, kind: 'folder' })) buttons.push('<button type="button" data-menu="describeFolder">Describe this folder…</button>');
+    if (state.historyOf) buttons.push('<button type="button" data-menu="history">History…</button>');
+    else if (write && customizableFolder({ path: state.path, dir: true, kind: 'folder' })) buttons.push('<button type="button" data-menu="keepHistory">Keep history…</button>');
     if (write && !inTrash && !folderReadme()) buttons.push('<button type="button" data-menu="addReadme" title="A README.md page shown at the top of the folder, for people and AI agents">Add a README</button>');
     if (state.me && state.me.admin && state.workspaceCount && state.path && !inTrash) buttons.push(`<button type="button" data-menu="showFolderInWorkspace">Show this folder in workspace…</button>`);
     if (write && !inTrash) buttons.push(`<button type="button" data-menu="sortFolder" title="Into sub-folders by date, kind, extension…">Sort into folders…</button>`);
@@ -1929,6 +1937,8 @@ function openSelectionMenu(x, y, pasteInto) {
     if (one && canFindSimilar(one)) buttons.push(`<button type="button" data-menu="findSimilar">Find similar photos</button>`);
     if (write && entries.every(customizableFolder)) buttons.push(`<button type="button" data-menu="folderAppearance">${entries.length === 1 ? 'Customize folder…' : 'Customize folders…'}</button>`);
     if (write && one && customizableFolder(one)) buttons.push(`<button type="button" data-menu="describeFolder">Describe this folder…</button>`);
+    if (one && one.dir && one.history) buttons.push(`<button type="button" data-menu="history">History…</button>`);
+    else if (write && one && customizableFolder(one) && !state.historyOf) buttons.push(`<button type="button" data-menu="keepHistory">Keep history…</button>`);
     if (write && entries.length && !allInTrash) {
       if (entries.every((entry) => entry.protected === "self" || entry.protected === "contents")) {
         buttons.push(`<button type="button" data-menu="unprotect">Allow deletion</button>`);
@@ -7622,6 +7632,8 @@ function runMenuAction(button, entries, pasteInto) {
   const one = entries.length === 1 ? entries[0] : null;
   if (action === "folderAppearance") customizeFolders(entries).catch(err => toast(err.message, true));
   if (action === "describeFolder") describeFolder(one ? one.path : state.path).catch((err) => toast(err.message, true));
+  if (action === "keepHistory") openKeepHistory(one ? one.path : state.path).catch((err) => toast(err.message, true));
+  if (action === "history") openHistory(one ? one.path : state.historyOf || state.path).catch((err) => toast(err.message, true));
   if (action === "protect") setProtection(entries, true, format === "contents").catch((err) => toast(err.message, true));
   if (action === "unprotect") setProtection(entries, false).catch((err) => toast(err.message, true));
   if (action === "finder") openInFinder(one ? one.path : state.path);
@@ -11563,3 +11575,263 @@ $("ask-language-list").addEventListener("change", () => {
   const languages = [...$("ask-language-list").querySelectorAll("input:checked")].map((input) => input.value);
   saveAskSettings({ languages: languages.length ? languages : ["en"] });
 });
+
+// ---- Folder history: snapshots of a whole folder, what changed, and putting things back ----
+
+let keepHistoryPath = "";
+let historyPath = "";
+let historyShown = [];
+let historyBrowsing = null;
+
+async function openKeepHistory(path) {
+  keepHistoryPath = path;
+  const name = path.split("/").pop();
+  $("keep-history-title").textContent = `Keep the history of “${name}”`;
+  $("keep-history-status").textContent = "Loading…";
+  $("keep-history-off").hidden = true;
+  if (!$("keep-history-dialog").open) $("keep-history-dialog").showModal();
+  const data = await api(`/api/history?path=${encodeURIComponent(path)}`);
+  const setting = data.setting || { every: "changes", months: 12, excludes: [] };
+  $("keep-history-every").value = setting.every;
+  $("keep-history-months").value = String(setting.months);
+  $("keep-history-excludes").value = (setting.excludes || []).join("\n");
+  $("keep-history-off").hidden = !data.on;
+  $("keep-history-save").textContent = data.on ? "Save" : "Keep history";
+  $("keep-history-save").disabled = !!data.problem && !data.on;
+  $("keep-history-status").textContent = data.problem
+    ? (data.on ? `Last try: ${data.problem}` : data.problem)
+    : data.holding && data.holding !== path
+      ? `“${data.holding}” keeps the history of everything in it, this folder too.`
+      : data.on ? `${data.snapshots.length} snapshot${data.snapshots.length === 1 ? "" : "s"} kept.` : "";
+  if (data.holding && data.holding !== path && !data.on) $("keep-history-save").disabled = true;
+}
+
+$("keep-history-form").addEventListener("submit", async (event) => {
+  if (event.submitter && event.submitter.value !== "save") return;
+  event.preventDefault();
+  const body = {
+    path: keepHistoryPath,
+    on: true,
+    every: $("keep-history-every").value,
+    months: Number($("keep-history-months").value),
+    excludes: $("keep-history-excludes").value.split("\n").map((line) => line.trim()).filter(Boolean),
+  };
+  try {
+    const wasOn = !$("keep-history-off").hidden;
+    await api("/api/history/settings", { method: "POST", json: body });
+    $("keep-history-dialog").close();
+    toast(wasOn ? "Saved" : "Keeping its history: the first snapshot is being taken");
+    await load(state.path, { keepPreview: true }).catch(() => {});
+    if (historyPath === keepHistoryPath && $("history-dialog").open) openHistory(historyPath).catch(() => {});
+  } catch (err) {
+    $("keep-history-status").textContent = err.message;
+  }
+});
+
+$("keep-history-off").addEventListener("click", async () => {
+  const name = keepHistoryPath.split("/").pop();
+  const ok = await askConfirm(`Stop keeping the history of “${name}” and delete its snapshots? The folder itself stays as it is; only its earlier states go, and this cannot be undone.`, "Stop and delete snapshots");
+  if (!ok) return;
+  try {
+    await api("/api/history/settings", { method: "POST", json: { path: keepHistoryPath, on: false } });
+    $("keep-history-dialog").close();
+    if ($("history-dialog").open) $("history-dialog").close();
+    toast(`“${name}” no longer keeps its history`);
+    await load(state.path, { keepPreview: true }).catch(() => {});
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+function snapshotSeconds(snapshot) {
+  return Math.floor(Date.parse(snapshot.time) / 1000) || 0;
+}
+
+async function openHistory(path) {
+  historyPath = path;
+  historyBrowsing = null;
+  $("history-title").textContent = `History of “${path.split("/").pop()}”`;
+  $("history-status").textContent = "Loading…";
+  $("history-browse").hidden = true;
+  $("history-list").hidden = false;
+  if (!$("history-dialog").open) $("history-dialog").showModal();
+  const data = await api(`/api/history?path=${encodeURIComponent(path)}`);
+  if (!data.on) {
+    $("history-status").textContent = data.holding ? `“${data.holding}” keeps the history of this folder.` : "This folder does not keep its history.";
+    $("history-list").replaceChildren();
+    return;
+  }
+  const write = state.me && !state.me.readonly && data.canChange;
+  $("history-now").hidden = !write;
+  $("history-settings").hidden = !write;
+  historyShown = data.snapshots || [];
+  const every = { changes: "after changes", hourly: "at most hourly", daily: "at most daily" }[data.setting.every] || "";
+  const kept = data.setting.months ? `kept for ${data.setting.months >= 12 ? `${data.setting.months / 12} year${data.setting.months === 12 ? "" : "s"}` : `${data.setting.months} months`}` : "kept for ever";
+  const busy = data.working ? " Taking a snapshot now…" : data.waiting ? " A snapshot is waiting for the folder to be quiet." : "";
+  $("history-status").textContent = `${historyShown.length} snapshot${historyShown.length === 1 ? "" : "s"}, taken ${every}, ${kept}. All history on this server takes ${formatSize(data.storeSize || 0, false)}.${busy}${data.problem ? ` Last try: ${data.problem}` : ""}`;
+  $("history-list").replaceChildren(...historyShown.map((snapshot, index) => historyRow(snapshot, index === historyShown.length - 1, write)));
+  clearTimeout(openHistory.timer);
+  if (data.working || data.waiting) openHistory.timer = setTimeout(() => { if ($("history-dialog").open && !historyBrowsing) openHistory(path).catch(() => {}); }, 4000);
+}
+
+function historyRow(snapshot, first, write) {
+  const item = document.createElement("li");
+  item.className = "history-snapshot";
+  const head = document.createElement("div");
+  head.className = "history-snapshot-head";
+  const info = document.createElement("div");
+  const when = document.createElement("strong");
+  when.textContent = formatDate(snapshotSeconds(snapshot));
+  const counts = document.createElement("div");
+  counts.className = "history-counts muted";
+  const parts = first
+    ? [`First snapshot: ${snapshot.files.toLocaleString()} files`]
+    : [
+        snapshot.added ? `<span class="added">+${snapshot.added.toLocaleString()} new</span>` : "",
+        snapshot.changed ? `${snapshot.changed.toLocaleString()} changed` : "",
+        snapshot.removed ? `<span class="removed">−${snapshot.removed.toLocaleString()} gone</span>` : "",
+      ].filter(Boolean);
+  counts.innerHTML = `${parts.join(" · ") || "Folders or details changed"} · ${esc(formatSize(snapshot.bytes, false))} in all`;
+  info.append(when, counts);
+  const actions = document.createElement("div");
+  actions.className = "history-actions";
+  const button = (label, run, title = "") => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = label;
+    if (title) b.title = title;
+    b.addEventListener("click", () => run(b));
+    return b;
+  };
+  let changesList = null;
+  if (!first) actions.append(button("What changed", async (b) => {
+    if (changesList) { changesList.remove(); changesList = null; return; }
+    b.disabled = true;
+    try {
+      const data = await api(`/api/history/changes?path=${encodeURIComponent(historyPath)}&id=${snapshot.id}`);
+      changesList = document.createElement("ul");
+      changesList.className = "history-changes";
+      const HOW = { "+": ["+", "how-add", "New"], "-": ["−", "how-remove", "Gone"], M: ["~", "", "Changed"], T: ["~", "", "Became a file or folder"], U: ["·", "", "Only its details (such as its date) changed"] };
+      const changes = data.changes || [];
+      changesList.replaceChildren(...(changes.length ? changes.slice(0, 500).map((change) => {
+        const row = document.createElement("li");
+        const [mark, cls, title] = HOW[change.how] || ["~", "", "Changed"];
+        row.innerHTML = `<span class="how ${cls}" title="${esc(title)}">${mark}</span><span class="path">${esc(change.path)}</span>`;
+        if (change.how !== "-") {
+          const open = document.createElement("a");
+          open.textContent = "Open";
+          open.href = `/api/history/file?path=${encodeURIComponent(historyPath)}&id=${snapshot.id}&inside=${encodeURIComponent(change.path)}`;
+          open.target = "_blank";
+          open.rel = "noopener";
+          open.title = "This file as it was in this snapshot";
+          if (!change.dir) row.append(open);
+        }
+        return row;
+      }) : [Object.assign(document.createElement("li"), { textContent: "Only folders or details changed." })]));
+      if (changes.length > 500) changesList.append(Object.assign(document.createElement("li"), { textContent: `…and ${changes.length - 500} more` }));
+      item.append(changesList);
+    } catch (err) {
+      toast(err.message, true);
+    } finally {
+      b.disabled = false;
+    }
+  }));
+  actions.append(button("Browse", () => browseHistory(snapshot, "").catch((err) => toast(err.message, true)), "The folder as it was in this snapshot"));
+  if (write) {
+    actions.append(button("Restore a copy", () => restoreFromHistory(snapshot, "", false), "Puts the whole folder as it was beside it, as a new folder"));
+    actions.append(button("Restore here…", () => restoreFromHistory(snapshot, "", true), "Puts the folder back as it was; what is there now goes to the Trash"));
+  }
+  head.append(info, actions);
+  item.append(head);
+  return item;
+}
+
+async function browseHistory(snapshot, inside) {
+  historyBrowsing = { snapshot, inside };
+  const data = await api(`/api/history/list?path=${encodeURIComponent(historyPath)}&id=${snapshot.id}&inside=${encodeURIComponent(inside)}`);
+  $("history-list").hidden = true;
+  $("history-browse").hidden = false;
+  const name = historyPath.split("/").pop();
+  $("history-browse-where").textContent = `${name}${inside ? `/${inside}` : ""} · as of ${formatDate(snapshotSeconds(snapshot))}`;
+  const write = state.me && !state.me.readonly;
+  const rows = [];
+  if (inside) {
+    const up = document.createElement("li");
+    const back = Object.assign(document.createElement("button"), { type: "button", className: "link", textContent: "↑ Up" });
+    back.addEventListener("click", () => browseHistory(snapshot, inside.includes("/") ? inside.slice(0, inside.lastIndexOf("/")) : "").catch((err) => toast(err.message, true)));
+    up.append(back);
+    if (write) {
+      const actions = document.createElement("span");
+      actions.className = "history-actions";
+      for (const [label, replace] of [["Restore this folder as a copy", false], ["Restore this folder here…", true]]) {
+        const b = Object.assign(document.createElement("button"), { type: "button", textContent: label });
+        b.addEventListener("click", () => restoreFromHistory(snapshot, inside, replace));
+        actions.append(b);
+      }
+      up.append(actions);
+    }
+    rows.push(up);
+  }
+  for (const entry of data.items || []) {
+    const row = document.createElement("li");
+    const name = document.createElement(entry.dir ? "button" : "span");
+    name.className = entry.dir ? "link name" : "name";
+    name.textContent = entry.dir ? `📁 ${entry.name}` : entry.name;
+    if (entry.dir) {
+      name.type = "button";
+      name.addEventListener("click", () => browseHistory(snapshot, entry.path).catch((err) => toast(err.message, true)));
+    }
+    const actions = document.createElement("span");
+    actions.className = "history-actions";
+    if (!entry.dir) {
+      const size = Object.assign(document.createElement("span"), { className: "muted", textContent: formatSize(entry.size, false) });
+      const url = `/api/history/file?path=${encodeURIComponent(historyPath)}&id=${snapshot.id}&inside=${encodeURIComponent(entry.path)}`;
+      const open = Object.assign(document.createElement("a"), { className: "button", textContent: "Open", href: url, target: "_blank", rel: "noopener" });
+      const download = Object.assign(document.createElement("a"), { className: "button", textContent: "Download", href: `${url}&download=1` });
+      actions.append(size, open, download);
+    }
+    if (write) {
+      const copy = Object.assign(document.createElement("button"), { type: "button", textContent: "Restore a copy" });
+      copy.addEventListener("click", () => restoreFromHistory(snapshot, entry.path, false));
+      const here = Object.assign(document.createElement("button"), { type: "button", textContent: "Restore here…" });
+      here.addEventListener("click", () => restoreFromHistory(snapshot, entry.path, true));
+      actions.append(copy, here);
+    }
+    row.append(name, actions);
+    rows.push(row);
+  }
+  if (!(data.items || []).length) rows.push(Object.assign(document.createElement("li"), { className: "muted", textContent: "Empty" }));
+  $("history-items").replaceChildren(...rows);
+}
+
+async function restoreFromHistory(snapshot, inside, replace) {
+  const what = inside ? `“${inside.split("/").pop()}”` : `“${historyPath.split("/").pop()}”`;
+  const when = formatDate(snapshotSeconds(snapshot));
+  if (replace) {
+    const ok = await askConfirm(`Put ${what} back as it was on ${when}? What is there now goes to the Trash, and a snapshot of it is taken first, so this can be undone.`, "Restore here");
+    if (!ok) return;
+  }
+  try {
+    const result = await api("/api/history/restore", { method: "POST", json: { path: historyPath, id: snapshot.id, inside, replace } });
+    toast(replace ? `${what} is back as it was on ${when}` : `Restored as “${result.path.split("/").pop()}”`);
+    await load(state.path, { keepPreview: true }).catch(() => {});
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+$("history-browse-back").addEventListener("click", () => {
+  historyBrowsing = null;
+  $("history-browse").hidden = true;
+  $("history-list").hidden = false;
+});
+$("history-now").addEventListener("click", async () => {
+  try {
+    await api("/api/history/snapshot", { method: "POST", json: { path: historyPath } });
+    toast("Taking a snapshot (if anything changed since the last one)");
+    setTimeout(() => openHistory(historyPath).catch(() => {}), 1500);
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+$("history-settings").addEventListener("click", () => openKeepHistory(historyPath).catch((err) => toast(err.message, true)));

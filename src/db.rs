@@ -975,6 +975,7 @@ fn migrate(conn: &Connection) -> Result<(), String> {
     crate::folder_notes::ensure(conn)?;
     crate::folder_ask::ensure(conn)?;
     crate::doc_meaning::ensure(conn)?;
+    crate::folder_history::ensure(conn)?;
     // An index database deleted to be rebuilt: the name index is not complete any more.
     conn.execute(
         "DELETE FROM settings WHERE key = ?1 AND NOT EXISTS (SELECT 1 FROM file_index)",
@@ -1958,7 +1959,7 @@ pub fn rewrite_path_meta(conn: &Connection, from: &str, to: &str) -> Result<(), 
         );
     }
     // Albums keep the photos they hold, wherever they move (into the Trash and back too).
-    for (table, column) in [("album_items", "path"), ("albums", "cover_path"), ("media_index", "path"), ("timeline_hidden", "path"), ("low_quality", "path"), ("photo_dates", "path"), ("image_vectors", "path"), ("face_scans", "path"), ("faces", "path"), ("file_hashes", "path"), ("content_text", "path"), ("file_versions", "path"), ("workspace_folders", "folder"), ("workspace_items", "path"), ("folder_notes", "path")] {
+    for (table, column) in [("album_items", "path"), ("albums", "cover_path"), ("media_index", "path"), ("timeline_hidden", "path"), ("low_quality", "path"), ("photo_dates", "path"), ("image_vectors", "path"), ("face_scans", "path"), ("faces", "path"), ("file_hashes", "path"), ("content_text", "path"), ("file_versions", "path"), ("workspace_folders", "folder"), ("workspace_items", "path"), ("folder_notes", "path"), ("folder_history", "path")] {
         conn.execute(
             &format!(
                 "UPDATE OR REPLACE {table} SET {column} = CASE WHEN {column} = ?1 THEN ?2 ELSE ?2 || substr({column}, length(?1) + 1) END

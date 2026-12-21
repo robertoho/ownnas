@@ -186,8 +186,9 @@ try {
   assert.equal(notJson.status, 400);
   assert.equal((await mcp(key, 'tools/call', { name: 'run_shell', arguments: {} })).json.error.code, -32602);
   const tools = (await mcp(key, 'tools/list')).json.result.tools;
-  const READING = ['album_photos', 'ask_folders', 'download_link', 'find_duplicates', 'folder_descriptions', 'folder_usage', 'get_info', 'get_thumbnail', 'list_albums', 'list_folder', 'list_notes',
-    'list_people', 'list_versions', 'person_photos', 'photo_search', 'photos_taken', 'read_note', 'read_table', 'read_text', 'read_version', 'recent_files', 'search', 'similar_photos'];
+  const READING = ['album_photos', 'ask_folders', 'download_link', 'due_dates', 'find_duplicates', 'find_records', 'folder_descriptions', 'folder_history', 'folder_usage', 'get_info', 'get_thumbnail',
+    'list_albums', 'list_folder', 'list_kinds', 'list_notes', 'list_people', 'list_versions', 'person_photos', 'photo_search', 'photos_taken', 'read_note', 'read_table', 'read_text', 'read_version',
+    'recent_files', 'related', 'search', 'search_meaning', 'similar_photos', 'suggest_place'].sort();
   assert.deepEqual(tools.map((t) => t.name).sort(), READING, 'a read key sees no organising tools');
   assert.ok(tools.every((t) => t.annotations.readOnlyHint === true && t.inputSchema.type === 'object'));
   // Reading tools say what they answer, and their answers come as that data too.

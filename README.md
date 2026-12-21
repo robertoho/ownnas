@@ -383,6 +383,18 @@ When OwnNAS saves over a file (an editor saving it, or an upload or a sync repla
 
 **Changes** on a version shows what changed from it to the next version (or to the file now): the lines that went and came, with the changed words marked, in one column or side by side. Pick any two versions to compare them. It works for text files (notes, code, CSV…) and for the words of documents, spreadsheets, presentations, PDFs, ebooks, and emails, which are compared a paragraph to a line.
 
+## Folder history
+
+**Keep history…** in a folder's menu has OwnNAS keep the history of that folder as a whole: snapshots of everything in it, whatever changes it (a program saving its project files on the server's disk, the Mac, Windows or phone apps, agents, or this page). It suits a program's project folder, which only makes sense as a whole at one moment, rather than file by file as Earlier versions keeps them. It needs [restic](https://restic.net) 0.17 or newer on the server, as backups do.
+
+- **When:** after changes, once the folder has been quiet for a minute and a half (a program saving a project writes many files at once); or at most every hour, or once a day, after changes. OwnNAS hears of changes as its index of names does; it also looks every 6 hours for changes it may have missed, and makes no snapshot when nothing changed. A history folder shows a clock beside its name.
+- **How long:** every snapshot of the last two days, then one a day for a month, one a week for half a year, and one a month for 3 months, a year, 5 years, or ever.
+- **Leave out:** names or patterns, one per line (`build`, `node_modules`, `*.tmp`). What is left out is not in the snapshots, so putting a folder back does not bring it back either.
+- **History…** lists the snapshots, the newest first, with how many files were new, changed or gone since the one before. **What changed** lists them (each opens as it was then); **Browse** shows the folder as it was, to open or download any file; **Restore a copy** puts a file, a folder inside it, or the whole folder beside it as it was ("Project (as of 2026-12-21 14.30)"); **Restore here…** puts it back in its place: a snapshot of what is there now is taken first, and what is there goes to the Trash, so it can be undone. **Take a snapshot now** does not wait.
+- **Where:** all history folders share one store in OwnNAS's data folder (`history`, with its own password in `history-password`), so what is in several snapshots, or several folders, is kept once. History renamed or moved with its folder stays its history. The Backup in Settings leaves the store out: it is a history kept on this server, not a backup.
+- **Turned off,** a folder's snapshots are deleted and their room given back.
+- A folder inside a history folder is already in its history, so it cannot keep its own; nor can the top of the library (back it up instead). Agents see `history` in what list_folder says about a folder, and `folder_history` lists its snapshots and what changed in each.
+
 ## Sort into folders
 
 Right-click a folder, or the empty space inside one, and choose **Sort into folders…** to move its files into sub-folders by a pattern: by date (`{YYYY}/{MM}`, `{YYYY}-{MM}`, `{YYYY}/{MM}/{DD}`, or with the month's name, `{MMMM}`), by kind (Pictures, Videos, Music, Documents…), by extension, by first letter, or your own mix ("Photos {YYYY}"). The date is when a photo or video was taken (from the file's own data), or otherwise when the file last changed; it can also be when it was changed or created. You can include the files in the folders inside it. The dialog shows what will move before anything does, nothing is overwritten, hidden files stay, and **Undo** puts everything back and removes the folders it made.

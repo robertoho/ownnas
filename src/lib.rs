@@ -19,6 +19,7 @@ pub mod data_tables;
 pub mod db;
 pub mod db_watch;
 pub mod doc_meaning;
+pub mod folder_history;
 pub mod documents;
 pub mod ebook;
 pub mod file_index;

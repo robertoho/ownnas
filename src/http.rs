@@ -137,6 +137,8 @@ pub struct AppState {
     pub ask: std::sync::Arc<crate::folder_ask::AskIndex>,
     /// Documents read by Ask's model, so they are found by meaning (`doc_meaning.rs`).
     pub doc_meaning: std::sync::Arc<crate::doc_meaning::DocIndex>,
+    /// Folders that keep their history (`folder_history.rs`).
+    pub history: std::sync::Arc<crate::folder_history::FolderHistory>,
     /// Copies of files from before OwnNAS saved over them (`versions.rs`).
     pub versions: PathBuf,
     /// Files uploaded with `flush=later`, not yet made sure of on the disk.
@@ -203,6 +205,10 @@ impl AppState {
                 }
             }
         });
+        // Folders that keep their history hear of their changes the same way.
+        let history = self.history.clone();
+        self.file_index.on_found(move |rel| history.touch(rel));
+        self.history.start(self.db_path.clone(), self.root.clone(), self.data_dir());
         // And so does reading the words inside files, after each scan of the names.
         let media = self.media.clone();
         self.text_index.start(
@@ -241,6 +247,8 @@ impl AttemptGate {
 
 #[path = "http_ask.rs"]
 mod ask_routes;
+#[path = "http_history.rs"]
+mod history_routes;
 pub(crate) use ask_routes::{answer_question, documents_by_meaning};
 
 pub fn new_state(
@@ -300,6 +308,7 @@ pub fn new_state(
         text_index: std::sync::Arc::default(),
         ask: std::sync::Arc::default(),
         doc_meaning: std::sync::Arc::default(),
+        history: std::sync::Arc::default(),
         versions: crate::versions::store_dir(&data_dir),
         unflushed: std::sync::Mutex::default(),
         flushing: tokio::sync::Mutex::const_new(()),
@@ -533,6 +542,13 @@ pub fn router(state: std::sync::Arc<AppState>) -> Router {
         .route("/api/folder-note/suggest", get(ask_routes::suggest))
         .route("/api/ask", get(ask_routes::ask))
         .route("/api/search/meaning", get(ask_routes::search_meaning))
+        .route("/api/history", get(history_routes::history))
+        .route("/api/history/settings", post(history_routes::set_history))
+        .route("/api/history/snapshot", post(history_routes::snapshot_now))
+        .route("/api/history/changes", get(history_routes::history_changes))
+        .route("/api/history/list", get(history_routes::history_list))
+        .route("/api/history/file", get(history_routes::history_file))
+        .route("/api/history/restore", post(history_routes::history_restore))
         .route("/api/ask/settings", get(ask_routes::settings).post(ask_routes::set_settings))
         .route("/api/protect", post(set_protection))
         .route("/api/annotations", get(get_annotations).post(ack_annotations))
@@ -2319,8 +2335,14 @@ async fn list(
     let mut payload = serde_json::to_value(listing).map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "Could not list folder"))?;
     decorate_folder_appearance(&state, &mut payload["entries"])?;
     decorate_protection(&state, &mut payload["entries"])?;
+    history_routes::decorate(&state, &mut payload["entries"]);
     ask_routes::decorate_descriptions(&state, &mut payload["entries"])?;
     payload["note"] = ask_routes::note_for(&state, &access, payload["path"].as_str().unwrap_or_default())?;
+    // The history folder this folder is in (or is), for History… in its menu.
+    payload["historyOf"] = {
+        let conn = state.db.lock().unwrap_or_else(|err| err.into_inner());
+        json!(crate::folder_history::holding(&conn, payload["path"].as_str().unwrap_or_default()).map(|setting| setting.path))
+    };
     Ok(Json(payload))
 }
 
@@ -10342,6 +10364,8 @@ fn record(state: &AppState, user: &User, action: &str, detail: &str) {
 pub(crate) fn rewrite_meta(state: &AppState, from: &str, to: &str) {
     let conn = state.db.lock().unwrap_or_else(|err| err.into_inner());
     let _ = db::rewrite_path_meta(&conn, from, to);
+    // A history folder keeps its history wherever it goes.
+    state.history.reload(&conn);
     drop(conn);
     state.media.descriptions.invalidate();
     // An account's folders may have moved with it.
@@ -13429,6 +13453,73 @@ mod tests {
         // before the key is known.
         let request = Request::builder().method("POST").uri("/mcp").header("content-type", "application/json").body(Body::from(vec![b' '; 2 * 1024 * 1024])).unwrap();
         assert_eq!(app.clone().oneshot(request).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn folders_keep_their_history() {
+        if crate::nas_backup::find_restic().is_none() {
+            eprintln!("restic is not installed: skipped");
+            return;
+        }
+        let (root, data) = scratch();
+        let state = Arc::new(new_state(root.clone(), data, false, false, false, false, crate::update::UpdateConfig::default()).unwrap());
+        std::fs::create_dir_all(root.join("Work/Project/src")).unwrap();
+        std::fs::write(root.join("Work/Project/notes.txt"), "v1").unwrap();
+        {
+            let conn = state.db.lock().unwrap();
+            db::create_user(&conn, "ada", "longenough").unwrap();
+        }
+        let app = router(state.clone());
+        let login = Request::builder().method("POST").uri("/api/login").header("content-type", "application/json").header("x-ownnas", "1")
+            .body(Body::from(json!({ "username": "ada", "password": "longenough" }).to_string())).unwrap();
+        let cookie = app.clone().oneshot(login).await.unwrap().headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string();
+        let get = |uri: String| Request::builder().uri(uri).header("cookie", cookie.clone()).header("x-ownnas", "1").body(Body::empty()).unwrap();
+        let post = |uri: &str, body: serde_json::Value| Request::builder().method("POST").uri(uri).header("cookie", cookie.clone()).header("x-ownnas", "1").header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
+        let read = |response: Response| async move { serde_json::from_slice::<serde_json::Value>(&body_bytes(response).await).unwrap() };
+        // Off, then on.
+        let off = read(app.clone().oneshot(get("/api/history?path=Work/Project".into())).await.unwrap()).await;
+        assert_eq!(off["on"], false, "{off}");
+        let response = app.clone().oneshot(post("/api/history/settings", json!({ "path": "Work/Project", "on": true, "every": "changes", "months": 12, "excludes": ["*.tmp"] }))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let refused = app.clone().oneshot(post("/api/history/settings", json!({ "path": "Work", "on": true }))).await.unwrap();
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "a folder holding a history folder");
+        // Shown in listings, and inside it.
+        let listing = read(app.clone().oneshot(get("/api/list?path=Work".into())).await.unwrap()).await;
+        assert_eq!(listing["entries"][0]["history"], true, "{listing}");
+        let inside = read(app.clone().oneshot(get("/api/list?path=Work/Project/src".into())).await.unwrap()).await;
+        assert_eq!(inside["historyOf"], "Work/Project");
+        // Two snapshots, as the worker takes them.
+        let setting = { let conn = state.db.lock().unwrap(); crate::folder_history::get(&conn, "Work/Project").unwrap() };
+        let store = crate::folder_history::Store::open(&state.data_dir()).unwrap();
+        store.snapshot(&root.join("Work/Project"), &setting, true).unwrap();
+        std::fs::write(root.join("Work/Project/notes.txt"), "v2").unwrap();
+        std::fs::write(root.join("Work/Project/src/main.c"), "int main;").unwrap();
+        store.snapshot(&root.join("Work/Project"), &setting, false).unwrap();
+        let history = read(app.clone().oneshot(get("/api/history?path=Work/Project".into())).await.unwrap()).await;
+        let snapshots = history["snapshots"].as_array().unwrap().clone();
+        assert_eq!(snapshots.len(), 2, "{history}");
+        let (newest, oldest) = (snapshots[0]["id"].as_str().unwrap().to_string(), snapshots[1]["id"].as_str().unwrap().to_string());
+        let changes = read(app.clone().oneshot(get(format!("/api/history/changes?path=Work/Project&id={newest}"))).await.unwrap()).await;
+        let paths: Vec<&str> = changes["changes"].as_array().unwrap().iter().map(|c| c["path"].as_str().unwrap()).collect();
+        assert_eq!(paths, ["notes.txt", "src/main.c"], "{changes}");
+        let file = app.clone().oneshot(get(format!("/api/history/file?path=Work/Project&id={oldest}&inside=notes.txt"))).await.unwrap();
+        assert_eq!(body_bytes(file).await, b"v1".as_slice());
+        // A copy of the old file beside it, then the whole folder back in place.
+        let copy = read(app.clone().oneshot(post("/api/history/restore", json!({ "path": "Work/Project", "id": oldest, "inside": "notes.txt" }))).await.unwrap()).await;
+        let copy_path = copy["path"].as_str().unwrap().to_string();
+        assert!(copy_path.starts_with("Work/Project/notes (as of "), "{copy}");
+        assert_eq!(std::fs::read_to_string(root.join(&copy_path)).unwrap(), "v1");
+        let back = app.clone().oneshot(post("/api/history/restore", json!({ "path": "Work/Project", "id": oldest, "replace": true }))).await.unwrap();
+        assert_eq!(back.status(), StatusCode::OK);
+        assert_eq!(std::fs::read_to_string(root.join("Work/Project/notes.txt")).unwrap(), "v1");
+        assert!(!root.join("Work/Project/src/main.c").exists(), "as it was");
+        let trash = std::fs::read_dir(root.join(crate::files::TRASH_DIR)).unwrap().count();
+        assert!(trash >= 1, "what was there is in the Trash");
+        assert!(state.db.lock().unwrap().query_row("SELECT 1 FROM folder_history WHERE path = 'Work/Project'", [], |_| Ok(())).is_ok(), "still keeps its history");
+        // Off: its snapshots go.
+        let response = app.clone().oneshot(post("/api/history/settings", json!({ "path": "Work/Project", "on": false }))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(store.snapshots(&setting.id).unwrap().is_empty());
     }
 
     #[tokio::test]

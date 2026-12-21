@@ -657,7 +657,8 @@ impl Context {
 
     /// The library's Trash and OwnNAS's caches and live database stay out of the backup.
     fn excludes(&self) -> Vec<String> {
-        let mut out: Vec<String> = ["thumbs", "text-cache", "terminal-uploads", "models", CACHE_DIR, SECRETS_FILE, &format!("{SECRETS_FILE}.tmp")]
+        // Folder history is a history on this server, not a backup: its snapshots stay out.
+        let mut out: Vec<String> = ["thumbs", "text-cache", "terminal-uploads", "models", CACHE_DIR, SECRETS_FILE, &format!("{SECRETS_FILE}.tmp"), crate::folder_history::STORE_DIR, crate::folder_history::CACHE_DIR, crate::folder_history::PASSWORD_FILE]
             .iter()
             .map(|name| self.data.join(name).display().to_string())
             .collect();
@@ -756,7 +757,7 @@ impl Drop for HoldIndexing {
 /// Runs restic below everything else: the processor and the disk go to people using OwnNAS
 /// first, and the backup gets what is left.
 #[cfg(unix)]
-fn lower_priority(cmd: &mut Command) {
+pub(crate) fn lower_priority(cmd: &mut Command) {
     use std::os::unix::process::CommandExt;
     #[cfg(target_os = "macos")]
     unsafe extern "C" {
@@ -778,14 +779,14 @@ fn lower_priority(cmd: &mut Command) {
 }
 
 #[cfg(windows)]
-fn lower_priority(cmd: &mut Command) {
+pub(crate) fn lower_priority(cmd: &mut Command) {
     use std::os::windows::process::CommandExt;
     const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
     cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
 }
 
 #[cfg(not(any(unix, windows)))]
-fn lower_priority(_: &mut Command) {}
+pub(crate) fn lower_priority(_: &mut Command) {}
 
 /// `restic forget` with the keep rules, and `--prune` last.
 fn keep_rules(c: &Config) -> Vec<String> {

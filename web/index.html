@@ -962,6 +962,55 @@
     </form>
   </dialog>
 
+  <dialog id="keep-history-dialog" class="keep-history-dialog" aria-labelledby="keep-history-title">
+    <form id="keep-history-form" method="dialog">
+      <h3 id="keep-history-title">Keep history</h3>
+      <p class="muted">OwnNAS takes snapshots of this folder as a whole, whatever changes it: a program writing its files on the server, the apps, agents, or this page. Look at any snapshot, see what changed, and put a file or the whole folder back as it was. Snapshots stay on this server, in OwnNAS's data folder; what does not change between them takes no extra room.</p>
+      <label>Take a snapshot
+        <select id="keep-history-every">
+          <option value="changes">After changes (once the folder has been quiet for a minute and a half)</option>
+          <option value="hourly">At most every hour, after changes</option>
+          <option value="daily">At most once a day, after changes</option>
+        </select>
+      </label>
+      <label>Keep snapshots for
+        <select id="keep-history-months">
+          <option value="3">3 months</option>
+          <option value="12">1 year</option>
+          <option value="60">5 years</option>
+          <option value="0">Ever</option>
+        </select>
+      </label>
+      <p class="muted keep-history-rules">Every snapshot of the last two days is kept, then one a day for a month, one a week for half a year, and one a month after that.</p>
+      <label><span>Leave out (one per line: a name such as <code>build</code> or <code>node_modules</code>, or a pattern such as <code>*.tmp</code>)</span>
+        <textarea id="keep-history-excludes" rows="3" spellcheck="false"></textarea>
+      </label>
+      <p id="keep-history-status" class="muted" role="status"></p>
+      <div class="dialog-actions">
+        <button id="keep-history-off" type="button" class="danger" hidden>Stop keeping history…</button>
+        <button value="cancel" type="submit" formnovalidate>Cancel</button>
+        <button id="keep-history-save" value="save" type="submit" class="primary">Keep history</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="history-dialog" class="history-dialog" aria-labelledby="history-title">
+    <h3 id="history-title">History</h3>
+    <p id="history-status" class="muted" role="status"></p>
+    <div class="history-bar">
+      <button id="history-now" type="button">Take a snapshot now</button>
+      <button id="history-settings" type="button">Settings…</button>
+    </div>
+    <ul id="history-list" class="history-list"></ul>
+    <div id="history-browse" class="history-browse" hidden>
+      <div class="history-browse-bar"><button id="history-browse-back" type="button">← Snapshots</button><span id="history-browse-where" class="history-browse-where"></span></div>
+      <ul id="history-items" class="history-items"></ul>
+    </div>
+    <form method="dialog">
+      <button value="cancel" type="submit">Close</button>
+    </form>
+  </dialog>
+
   <dialog id="compare-dialog" class="compare-dialog" aria-labelledby="compare-title">
     <h3 id="compare-title">What changed</h3>
     <div class="compare-bar">

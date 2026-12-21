@@ -13,6 +13,7 @@ mod data_tables;
 mod db;
 mod db_watch;
 mod doc_meaning;
+mod folder_history;
 mod documents;
 mod ebook;
 mod file_index;
