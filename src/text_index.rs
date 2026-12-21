@@ -171,10 +171,13 @@ impl TextIndex {
     /// Reads `rel` (and what is in it) again, as Reindex asks.
     pub fn reread(&self, db_path: &Path, rel: &str) {
         if let Ok(conn) = crate::db::connect(db_path) {
-            let _ = conn.execute(
-                "DELETE FROM content_text WHERE ?1 = '' OR path = ?1 OR (path >= ?1 || '/' AND path < ?1 || '0')",
-                params![rel],
-            );
+            // The folder's own rows, found from the path index. An `OR` with the whole library
+            // in it would read every row (every file's words) while holding the database.
+            let _ = if rel.is_empty() {
+                conn.execute("DELETE FROM content_text", [])
+            } else {
+                conn.execute("DELETE FROM content_text WHERE path = ?1 OR (path >= ?2 AND path < ?3)", params![rel, format!("{rel}/"), format!("{rel}0")])
+            };
         }
         self.changed(rel);
         self.wake.store(true, Ordering::SeqCst);
@@ -520,6 +523,24 @@ mod tests {
     fn add(conn: &Connection, path: &str, kind: &str, text: &str) {
         let file = Waiting { path: path.into(), kind: kind.into(), size: 1, mtime: 1 };
         store(conn, &[(file, text.to_string())]).unwrap();
+    }
+
+    #[test]
+    fn reading_a_folder_again_forgets_only_that_folder() {
+        let conn = conn();
+        let db_path = std::path::PathBuf::from(conn.path().unwrap());
+        for path in ["Work", "Work/a.txt", "Work/Deep/b.txt", "Work2/c.txt", "Workbook.txt"] {
+            add(&conn, path, "text", "some words");
+        }
+        let index = TextIndex::default();
+        index.reread(&db_path, "Work");
+        let left: Vec<String> = conn.prepare("SELECT path FROM content_text ORDER BY path").unwrap().query_map([], |row| row.get(0)).unwrap().map(Result::unwrap).collect();
+        assert_eq!(left, ["Work2/c.txt", "Workbook.txt"]);
+        let plan: String = conn.query_row("EXPLAIN QUERY PLAN DELETE FROM content_text WHERE path = ?1 OR (path >= ?2 AND path < ?3)", params!["Work", "Work/", "Work0"], |row| row.get(3)).unwrap();
+        assert!(!plan.starts_with("SCAN content_text"), "found from the path index: {plan}");
+        index.reread(&db_path, "");
+        let count: i64 = conn.query_row("SELECT count(*) FROM content_text", [], |row| row.get(0)).unwrap();
+        assert_eq!(count, 0);
     }
 
     #[test]

@@ -2,6 +2,12 @@
 
 What changed in each version of the OwnNAS server. The apps say what is new in their own stores.
 
+## Unreleased
+
+### Fixed
+
+- Reindexing a folder's text forgets only that folder's rows, found from the index. Before, it read every file's words in the whole text index while holding the database (8 seconds on a large library), and everything else that writes waited.
+
 ## 0.9.40
 
 ### New
