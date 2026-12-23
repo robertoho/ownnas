@@ -140,6 +140,7 @@ targets:
     sources:
       - path: OwnNASFilesTests
       - path: OwnNASFiles/ItemIds.swift
+      - path: OwnNASFiles/HiddenFiles.swift
       - path: OwnNASFiles/Database.swift
       - path: OwnNASFiles/Work.swift
     settings:

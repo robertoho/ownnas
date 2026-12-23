@@ -101,6 +101,10 @@ lines, for the 16 and 32 pixel sizes. To change the icon, render the PNGs in
   `items-<server>.sqlite`, in its container's Application Support. Versions up to 0.9.42 kept
   them in `ids-`, `keep-` and `folders-<server>.plist`, which are read once and left there.
   Deleting the database makes every file a new one to the system.
+- Hidden files (names that start with a dot, such as `.gitignore` and `.git`) are synced both
+  ways; Finder does not show them. `.DS_Store`, lock files, and OwnNAS's own temporary files stay
+  where they are (`HiddenFiles.swift`). A hidden file that differs from one the server already
+  has is never written over it. On iPhone and iPad hidden files are left out of Files.
 - Debug builds open About at launch when `OWNNAS_TEST_ABOUT` is set, and log what it shows
   (`log show --predicate 'subsystem == "app.ownnas.mac" AND category == "about"'`).
 - The sign-in token stays in your login Keychain. The extension gets it from the app with the

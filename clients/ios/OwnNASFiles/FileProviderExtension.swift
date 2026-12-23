@@ -107,11 +107,16 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         }
     }
 
+    /// What the server has in a folder, without what stays out of the system's sight. Everything
+    /// that asks what is in a folder asks here (see `HiddenFiles`).
+    func entries(of folder: String) throws -> [Entry] {
+        try call { try server().listWithHidden(path: folder, hidden: HiddenFiles.synced) }.entries.filter { !HiddenFiles.leftOut($0.name) }
+    }
+
     /// One file or folder, from its folder's listing.
     func lookUp(_ path: String) throws -> FileItem {
         let parent = (path as NSString).deletingLastPathComponent
-        let folder = try call { try server().list(path: parent) }
-        guard let entry = folder.entries.first(where: { $0.path == path }) else { throw NSFileProviderError(.noSuchItem) }
+        guard let entry = try entries(of: parent).first(where: { $0.path == path }) else { throw NSFileProviderError(.noSuchItem) }
         return try FileItem.items([entry], writable: writable(), ids: ids)[0]
     }
 
@@ -143,18 +148,20 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
             do {
                 guard let parent = try ids.path(itemTemplate.parentItemIdentifier) else { throw NSFileProviderError(.noSuchItem) }
                 let name = itemTemplate.filename
-                let path: String
+                // Stays on the Mac, and the system does not ask again.
+                if HiddenFiles.synced, HiddenFiles.leftOut(name) { throw NSFileProviderError(.excludedFromSync) }
+                let path = parent.isEmpty ? name : "\(parent)/\(name)"
+                let mayAlreadyExist = options.contains(.mayAlreadyExist)
                 if itemTemplate.contentType == .folder || itemTemplate.contentType?.conforms(to: .folder) == true {
+                    let known = try ids.known(path) != nil
                     do {
-                        path = try call { try server().createFolder(parent: parent, name: name) }
-                    } catch ClientError.Conflict where options.contains(.mayAlreadyExist) {
-                        path = parent.isEmpty ? name : "\(parent)/\(name)"
+                        _ = try call { try server().createFolder(parent: parent, name: name) }
+                    } catch ClientError.Conflict where HiddenFiles.folderTaken(path, known: known, mayAlreadyExist: mayAlreadyExist) == .same {
+                        // A file by that name is not this folder.
+                        guard try lookUp(path).isFolder else { throw ClientError.Conflict }
                     }
                 } else {
-                    // The system asks again under another name ("name 2") when this one is taken.
-                    let conflict: Conflict? = options.contains(.mayAlreadyExist) ? .overwrite : nil
-                    try upload(url, to: parent, name: name, modified: itemTemplate.contentModificationDate ?? nil, conflict: conflict, tracker: tracker, progress: progress)
-                    path = parent.isEmpty ? name : "\(parent)/\(name)"
+                    try create(url, at: path, in: parent, name: name, modified: itemTemplate.contentModificationDate ?? nil, mayAlreadyExist: mayAlreadyExist, tracker: tracker, progress: progress)
                 }
                 completionHandler(try lookUp(path), [], false, nil)
             } catch {
@@ -223,12 +230,31 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         return progress
     }
 
+    /// Sends a new file, unless the server has that very file already.
+    private func create(_ url: URL?, at path: String, in parent: String, name: String, modified: Date?, mayAlreadyExist: Bool, tracker: Cancel, progress: Progress) throws {
+        do {
+            try upload(url, to: parent, name: name, modified: modified, conflict: nil, tracker: tracker, progress: progress)
+        } catch let error as NSFileProviderError where error.code == .filenameCollision {
+            let there = try lookUp(path)
+            guard let url, !there.isFolder else { throw error }
+            let size = (try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.uint64Value ?? 0
+            switch HiddenFiles.fileTaken(path, size: size, modified: modified.map(Self.milliseconds), there: (there.size, there.modified), mayAlreadyExist: mayAlreadyExist) {
+            case .same: return
+            case .replace: try upload(url, to: parent, name: name, modified: modified, conflict: .overwrite, tracker: tracker, progress: progress)
+            // The system asks again under another name ("name 2").
+            case .collision: throw error
+            }
+        }
+    }
+
+    private static func milliseconds(_ date: Date) -> Int64 { Int64((date.timeIntervalSince1970 * 1000).rounded()) }
+
     /// Saves a file's new contents if the server still has `base` there.
     private func save(_ url: URL, at path: String, modified: Date?, base: (size: UInt64, modified: Int64)?, tracker: Cancel, progress: Progress) throws {
         let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.uint64Value ?? 0
         let fd = open(url.path, O_RDONLY)
         guard fd >= 0 else { throw NSFileProviderError(.noSuchItem) }
-        let mtime = Int64(((modified ?? Date()).timeIntervalSince1970 * 1000).rounded())
+        let mtime = Self.milliseconds(modified ?? Date())
         let watch = Watch(tracker) { done in progress.completedUnitCount = Int64(min(100, done * 100 / max(size, 1))) }
         _ = try call { try server().uploadIfUnchanged(path: path, fd: fd, size: size, mtimeMs: mtime, baseSize: base?.size, baseMtimeMs: base?.modified, transfer: watch) }
     }
@@ -253,7 +279,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.uint64Value ?? 0
         let fd = open(url.path, O_RDONLY)
         guard fd >= 0 else { throw NSFileProviderError(.noSuchItem) }
-        let mtime = modified.map { Int64(($0.timeIntervalSince1970 * 1000).rounded()) }
+        let mtime = modified.map(Self.milliseconds)
         let watch = Watch(tracker) { done in progress.completedUnitCount = Int64(min(100, done * 100 / max(size, 1))) }
         let result = try call { try server().uploadFd(dir: parent, name: name, fd: fd, size: size, mtimeMs: mtime, conflict: conflict, transfer: watch) }
         if case .exists = result { throw NSFileProviderError(.filenameCollision) }
@@ -449,7 +475,7 @@ final class FolderEnumerator: NSObject, NSFileProviderEnumerator {
                 // In pages: the system takes at most 20,000 items at a time, and a folder of
                 // photos can hold more. A page is how many of its items were told before it.
                 let start = String(data: page.rawValue, encoding: .utf8).flatMap { Int($0) } ?? 0
-                let entries = try provider.call { try provider.server().list(path: path) }.entries.sorted { $0.name < $1.name }
+                let entries = try provider.entries(of: path).sorted { $0.name < $1.name }
                 let writable = provider.writable()
                 if start == 0 { try provider.ids.listed(path, names: entries.map(\.name)) }
                 let end = min(entries.count, start + ChangeFeed.batch)
@@ -639,6 +665,8 @@ enum ChangeFeed {
             for change in changes {
                 let parent = Records.split(change.path).folder
                 if let folder, parent != folder { continue }
+                // As the folder's listing has it, or this would come and go.
+                if !change.deleted, !HiddenFiles.shown(change.path) { continue }
                 // Only what is in a folder the system has: the rest it lists when opened.
                 if folder == nil, !change.deleted, try !records.visited(parent) {
                     skipped += 1
@@ -724,7 +752,7 @@ enum ChangeFeed {
             DispatchQueue.concurrentPerform(iterations: group.count) { index in
                 // Inside a folder found gone a moment ago: not asked for.
                 guard (try? provider.ids.visited(group[index])) != false else { return }
-                let answer = Result { try provider.call { try provider.server().list(path: group[index]) }.entries.sorted { $0.name < $1.name } }
+                let answer = Result { try provider.entries(of: group[index]).sorted { $0.name < $1.name } }
                 answersLock.lock()
                 answers[index] = answer
                 answersLock.unlock()

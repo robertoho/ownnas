@@ -14,12 +14,15 @@
 		5070C8488EC0955B5B70CBCD /* ownnas_ffi.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04AA69F933C6090E0AE462DC /* ownnas_ffi.swift */; };
 		5326BE77B2E0517444C8505B /* FileProviderExtension.swift in Sources */ = {isa = PBXBuildFile; fileRef = 84F4DCE50B99BA2D5ADC98A9 /* FileProviderExtension.swift */; };
 		6ADBE415A70E3399201E3280 /* AboutView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 72E8F59B27E1A7F9345EE2CA /* AboutView.swift */; };
+		71338D9A6B467ABBC2A923FD /* HiddenFiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51F95612C7CB926B749ECDBD /* HiddenFiles.swift */; };
 		7243403572B973F38A25E60E /* Work.swift in Sources */ = {isa = PBXBuildFile; fileRef = FDD7A9B84A591C5D7BAED956 /* Work.swift */; };
 		7E994E8F5C3A7A59BE0E11BB /* SignInView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8610BB03CF3B539129516725 /* SignInView.swift */; };
+		7FF7086114AC55D1FACD2978 /* HiddenFilesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B99DDB4A3BA9CA63F9C6A7AD /* HiddenFilesTests.swift */; };
 		8C4ECEAA4610156A7567F1DE /* MacHub.swift in Sources */ = {isa = PBXBuildFile; fileRef = ECF48F2E3B8E28C62EFC6034 /* MacHub.swift */; };
 		90CE6B143A81BC022C302486 /* ServerStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F571EC2CEC1266E622DBDA6B /* ServerStore.swift */; };
 		97CB8FAE87ADAD790EFE9104 /* OwnNASCore.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 928AE3C0126BC1ABA1DEC5F2 /* OwnNASCore.xcframework */; };
 		98053B969B48DECB6A4BC650 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = E133809D16D6B176C6A59473 /* Assets.xcassets */; };
+		A04A19A870F8311A72F5E12F /* HiddenFiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51F95612C7CB926B749ECDBD /* HiddenFiles.swift */; };
 		A70AEA8B47BA5631053744E4 /* OwnNASApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = BAEAF5CDE1B66B842C0689A0 /* OwnNASApp.swift */; };
 		B388B4C872C6C308DA22661A /* ItemIds.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4A6FA63E8D7911CEE6FE1140 /* ItemIds.swift */; };
 		B4895CE7A15BC110C6FBB3F9 /* Database.swift in Sources */ = {isa = PBXBuildFile; fileRef = B3BB8F58A2B087987AF78C42 /* Database.swift */; };
@@ -60,6 +63,7 @@
 		0F80043E30B73B1A00B12A8D /* OwnNAS.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = OwnNAS.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		325060305FF2FCA1E785F8DA /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		4A6FA63E8D7911CEE6FE1140 /* ItemIds.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ItemIds.swift; sourceTree = "<group>"; };
+		51F95612C7CB926B749ECDBD /* HiddenFiles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HiddenFiles.swift; sourceTree = "<group>"; };
 		626480C915BFB1B1A647289B /* OwnNASFilesTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = OwnNASFilesTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		71CFD84F82198DA7B1E6AD07 /* KeepActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeepActions.swift; sourceTree = "<group>"; };
 		72E8F59B27E1A7F9345EE2CA /* AboutView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AboutView.swift; sourceTree = "<group>"; };
@@ -69,6 +73,7 @@
 		9EA5ABB8AFB7D4476F1463AF /* LocalLink.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalLink.swift; sourceTree = "<group>"; };
 		A5D3FC015AC176269147CBD0 /* ItemIdsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ItemIdsTests.swift; sourceTree = "<group>"; };
 		B3BB8F58A2B087987AF78C42 /* Database.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Database.swift; sourceTree = "<group>"; };
+		B99DDB4A3BA9CA63F9C6A7AD /* HiddenFilesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HiddenFilesTests.swift; sourceTree = "<group>"; };
 		BAEAF5CDE1B66B842C0689A0 /* OwnNASApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OwnNASApp.swift; sourceTree = "<group>"; };
 		E133809D16D6B176C6A59473 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		EB0BD4B1B50C206BAA75C117 /* OwnNASFiles.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = OwnNASFiles.appex; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -103,6 +108,7 @@
 			children = (
 				B3BB8F58A2B087987AF78C42 /* Database.swift */,
 				84F4DCE50B99BA2D5ADC98A9 /* FileProviderExtension.swift */,
+				51F95612C7CB926B749ECDBD /* HiddenFiles.swift */,
 				4A6FA63E8D7911CEE6FE1140 /* ItemIds.swift */,
 				71CFD84F82198DA7B1E6AD07 /* KeepActions.swift */,
 				FDD7A9B84A591C5D7BAED956 /* Work.swift */,
@@ -189,6 +195,7 @@
 		F25528D70383044559469527 /* OwnNASFilesTests */ = {
 			isa = PBXGroup;
 			children = (
+				B99DDB4A3BA9CA63F9C6A7AD /* HiddenFilesTests.swift */,
 				A5D3FC015AC176269147CBD0 /* ItemIdsTests.swift */,
 			);
 			path = OwnNASFilesTests;
@@ -406,6 +413,7 @@
 			files = (
 				B51D3457182318D345FCFF6F /* Database.swift in Sources */,
 				5326BE77B2E0517444C8505B /* FileProviderExtension.swift in Sources */,
+				A04A19A870F8311A72F5E12F /* HiddenFiles.swift in Sources */,
 				B388B4C872C6C308DA22661A /* ItemIds.swift in Sources */,
 				D916547837499449BDD6549F /* KeepActions.swift in Sources */,
 				90CE6B143A81BC022C302486 /* ServerStore.swift in Sources */,
@@ -419,6 +427,8 @@
 			buildActionMask = 2147483647;
 			files = (
 				B4895CE7A15BC110C6FBB3F9 /* Database.swift in Sources */,
+				71338D9A6B467ABBC2A923FD /* HiddenFiles.swift in Sources */,
+				7FF7086114AC55D1FACD2978 /* HiddenFilesTests.swift in Sources */,
 				BB2C824C3A721AEB56366110 /* ItemIds.swift in Sources */,
 				4D56E9412A0A1ACEBA93D90C /* ItemIdsTests.swift in Sources */,
 				E97803705C9CCC3DA4E2322C /* Work.swift in Sources */,
