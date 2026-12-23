@@ -954,6 +954,10 @@ struct PathQuery {
     slow: Option<String>,
     /// For a folder's size: count every file on disk now (and refresh the index from it).
     full: Option<String>,
+    /// For a listing: everything in the folder, not only its first `files::MAX_LIST` items.
+    all: Option<String>,
+    /// For a listing: only the item by this name.
+    name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2274,7 +2278,8 @@ async fn list(
     let rel = rel_of(&query.path);
     let hidden = flag(&query.hidden);
     let ffmpeg = state.ffmpeg;
-    let mut listing = tokio::task::spawn_blocking(move || files::list_dir(&root, &rel, hidden, ffmpeg))
+    let (all, name) = (flag(&query.all), query.name);
+    let mut listing = tokio::task::spawn_blocking(move || files::list_dir_with(&root, &rel, hidden, ffmpeg, files::Which { all, name: name.as_deref() }))
         .await
         .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "Could not list the folder"))?
         .map_err(ApiError::from)?;
@@ -12810,6 +12815,13 @@ mod tests {
         let response = app.clone().oneshot(send("GET", "/api/list?path=Photos", None)).await.unwrap();
         let listing: serde_json::Value = serde_json::from_slice(&body_bytes(response).await).unwrap();
         assert_eq!(listing["entries"][0]["protected"], "inside");
+        // One item of the folder, and all of it.
+        for (query, found) in [("all=1&name=a.txt", 1), ("name=b.txt", 0), ("all=1", 1)] {
+            let response = app.clone().oneshot(send("GET", &format!("/api/list?path=Photos&{query}"), None)).await.unwrap();
+            let listing: serde_json::Value = serde_json::from_slice(&body_bytes(response).await).unwrap();
+            assert_eq!(listing["entries"].as_array().unwrap().len(), found, "{query}");
+            assert_eq!(listing["truncated"], false);
+        }
         // Allowed again, it can be deleted.
         let response = app.clone().oneshot(send("POST", "/api/protect", Some(json!({"paths": ["Docs/tax 2026.txt"], "protect": false})))).await.unwrap();
         assert_eq!(status(response), StatusCode::OK);

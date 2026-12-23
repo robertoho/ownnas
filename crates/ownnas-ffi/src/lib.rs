@@ -219,6 +219,34 @@ pub struct Folder {
     pub truncated: bool,
 }
 
+impl From<ownnas_core::browse::Folder> for Folder {
+    fn from(folder: ownnas_core::browse::Folder) -> Self {
+        Folder {
+            // The server reports "" as the parent of a top-level folder and none for the top.
+            parent: folder.parent,
+            path: folder.path,
+            root_name: folder.root_name,
+            truncated: folder.truncated,
+            entries: folder
+                .entries
+                .into_iter()
+                .map(|entry| Entry {
+                    name: entry.name,
+                    path: entry.path,
+                    dir: entry.dir,
+                    size: entry.size,
+                    // To the millisecond when the server says, so it matches the change feed and
+                    // the version an upload checks.
+                    modified: if entry.mtime_ms > 0 { entry.mtime_ms } else { entry.modified.saturating_mul(1000) },
+                    kind: entry.kind,
+                    thumb: entry.thumb,
+                    protected: entry.protected,
+                })
+                .collect(),
+        }
+    }
+}
+
 /// A path that changed on the server, and what is there now.
 #[derive(uniffi::Record, serde::Deserialize)]
 pub struct Change {
@@ -414,30 +442,19 @@ impl Server {
 
     /// Lists a folder, with hidden files (names starting with a dot) when `hidden`.
     pub fn list_with_hidden(&self, path: String, hidden: bool) -> Result<Folder, ClientError> {
-        let folder = self.api.list_with(&path, hidden)?;
-        Ok(Folder {
-            // The server reports "" as the parent of a top-level folder and none for the top.
-            parent: folder.parent,
-            path: folder.path,
-            root_name: folder.root_name,
-            truncated: folder.truncated,
-            entries: folder
-                .entries
-                .into_iter()
-                .map(|entry| Entry {
-                    name: entry.name,
-                    path: entry.path,
-                    dir: entry.dir,
-                    size: entry.size,
-                    // To the millisecond when the server says, so it matches the change feed and
-                    // the version an upload checks.
-                    modified: if entry.mtime_ms > 0 { entry.mtime_ms } else { entry.modified.saturating_mul(1000) },
-                    kind: entry.kind,
-                    thumb: entry.thumb,
-                    protected: entry.protected,
-                })
-                .collect(),
-        })
+        Ok(self.api.list_with(&path, hidden)?.into())
+    }
+
+    /// Lists a folder whole, however much is in it. `truncated` when an older server stopped at
+    /// its limit: something missing here may well be there.
+    pub fn list_all(&self, path: String, hidden: bool) -> Result<Folder, ClientError> {
+        Ok(self.api.list_all(&path, hidden)?.into())
+    }
+
+    /// Looks for one file or folder: the listing of `folder`, with `name` in it if it is there
+    /// (and maybe others). Not in it means not there, unless `truncated`: the server could not tell.
+    pub fn list_one(&self, folder: String, name: String, hidden: bool) -> Result<Folder, ClientError> {
+        Ok(self.api.list_one(&folder, &name, hidden)?.into())
     }
 
     /// What changed on the server since `cursor` ("" starts from now), waiting up to

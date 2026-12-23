@@ -167,7 +167,8 @@ Without `TEST_RUNNER_OWNNAS_SERVER`, the test is skipped.
 ## Tests of the Files extension
 
 `OwnNASFilesTests` covers what the extension keeps on the device (`ItemIds`: identifiers, what
-stays downloaded, the folders listed) and its queues. It needs no server and no Rust library.
+stays downloaded, the folders listed), what a listing cut short by an older server may be
+taken to mean (`FolderContents`), and its queues. It needs no server and no Rust library.
 The Mac project has the same tests:
 
 ```bash

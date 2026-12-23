@@ -150,6 +150,7 @@ targets:
       - path: ../ios/OwnNASFilesTests
       - path: ../ios/OwnNASFiles/ItemIds.swift
       - path: ../ios/OwnNASFiles/HiddenFiles.swift
+      - path: ../ios/OwnNASFiles/FolderContents.swift
       - path: ../ios/OwnNASFiles/Database.swift
       - path: ../ios/OwnNASFiles/Work.swift
     settings:

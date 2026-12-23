@@ -6,6 +6,7 @@ What changed in each version of the OwnNAS server. The apps say what is new in t
 
 ### Fixed
 
+- Mac, iPhone and iPad apps: folders with more than 5,000 items show all of them in Finder and Files. Before, the rest were missing, their copies on the device could be removed as if deleted on the server, and a new file saved there reached the server but was sent again for ever. Update the server too: with an older one, the app still shows only the first 5,000, but takes nothing for deleted, and new files sync.
 - Mac app: hidden files and folders saved in Finder (`.gitignore`, `.git`) reach the server. Before, a hidden folder was made there empty and what was in it stayed on the Mac, waiting for ever. Those already stuck are sent now. A different hidden file on the server is never written over, and `.DS_Store` stays on the Mac. (The server itself is unchanged.)
 
 ## 0.9.43

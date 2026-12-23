@@ -84,10 +84,17 @@ final class ItemIds: @unchecked Sendable {
 
     /// After listing a folder: remembers that the system has its contents, makes identifiers for
     /// what is new in it, and forgets what is no longer in it (changed outside Files). Returns
-    /// the identifiers of what it forgot.
+    /// the identifiers of what it forgot: nothing, unless the listing was `complete` (see
+    /// `FolderContents`).
     @discardableResult
-    func listed(_ folder: String, names: [String]) throws -> [NSFileProviderItemIdentifier] {
-        try write { try $0.listed(folder, names: names) }
+    func listed(_ folder: String, names: [String], complete: Bool) throws -> [NSFileProviderItemIdentifier] {
+        try write { try $0.listed(folder, names: names, complete: complete) }
+    }
+
+    /// Whether something is known in a folder besides `names`.
+    func knowsMore(in folder: String, than names: [String]) throws -> Bool {
+        let names = Set(names.map(Records.key))
+        return try read { try $0.keys(in: folder) }.contains { !names.contains($0) }
     }
 
     /// Whether the system has this folder's contents (it was listed).
@@ -286,7 +293,7 @@ struct Records {
         _ = try add(name, key: Self.key(name), in: makeFolder(parent), id: id)
     }
 
-    func listed(_ path: String, names: [String]) throws -> [NSFileProviderItemIdentifier] {
+    func listed(_ path: String, names: [String], complete: Bool) throws -> [NSFileProviderItemIdentifier] {
         try visit(path)
         let number = try makeFolder(path)
         // The folder's own identifier is part of each item in it: made here too, not after.
@@ -298,11 +305,18 @@ struct Records {
         for name in names { missing[Self.key(name)] = name }
         var gone: [(id: String, name: String)] = []
         try database.run("SELECT id, key, name FROM items WHERE folder = ?", .int(number)) { row in
-            if missing.removeValue(forKey: row.text(1)) == nil { gone.append((row.text(0), row.text(2))) }
+            if missing.removeValue(forKey: row.text(1)) == nil, complete { gone.append((row.text(0), row.text(2))) }
         }
         for (_, name) in gone { try remove(Self.join(path, name)) }
         for (key, name) in missing { _ = try add(name, key: key, in: number) }
         return gone.map { NSFileProviderItemIdentifier($0.id) }
+    }
+
+    func keys(in path: String) throws -> [String] {
+        guard let number = try folder(path) else { return [] }
+        var keys: [String] = []
+        try database.run("SELECT key FROM items WHERE folder = ?", .int(number)) { keys.append($0.text(0)) }
+        return keys
     }
 
     func remove(_ path: String) throws {
