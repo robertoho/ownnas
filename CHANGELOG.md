@@ -2,6 +2,12 @@
 
 What changed in each version of the OwnNAS server. The apps say what is new in their own stores.
 
+## 0.9.43
+
+### Fixed
+
+- Mac, iPhone and iPad apps: files that are only online open in Finder and Files while large folders are being listed. Listing many new files could hold up every download for minutes. Listing a folder now saves once, however many files are new in it, and downloads no longer wait for listings. What was chosen to stay downloaded is kept. (The server itself is unchanged.)
+
 ## 0.9.42
 
 ### New
