@@ -97,6 +97,10 @@ lines, for the 16 and 32 pixel sizes. To change the icon, render the PNGs in
 
 ## Notes
 
+- The extension keeps the identifiers the system knows files by in
+  `items-<server>.sqlite`, in its container's Application Support. Versions up to 0.9.42 kept
+  them in `ids-`, `keep-` and `folders-<server>.plist`, which are read once and left there.
+  Deleting the database makes every file a new one to the system.
 - Debug builds open About at launch when `OWNNAS_TEST_ABOUT` is set, and log what it shows
   (`log show --predicate 'subsystem == "app.ownnas.mac" AND category == "about"'`).
 - The sign-in token stays in your login Keychain. The extension gets it from the app with the

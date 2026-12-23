@@ -19,8 +19,8 @@ extension FileProviderExtension: NSFileProviderCustomAction {
                     // A folder Finder has listed, and the folder each item is in.
                     var folders: Set<String> = []
                     for item in itemIdentifiers {
-                        guard let path = ids.path(item) else { continue }
-                        if ids.visited(path) { folders.insert(path) }
+                        guard let path = try ids.path(item) else { continue }
+                        if try ids.visited(path) { folders.insert(path) }
                         if !path.isEmpty { folders.insert((path as NSString).deletingLastPathComponent) }
                     }
                     addRefreshes(Array(folders))
@@ -36,8 +36,8 @@ extension FileProviderExtension: NSFileProviderCustomAction {
                 default: throw CocoaError(.featureUnsupported)
                 }
                 for item in itemIdentifiers {
-                    guard let path = ids.path(item) else { throw NSFileProviderError(.noSuchItem) }
-                    addPolicyChanges(ids.choose(path, keep: keep))
+                    guard let path = try ids.path(item) else { throw NSFileProviderError(.noSuchItem) }
+                    addPolicyChanges(try ids.choose(path, keep: keep))
                 }
                 try await manager.signalEnumerator(for: .workingSet)
                 if !keep {

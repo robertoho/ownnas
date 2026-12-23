@@ -9,6 +9,7 @@ import UniformTypeIdentifiers
 final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, NSFileProviderThumbnailing {
     let domain: NSFileProviderDomain
     let ids: ItemIds
+    let work = Work()
     private let store = ServerStore()
     private let lock = NSLock()
     private var connection: Server?
@@ -100,8 +101,8 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
 
     func item(for identifier: NSFileProviderItemIdentifier, request: NSFileProviderRequest, completionHandler: @escaping (NSFileProviderItem?, Error?) -> Void) -> Progress {
         run(completionHandler) { [self] in
-            if identifier == .rootContainer { return FileItem.root(name: rootName, writable: writable(), ids: ids) }
-            guard let path = ids.path(identifier) else { throw NSFileProviderError(.noSuchItem) }
+            if identifier == .rootContainer { return try FileItem.root(name: rootName, writable: writable(), ids: ids) }
+            guard let path = try ids.path(identifier) else { throw NSFileProviderError(.noSuchItem) }
             return try lookUp(path)
         }
     }
@@ -111,15 +112,17 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         let parent = (path as NSString).deletingLastPathComponent
         let folder = try call { try server().list(path: parent) }
         guard let entry = folder.entries.first(where: { $0.path == path }) else { throw NSFileProviderError(.noSuchItem) }
-        return FileItem(entry, writable: writable(), ids: ids)
+        return try FileItem.items([entry], writable: writable(), ids: ids)[0]
     }
 
     func fetchContents(for itemIdentifier: NSFileProviderItemIdentifier, version requestedVersion: NSFileProviderItemVersion?, request: NSFileProviderRequest, completionHandler: @escaping (URL?, NSFileProviderItem?, Error?) -> Void) -> Progress {
         let progress = Progress(totalUnitCount: 100)
         let tracker = Cancel(progress)
-        Task.detached { [self] in
+        work.downloads.addOperation { [self] in
             do {
-                guard let path = ids.path(itemIdentifier) else { throw NSFileProviderError(.noSuchItem) }
+                // Cancelled while it waited for its turn.
+                if progress.isCancelled { throw CocoaError(.userCancelled) }
+                guard let path = try ids.path(itemIdentifier) else { throw NSFileProviderError(.noSuchItem) }
                 let item = try lookUp(path)
                 let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
                 let size = max(item.size, 1)
@@ -136,9 +139,9 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
     func createItem(basedOn itemTemplate: NSFileProviderItem, fields: NSFileProviderItemFields, contents url: URL?, options: NSFileProviderCreateItemOptions = [], request: NSFileProviderRequest, completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Progress {
         let progress = Progress(totalUnitCount: 100)
         let tracker = Cancel(progress)
-        Task.detached { [self] in
+        work.uploads.addOperation { [self] in
             do {
-                guard let parent = ids.path(itemTemplate.parentItemIdentifier) else { throw NSFileProviderError(.noSuchItem) }
+                guard let parent = try ids.path(itemTemplate.parentItemIdentifier) else { throw NSFileProviderError(.noSuchItem) }
                 let name = itemTemplate.filename
                 let path: String
                 if itemTemplate.contentType == .folder || itemTemplate.contentType?.conforms(to: .folder) == true {
@@ -164,21 +167,21 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
     func modifyItem(_ item: NSFileProviderItem, baseVersion version: NSFileProviderItemVersion, changedFields: NSFileProviderItemFields, contents newContents: URL?, options: NSFileProviderModifyItemOptions = [], request: NSFileProviderRequest, completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Progress {
         let progress = Progress(totalUnitCount: 100)
         let tracker = Cancel(progress)
-        Task.detached { [self] in
+        work.uploads.addOperation { [self] in
             do {
-                guard var path = ids.path(item.itemIdentifier) else { throw NSFileProviderError(.noSuchItem) }
-                if changedFields.contains(.parentItemIdentifier), let destination = ids.path(item.parentItemIdentifier) {
+                guard var path = try ids.path(item.itemIdentifier) else { throw NSFileProviderError(.noSuchItem) }
+                if changedFields.contains(.parentItemIdentifier), let destination = try ids.path(item.parentItemIdentifier) {
                     let current = (path as NSString).deletingLastPathComponent
                     if destination != current {
                         let moved = path
                         path = try call { try server().moveTo(path: moved, dest: destination) }
-                        ids.moved(from: moved, to: path)
+                        try ids.moved(from: moved, to: path)
                     }
                 }
                 if changedFields.contains(.filename), (path as NSString).lastPathComponent != item.filename {
                     let renamed = path
                     path = try call { try server().rename(path: renamed, name: item.filename) }
-                    ids.moved(from: renamed, to: path)
+                    try ids.moved(from: renamed, to: path)
                 }
                 var serverWon = false
                 if changedFields.contains(.contents), let newContents {
@@ -205,12 +208,12 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
 
     func deleteItem(identifier: NSFileProviderItemIdentifier, baseVersion version: NSFileProviderItemVersion, options: NSFileProviderDeleteItemOptions = [], request: NSFileProviderRequest, completionHandler: @escaping (Error?) -> Void) -> Progress {
         let progress = Progress(totalUnitCount: 1)
-        Task.detached { [self] in
+        work.uploads.addOperation { [self] in
             do {
-                guard let path = ids.path(identifier), !path.isEmpty else { throw NSFileProviderError(.noSuchItem) }
+                guard let path = try ids.path(identifier), !path.isEmpty else { throw NSFileProviderError(.noSuchItem) }
                 // To the server's Trash, where it can be restored from the web app.
                 try call { try server().trash(path: path) }
-                ids.removed(path)
+                try ids.removed(path)
                 progress.completedUnitCount = 1
                 completionHandler(nil)
             } catch {
@@ -260,7 +263,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
 
     func enumerator(for containerItemIdentifier: NSFileProviderItemIdentifier, request: NSFileProviderRequest) throws -> NSFileProviderEnumerator {
         if containerItemIdentifier == .workingSet { return WorkingSet(provider: self) }
-        guard let path = ids.path(containerItemIdentifier) else { throw NSFileProviderError(.noSuchItem) }
+        guard let path = try ids.path(containerItemIdentifier) else { throw NSFileProviderError(.noSuchItem) }
         return FolderEnumerator(path: path, provider: self)
     }
 
@@ -268,10 +271,10 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
 
     func fetchThumbnails(for itemIdentifiers: [NSFileProviderItemIdentifier], requestedSize size: CGSize, perThumbnailCompletionHandler: @escaping (NSFileProviderItemIdentifier, Data?, Error?) -> Void, completionHandler: @escaping (Error?) -> Void) -> Progress {
         let progress = Progress(totalUnitCount: Int64(itemIdentifiers.count))
-        Task.detached { [self] in
+        work.thumbnails.addOperation { [self] in
             for identifier in itemIdentifiers {
                 if progress.isCancelled { break }
-                let data = ids.path(identifier).flatMap { path in try? call { try server().thumbnail(path: path) } }
+                let data = (try? ids.path(identifier)).flatMap { path in try? call { try server().thumbnail(path: path) } }
                 perThumbnailCompletionHandler(identifier, data, nil)
                 progress.completedUnitCount += 1
             }
@@ -294,11 +297,12 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         }
     }
 
-    private func run<T>(_ completion: @escaping (T?, Error?) -> Void, _ work: @escaping () throws -> T) -> Progress {
+    private func run<T>(_ completion: @escaping (T?, Error?) -> Void, _ answer: @escaping () throws -> T) -> Progress {
         let progress = Progress(totalUnitCount: 1)
-        Task.detached {
+        work.items.addOperation {
             do {
-                let value = try work()
+                if progress.isCancelled { throw CocoaError(.userCancelled) }
+                let value = try answer()
                 progress.completedUnitCount = 1
                 completion(value, nil)
             } catch {
@@ -310,7 +314,11 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
 
     /// The error Files understands for a failed server call.
     static func fileError(_ error: Error) -> Error {
-        if error is NSFileProviderError { return error }
+        if error is NSFileProviderError || (error as? CocoaError)?.code == .userCancelled { return error }
+        if error is DatabaseError {
+            changeLog.error("\(error.localizedDescription, privacy: .public)")
+            return NSFileProviderError(.cannotSynchronize)
+        }
         switch error {
         case ClientError.NotFound: return NSFileProviderError(.noSuchItem)
         case ClientError.Unauthorized: return NSFileProviderError(.notAuthenticated)
@@ -342,25 +350,28 @@ final class FileItem: NSObject, NSFileProviderItem {
     let keepChoice: Bool?
     let keptDownloaded: Bool
 
-    init(path: String, name: String, isFolder: Bool, size: UInt64, modified: Int64, writable: Bool, ids: ItemIds) {
+    init(path: String, name: String, isFolder: Bool, size: UInt64, modified: Int64, writable: Bool, mark: ItemMark) {
         self.path = path
-        itemIdentifier = ids.id(path)
-        parentItemIdentifier = ids.id((path as NSString).deletingLastPathComponent)
+        itemIdentifier = mark.identifier
+        parentItemIdentifier = mark.parent
         self.name = name
         self.isFolder = isFolder
         self.size = size
         self.modified = modified
         self.writable = writable
-        keepChoice = ids.keepChoice(path)
-        keptDownloaded = ids.keptDownloaded(path)
+        keepChoice = mark.keepChoice
+        keptDownloaded = mark.keptDownloaded
     }
 
-    convenience init(_ entry: Entry, writable: Bool, ids: ItemIds) {
-        self.init(path: entry.path, name: entry.name, isFolder: entry.dir, size: entry.size, modified: entry.modified, writable: writable, ids: ids)
+    /// What a folder's listing says, with identifiers for all of it at once.
+    static func items(_ entries: some Collection<Entry>, writable: Bool, ids: ItemIds) throws -> [FileItem] {
+        zip(entries, try ids.marks(entries.map(\.path))).map { entry, mark in
+            FileItem(path: entry.path, name: entry.name, isFolder: entry.dir, size: entry.size, modified: entry.modified, writable: writable, mark: mark)
+        }
     }
 
-    static func root(name: String, writable: Bool, ids: ItemIds) -> FileItem {
-        FileItem(path: "", name: name, isFolder: true, size: 0, modified: 0, writable: writable, ids: ids)
+    static func root(name: String, writable: Bool, ids: ItemIds) throws -> FileItem {
+        FileItem(path: "", name: name, isFolder: true, size: 0, modified: 0, writable: writable, mark: try ids.marks([""])[0])
     }
 
     var filename: String { name }
@@ -429,20 +440,20 @@ final class FolderEnumerator: NSObject, NSFileProviderEnumerator {
     func invalidate() {}
 
     func enumerateItems(for observer: NSFileProviderEnumerationObserver, startingAt page: NSFileProviderPage) {
-        Task.detached { [path, provider] in
-            guard let provider else {
-                observer.finishEnumeratingWithError(NSFileProviderError(.serverUnreachable))
-                return
-            }
+        guard let provider else {
+            observer.finishEnumeratingWithError(NSFileProviderError(.serverUnreachable))
+            return
+        }
+        provider.work.folders.addOperation { [path] in
             do {
                 // In pages: the system takes at most 20,000 items at a time, and a folder of
                 // photos can hold more. A page is how many of its items were told before it.
                 let start = String(data: page.rawValue, encoding: .utf8).flatMap { Int($0) } ?? 0
                 let entries = try provider.call { try provider.server().list(path: path) }.entries.sorted { $0.name < $1.name }
                 let writable = provider.writable()
-                if start == 0 { provider.ids.listed(path, names: Set(entries.map(\.name))) }
+                if start == 0 { try provider.ids.listed(path, names: entries.map(\.name)) }
                 let end = min(entries.count, start + ChangeFeed.batch)
-                if start < end { observer.didEnumerate(entries[start..<end].map { FileItem($0, writable: writable, ids: provider.ids) }) }
+                if start < end { observer.didEnumerate(try FileItem.items(entries[start..<end], writable: writable, ids: provider.ids)) }
                 observer.finishEnumerating(upTo: end < entries.count ? NSFileProviderPage(Data("\(end)".utf8)) : nil)
             } catch {
                 observer.finishEnumeratingWithError(FileProviderExtension.fileError(error))
@@ -476,11 +487,11 @@ final class WorkingSet: NSObject, NSFileProviderEnumerator {
     /// Everything in the folders the system has, listed again (the system asks when it starts
     /// over, as after a change feed cursor expired).
     func enumerateItems(for observer: NSFileProviderEnumerationObserver, startingAt page: NSFileProviderPage) {
-        Task.detached { [provider] in
-            guard let provider else {
-                observer.finishEnumeratingWithError(NSFileProviderError(.serverUnreachable))
-                return
-            }
+        guard let provider else {
+            observer.finishEnumeratingWithError(NSFileProviderError(.serverUnreachable))
+            return
+        }
+        provider.work.changes.addOperation {
             do {
                 let from = try? JSONDecoder().decode(ChangeFeed.Place.self, from: page.rawValue)
                 let next = try ChangeFeed.relist(provider, from: from) { items, _ in observer.didEnumerate(items) }
@@ -550,26 +561,27 @@ enum ChangeFeed {
     }
 
     static func anchor(_ provider: FileProviderExtension?, _ completion: @escaping (NSFileProviderSyncAnchor?) -> Void) {
-        Task.detached {
-            let cursor = provider.flatMap { provider in try? provider.call { try provider.server().changes(cursor: "", waitSeconds: 0) }.cursor }
+        guard let provider else { return completion(nil) }
+        provider.work.items.addOperation {
+            let cursor = try? provider.call { try provider.server().changes(cursor: "", waitSeconds: 0) }.cursor
             completion(NSFileProviderSyncAnchor(Data((cursor ?? "\(Date().timeIntervalSince1970)").utf8)))
         }
     }
 
     /// Changes after `anchor`: everywhere, or (with `folder`) just in that folder.
     static func report(_ provider: FileProviderExtension?, from anchor: NSFileProviderSyncAnchor, to observer: NSFileProviderChangeObserver, folder: String?) {
-        Task.detached {
-            guard let provider else {
-                observer.finishEnumeratingWithError(NSFileProviderError(.serverUnreachable))
-                return
-            }
+        guard let provider else {
+            observer.finishEnumeratingWithError(NSFileProviderError(.serverUnreachable))
+            return
+        }
+        (folder == nil ? provider.work.changes : provider.work.folders).addOperation {
             do {
                 var state = Anchor(anchor)
                 #if os(macOS)
                 // Told first: the rest can end early, and a choice should not wait for a change.
                 if folder == nil, state.tops == nil {
                     let chosen = provider.takePolicyChanges().compactMap { path in
-                        path.isEmpty ? FileItem.root(name: provider.rootName, writable: provider.writable(), ids: provider.ids) : try? provider.lookUp(path)
+                        path.isEmpty ? try? FileItem.root(name: provider.rootName, writable: provider.writable(), ids: provider.ids) : try? provider.lookUp(path)
                     }
                     if !chosen.isEmpty { observer.didUpdate(chosen) }
                     // Refresh: those folders (and what the system has inside them) listed again.
@@ -605,7 +617,7 @@ enum ChangeFeed {
                     else { try relistChanges(provider, Anchor(cursor: feed.cursor, tops: [""]), to: observer) }
                     return
                 }
-                tell(provider, feed.changes, in: folder, to: observer)
+                try tell(provider, feed.changes, in: folder, to: observer)
                 observer.finishEnumeratingChanges(upTo: NSFileProviderSyncAnchor(Data(feed.cursor.utf8)), moreComing: false)
             } catch {
                 changeLog.error("changes failed: \(String(describing: error), privacy: .public)")
@@ -616,27 +628,32 @@ enum ChangeFeed {
 
     /// Tells the system about `changes` from the feed: everywhere, or (with `folder`) just in
     /// that folder.
-    private static func tell(_ provider: FileProviderExtension, _ changes: [Change], in folder: String?, to observer: NSFileProviderChangeObserver) {
+    private static func tell(_ provider: FileProviderExtension, _ changes: [Change], in folder: String?, to observer: NSFileProviderChangeObserver) throws {
         let writable = provider.writable()
         var updated: [NSFileProviderItem] = []
         var deleted: [NSFileProviderItemIdentifier] = []
         var skipped = 0
-        for change in changes {
-            let parent = (change.path as NSString).deletingLastPathComponent
-            if let folder, parent != folder { continue }
-            // Only what is in a folder the system has: the rest it lists when opened.
-            if folder == nil, !change.deleted, !provider.ids.visited(parent) {
-                skipped += 1
-                continue
-            }
-            if change.deleted {
-                // Only items the system knows; what was inside a folder goes with it.
-                if let id = provider.ids.known(change.path) {
-                    deleted.append(id)
-                    provider.ids.removed(change.path)
+        // Saved as one, however many changes there are, before the system hears of any.
+        try provider.ids.write { records in
+            var marker = Marker(records, making: true)
+            for change in changes {
+                let parent = Records.split(change.path).folder
+                if let folder, parent != folder { continue }
+                // Only what is in a folder the system has: the rest it lists when opened.
+                if folder == nil, !change.deleted, try !records.visited(parent) {
+                    skipped += 1
+                    continue
                 }
-            } else {
-                updated.append(FileItem(path: change.path, name: (change.path as NSString).lastPathComponent, isFolder: change.dir, size: change.size, modified: change.modified, writable: writable, ids: provider.ids))
+                if change.deleted {
+                    // Only items the system knows; what was inside a folder goes with it.
+                    if let id = try records.known(change.path) {
+                        deleted.append(id)
+                        try records.remove(change.path)
+                        marker = Marker(records, making: true)
+                    }
+                } else if let mark = try marker.mark(change.path) {
+                    updated.append(FileItem(path: change.path, name: Records.split(change.path).name, isFolder: change.dir, size: change.size, modified: change.modified, writable: writable, mark: mark))
+                }
             }
         }
         changeLog.notice("told: \(updated.count) updated, \(deleted.count) deleted, \(skipped) in folders not shown yet")
@@ -665,7 +682,7 @@ enum ChangeFeed {
             if let fresh = try? provider.call({ try provider.server().changes(cursor: "", waitSeconds: 0) }).cursor { cursor = fresh }
         } else if let feed = try? provider.call({ try provider.server().changes(cursor: cursor, waitSeconds: 0) }), !feed.expired, feed.watching || feed.scanning, feed.changes.count <= feedBetweenBatches {
             changeLog.notice("changes while listing again, from \(cursor, privacy: .public): \(feed.changes.count) to \(feed.cursor, privacy: .public)")
-            if !feed.changes.isEmpty { tell(provider, feed.changes, in: nil, to: observer) }
+            if !feed.changes.isEmpty { try tell(provider, feed.changes, in: nil, to: observer) }
             cursor = feed.cursor
         }
         let next = try relist(provider, under: state.tops ?? [""], from: state.from) { items, gone in
@@ -696,7 +713,7 @@ enum ChangeFeed {
         var told = 0
         let inside = { (folder: String) in tops.contains { $0.isEmpty || folder == $0 || folder.hasPrefix($0 + "/") } }
         // Folders before where the last batch ended were told then (the list is sorted).
-        let folders = provider.ids.visitedFolders().filter { folder in inside(folder) && (from.map { folder >= $0.folder } ?? true) }
+        let folders = try provider.ids.visitedFolders().filter { folder in inside(folder) && (from.map { folder >= $0.folder } ?? true) }
         var start = 0
         while start < folders.count {
             let group = Array(folders[start..<min(start + listedTogether, folders.count)])
@@ -706,7 +723,7 @@ enum ChangeFeed {
             let answersLock = NSLock()
             DispatchQueue.concurrentPerform(iterations: group.count) { index in
                 // Inside a folder found gone a moment ago: not asked for.
-                guard provider.ids.visited(group[index]) else { return }
+                guard (try? provider.ids.visited(group[index])) != false else { return }
                 let answer = Result { try provider.call { try provider.server().list(path: group[index]) }.entries.sorted { $0.name < $1.name } }
                 answersLock.lock()
                 answers[index] = answer
@@ -714,7 +731,7 @@ enum ChangeFeed {
             }
             for (index, folder) in group.enumerated() {
                 // Inside a folder found gone a moment ago.
-                guard provider.ids.visited(folder), let answer = answers[index] else { continue }
+                guard try provider.ids.visited(folder), let answer = answers[index] else { continue }
                 let skip = from?.folder == folder ? from?.told ?? 0 : 0
                 if told >= batch || (told > 0 && Date().timeIntervalSince(started) > batchSeconds) {
                     changeLog.notice("Listed \(listed) folders again in \(Date().timeIntervalSince(started), format: .fixed(precision: 1)) s, more to come")
@@ -724,16 +741,16 @@ enum ChangeFeed {
                 do {
                     entries = try answer.get()
                 } catch ClientError.NotFound where !folder.isEmpty {
-                    let id = provider.ids.known(folder)
-                    provider.ids.removed(folder)
+                    let id = try provider.ids.known(folder)
+                    try provider.ids.removed(folder)
                     report([], id.map { [$0] } ?? [])
                     told += 1
                     continue
                 }
                 // What is gone is found once, with the folder's first batch.
-                let gone = skip == 0 ? provider.ids.listed(folder, names: Set(entries.map(\.name))) : []
+                let gone = skip == 0 ? try provider.ids.listed(folder, names: entries.map(\.name)) : []
                 let end = min(entries.count, skip + max(batch - told - gone.count, 0))
-                let items = skip < end ? entries[skip..<end].map { FileItem($0, writable: writable, ids: provider.ids) } : []
+                let items = skip < end ? try FileItem.items(entries[skip..<end], writable: writable, ids: provider.ids) : []
                 report(items, gone)
                 told += gone.count + items.count
                 listed += 1

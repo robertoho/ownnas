@@ -132,3 +132,25 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: app.ownnas.ios.uitests
         GENERATE_INFOPLIST_FILE: YES
         "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
+  # What the extension keeps on the device, and its queues. Needs neither a server nor the Rust
+  # library (see README.md).
+  OwnNASFilesTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: OwnNASFilesTests
+      - path: OwnNASFiles/ItemIds.swift
+      - path: OwnNASFiles/Database.swift
+      - path: OwnNASFiles/Work.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.ownnas.ios.files.tests
+        GENERATE_INFOPLIST_FILE: YES
+        "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
+schemes:
+  OwnNASFilesTests:
+    build:
+      targets:
+        OwnNASFilesTests: [test]
+    test:
+      targets: [OwnNASFilesTests]

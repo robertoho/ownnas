@@ -141,3 +141,26 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.ownnas.mac.files
         PRODUCT_NAME: OwnNASFiles
+  # What the extension keeps on the device, and its queues. Needs neither a server nor the Rust
+  # library (see README.md).
+  OwnNASFilesTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: ../ios/OwnNASFilesTests
+      - path: ../ios/OwnNASFiles/ItemIds.swift
+      - path: ../ios/OwnNASFiles/Database.swift
+      - path: ../ios/OwnNASFiles/Work.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.ownnas.mac.files.tests
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_IDENTITY: "-"
+        DEVELOPMENT_TEAM: ""
+schemes:
+  OwnNASFilesTests:
+    build:
+      targets:
+        OwnNASFilesTests: [test]
+    test:
+      targets: [OwnNASFilesTests]

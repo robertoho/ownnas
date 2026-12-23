@@ -163,3 +163,15 @@ xcodebuild test -project OwnNAS.xcodeproj -scheme OwnNAS \
 ```
 
 Without `TEST_RUNNER_OWNNAS_SERVER`, the test is skipped.
+
+## Tests of the Files extension
+
+`OwnNASFilesTests` covers what the extension keeps on the device (`ItemIds`: identifiers, what
+stays downloaded, the folders listed) and its queues. It needs no server and no Rust library.
+The Mac project has the same tests:
+
+```bash
+xcodebuild test -project OwnNAS.xcodeproj -scheme OwnNASFilesTests \
+  -destination 'platform=iOS Simulator,name=iPhone 17 Pro'
+cd ../macos && xcodebuild test -project OwnNAS.xcodeproj -scheme OwnNASFilesTests
+```

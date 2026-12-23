@@ -15,9 +15,11 @@
 		1A4104D0DF9F4BF11498ECA6 /* ItemIds.swift in Sources */ = {isa = PBXBuildFile; fileRef = B031F36731800352F9D3B2A5 /* ItemIds.swift */; };
 		1C6ADCBA7CE70C94B1FA9822 /* PhotoBackup.swift in Sources */ = {isa = PBXBuildFile; fileRef = 332778DE06875D48DCAE3B4A /* PhotoBackup.swift */; };
 		25C16A926C20F2924D9908E1 /* OwnNASFiles.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = EB0BD4B1B50C206BAA75C117 /* OwnNASFiles.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		293B4F1776FAFDB1DFFD00EB /* Work.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3EDD896F48A47E08071EB60C /* Work.swift */; };
 		29FFB641EB60AB0293104049 /* BackupView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D6DDB83F02A6DAC193CBE3D /* BackupView.swift */; };
 		2BEA86A173304E364F7F44DF /* BrowserLayouts.swift in Sources */ = {isa = PBXBuildFile; fileRef = B315A56DACD5335943963F57 /* BrowserLayouts.swift */; };
 		3A26F86B21AEC0F6DFE42145 /* BrowserView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0DB9F497AB77453B1F38215 /* BrowserView.swift */; };
+		43FD6B2F3FD3D16091F88D2E /* Work.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3EDD896F48A47E08071EB60C /* Work.swift */; };
 		4E93334FBFB3A696D4697698 /* ServerStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5508D5AC36EC35D02EDB36A2 /* ServerStore.swift */; };
 		5070C8488EC0955B5B70CBCD /* ownnas_ffi.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04AA69F933C6090E0AE462DC /* ownnas_ffi.swift */; };
 		5AAE3048D51CEFF6795D0A57 /* KeepActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4CEC9B48F0B4BEA503B3E10B /* KeepActions.swift */; };
@@ -31,6 +33,7 @@
 		98053B969B48DECB6A4BC650 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = E133809D16D6B176C6A59473 /* Assets.xcassets */; };
 		9BC6BE40BD362731C1F71BF8 /* Scanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0E576D1B1F3CAA686EE9C22 /* Scanner.swift */; };
 		A16CF766511BAE39893A1DD4 /* Thumbnails.swift in Sources */ = {isa = PBXBuildFile; fileRef = CFB1417D2601BB3E7132C727 /* Thumbnails.swift */; };
+		A2A8700E9AA5AD4D53BA9200 /* Database.swift in Sources */ = {isa = PBXBuildFile; fileRef = 43435E2D51472028D64D16EF /* Database.swift */; };
 		A70AEA8B47BA5631053744E4 /* OwnNASApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = BAEAF5CDE1B66B842C0689A0 /* OwnNASApp.swift */; };
 		B81BB4028C0710CAE89E144E /* ServersView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20D342AB6339FE835FDC93CE /* ServersView.swift */; };
 		BF1B6BA03C90C99567B7FF96 /* WebThemes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1F29262620A50F579AE86720 /* WebThemes.swift */; };
@@ -40,6 +43,9 @@
 		E087A7E2354DD68D6EC864BB /* Hub.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10A3FF3E4BC82241BD60AC38 /* Hub.swift */; };
 		E927421CAD40A0CF870D01F0 /* FileActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 93EB9DB33C50051205E95F57 /* FileActions.swift */; };
 		EA32EDA3843BF71EFB36C4BC /* FilesDomains.swift in Sources */ = {isa = PBXBuildFile; fileRef = B78C6CABDFDE4B44556FD3FF /* FilesDomains.swift */; };
+		F87472FBA16E564310051636 /* Database.swift in Sources */ = {isa = PBXBuildFile; fileRef = 43435E2D51472028D64D16EF /* Database.swift */; };
+		FEA6EF022263D4A5BA8CE170 /* ItemIds.swift in Sources */ = {isa = PBXBuildFile; fileRef = B031F36731800352F9D3B2A5 /* ItemIds.swift */; };
+		FEE4A51F02238AFBAC85B114 /* ItemIdsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FC29DFB69CE467C9A6A8813 /* ItemIdsTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -77,6 +83,7 @@
 		04AA69F933C6090E0AE462DC /* ownnas_ffi.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ownnas_ffi.swift; sourceTree = "<group>"; };
 		09905195D0B87BB76194F745 /* GalleryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GalleryView.swift; sourceTree = "<group>"; };
 		0F80043E30B73B1A00B12A8D /* OwnNAS.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = OwnNAS.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		0FC29DFB69CE467C9A6A8813 /* ItemIdsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ItemIdsTests.swift; sourceTree = "<group>"; };
 		10A3FF3E4BC82241BD60AC38 /* Hub.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Hub.swift; sourceTree = "<group>"; };
 		1F29262620A50F579AE86720 /* WebThemes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebThemes.swift; sourceTree = "<group>"; };
 		20D342AB6339FE835FDC93CE /* ServersView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServersView.swift; sourceTree = "<group>"; };
@@ -84,10 +91,13 @@
 		325060305FF2FCA1E785F8DA /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		332778DE06875D48DCAE3B4A /* PhotoBackup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhotoBackup.swift; sourceTree = "<group>"; };
 		38C57D838DB01822C0EEEB57 /* ScanOutbox.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanOutbox.swift; sourceTree = "<group>"; };
+		3EDD896F48A47E08071EB60C /* Work.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Work.swift; sourceTree = "<group>"; };
 		3F9FF7BB56701D7487243AA7 /* OwnNASFiles.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = OwnNASFiles.entitlements; sourceTree = "<group>"; };
+		43435E2D51472028D64D16EF /* Database.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Database.swift; sourceTree = "<group>"; };
 		4CEC9B48F0B4BEA503B3E10B /* KeepActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeepActions.swift; sourceTree = "<group>"; };
 		5508D5AC36EC35D02EDB36A2 /* ServerStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerStore.swift; sourceTree = "<group>"; };
 		60C85EAC6C24FFBC09BBF7FF /* SignInView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SignInView.swift; sourceTree = "<group>"; };
+		626480C915BFB1B1A647289B /* OwnNASFilesTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = OwnNASFilesTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		6AD863ECB33160846CC9713B /* PhotoGrid.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhotoGrid.swift; sourceTree = "<group>"; };
 		7411204C4EF3C9D33BE13749 /* FileProviderExtension.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileProviderExtension.swift; sourceTree = "<group>"; };
 		7A8416C60AC061B7AEC9D9DA /* PhotoViewer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhotoViewer.swift; sourceTree = "<group>"; };
@@ -186,9 +196,18 @@
 			children = (
 				0F80043E30B73B1A00B12A8D /* OwnNAS.app */,
 				EB0BD4B1B50C206BAA75C117 /* OwnNASFiles.appex */,
+				626480C915BFB1B1A647289B /* OwnNASFilesTests.xctest */,
 				99FA15E75C16B38D27AA20AF /* OwnNASUITests.xctest */,
 			);
 			name = Products;
+			sourceTree = "<group>";
+		};
+		A3D59882846DB22BC6BB2EF8 /* OwnNASFilesTests */ = {
+			isa = PBXGroup;
+			children = (
+				0FC29DFB69CE467C9A6A8813 /* ItemIdsTests.swift */,
+			);
+			path = OwnNASFilesTests;
 			sourceTree = "<group>";
 		};
 		B13F28C431F3FA91232FAFD3 /* OwnNAS */ = {
@@ -236,6 +255,7 @@
 				CFF87A2ABCE74F47309876A5 /* Generated */,
 				B13F28C431F3FA91232FAFD3 /* OwnNAS */,
 				FFF6A0CE9A345F963EAB7489 /* OwnNASFiles */,
+				A3D59882846DB22BC6BB2EF8 /* OwnNASFilesTests */,
 				B35C7870A31007D5554821EC /* OwnNASUITests */,
 				3F24F839B145A891D2D84E5F /* Frameworks */,
 				893AA0E7A88A5ACDBE2C1E81 /* Products */,
@@ -245,11 +265,13 @@
 		FFF6A0CE9A345F963EAB7489 /* OwnNASFiles */ = {
 			isa = PBXGroup;
 			children = (
+				43435E2D51472028D64D16EF /* Database.swift */,
 				7411204C4EF3C9D33BE13749 /* FileProviderExtension.swift */,
 				81C221227A5F2A441722434E /* Info.plist */,
 				B031F36731800352F9D3B2A5 /* ItemIds.swift */,
 				4CEC9B48F0B4BEA503B3E10B /* KeepActions.swift */,
 				3F9FF7BB56701D7487243AA7 /* OwnNASFiles.entitlements */,
+				3EDD896F48A47E08071EB60C /* Work.swift */,
 			);
 			path = OwnNASFiles;
 			sourceTree = "<group>";
@@ -317,6 +339,23 @@
 			productReference = 0F80043E30B73B1A00B12A8D /* OwnNAS.app */;
 			productType = "com.apple.product-type.application";
 		};
+		D52474319B832D9ECE3945BC /* OwnNASFilesTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = E46F3331FF3C99CB7699876E /* Build configuration list for PBXNativeTarget "OwnNASFilesTests" */;
+			buildPhases = (
+				B468B9E80BF862D1B635348C /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = OwnNASFilesTests;
+			packageProductDependencies = (
+			);
+			productName = OwnNASFilesTests;
+			productReference = 626480C915BFB1B1A647289B /* OwnNASFilesTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -353,6 +392,7 @@
 			targets = (
 				D4627E18DE473B94820C2847 /* OwnNAS */,
 				17B970AAF2BF47C37F9059A8 /* OwnNASFiles */,
+				D52474319B832D9ECE3945BC /* OwnNASFilesTests */,
 				B007FC19456007D3AF432564 /* OwnNASUITests */,
 			);
 		};
@@ -467,11 +507,24 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A2A8700E9AA5AD4D53BA9200 /* Database.swift in Sources */,
 				908F00D15D2DA029B5697E05 /* FileProviderExtension.swift in Sources */,
 				1A4104D0DF9F4BF11498ECA6 /* ItemIds.swift in Sources */,
 				5AAE3048D51CEFF6795D0A57 /* KeepActions.swift in Sources */,
 				4E93334FBFB3A696D4697698 /* ServerStore.swift in Sources */,
+				43FD6B2F3FD3D16091F88D2E /* Work.swift in Sources */,
 				5070C8488EC0955B5B70CBCD /* ownnas_ffi.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B468B9E80BF862D1B635348C /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F87472FBA16E564310051636 /* Database.swift in Sources */,
+				FEA6EF022263D4A5BA8CE170 /* ItemIds.swift in Sources */,
+				FEE4A51F02238AFBAC85B114 /* ItemIdsTests.swift in Sources */,
+				293B4F1776FAFDB1DFFD00EB /* Work.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -499,6 +552,23 @@
 /* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
+		2043E237CB0FD8699AF9BA5D /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = app.ownnas.ios.files.tests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
 		2154AB585FE02E151833D63B /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -550,6 +620,23 @@
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Release;
+		};
+		68992A751FDA069019E40236 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = app.ownnas.ios.files.tests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
 		};
 		BA6E6033DB6CB111F8277FBE /* Release */ = {
 			isa = XCBuildConfiguration;
@@ -795,6 +882,15 @@
 			buildConfigurations = (
 				2154AB585FE02E151833D63B /* Debug */,
 				BE371C3753CC1CF865DCE8D7 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		E46F3331FF3C99CB7699876E /* Build configuration list for PBXNativeTarget "OwnNASFilesTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				68992A751FDA069019E40236 /* Debug */,
+				2043E237CB0FD8699AF9BA5D /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;
