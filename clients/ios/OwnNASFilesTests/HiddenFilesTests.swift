@@ -57,7 +57,7 @@ final class HiddenFilesTests: XCTestCase {
         let ids = ItemIds(domain: "test", folder: folder)
         let made = try ids.marks(["Work/.git", "Work/.gitignore", "Work/a.txt"]).map(\.identifier)
         let server = [".DS_Store", ".git", ".gitignore", ".ownnas-part-1", "a.txt"]
-        let gone = try ids.listed("Work", names: server.filter { HiddenFiles.shown("Work/\($0)", synced: true) })
+        let gone = try ids.listed("Work", names: server.filter { HiddenFiles.shown("Work/\($0)", synced: true) }, complete: true)
         XCTAssertEqual(gone, [])
         XCTAssertEqual(try ["Work/.git", "Work/.gitignore", "Work/a.txt"].map { try ids.known($0) }, made)
         XCTAssertNil(try ids.known("Work/.DS_Store"))

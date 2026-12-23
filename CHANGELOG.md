@@ -2,6 +2,12 @@
 
 What changed in each version of the OwnNAS server. The apps say what is new in their own stores.
 
+## Unreleased
+
+### Fixed
+
+- Mac, iPhone and iPad apps: folders with more than 5,000 items show all of them in Finder and Files. Before, the rest were missing, their copies on the device could be removed as if deleted on the server, and a new file saved there reached the server but was sent again for ever. Update the server too: with an older one, the app still shows only the first 5,000, but takes nothing for deleted, and new files sync.
+
 ## 0.9.44
 
 ### Fixed

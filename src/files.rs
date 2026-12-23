@@ -172,7 +172,27 @@ pub fn resolve(root: &Path, rel: &str) -> Result<Resolved, FileError> {
     })
 }
 
+/// How much of a folder `list_dir_with` answers with.
+#[derive(Clone, Copy, Default)]
+pub struct Which<'a> {
+    /// Everything, however much there is, instead of stopping at `MAX_LIST`.
+    pub all: bool,
+    /// Only the file or folder by this name.
+    pub name: Option<&'a str>,
+}
+
 pub fn list_dir(root: &Path, rel: &str, show_hidden: bool, ffmpeg: bool) -> Result<Listing, FileError> {
+    list_dir_with(root, rel, show_hidden, ffmpeg, Which::default())
+}
+
+/// The same name, however its accents are written: a Mac may ask for one in another form than
+/// the disk has.
+fn same_name(a: &str, b: &str) -> bool {
+    use unicode_normalization::UnicodeNormalization;
+    a == b || (!(a.is_ascii() && b.is_ascii()) && a.nfc().eq(b.nfc()))
+}
+
+pub fn list_dir_with(root: &Path, rel: &str, show_hidden: bool, ffmpeg: bool, which: Which) -> Result<Listing, FileError> {
     let resolved = resolve(root, rel)?;
     if !resolved.full.is_dir() {
         return Err(FileError::NotADirectory);
@@ -184,6 +204,9 @@ pub fn list_dir(root: &Path, rel: &str, show_hidden: bool, ffmpeg: bool) -> Resu
             Err(_) => continue,
         };
         let name = item.file_name().to_string_lossy().to_string();
+        if which.name.is_some_and(|wanted| !same_name(wanted, &name)) {
+            continue;
+        }
         let child_path = item.path();
         if name.is_empty()
             || name == "."
@@ -257,7 +280,7 @@ pub fn list_dir(root: &Path, rel: &str, show_hidden: bool, ffmpeg: bool) -> Resu
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
     let total = entries.len();
-    let truncated = total > MAX_LIST;
+    let truncated = !which.all && total > MAX_LIST;
     if truncated {
         entries.truncate(MAX_LIST);
     }
@@ -3514,6 +3537,41 @@ mod tests {
         assert!(move_exact(&root, "sub/note.txt", "../escape.txt").is_err());
         assert!(move_exact(&root, "sub", "sub/inside").is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn lists_everything_or_one_when_asked() {
+        let root = scratch();
+        fs::create_dir(root.join("big")).unwrap();
+        for index in 0..MAX_LIST + 1000 {
+            fs::write(root.join(format!("big/file-{index:05}.txt")), b"x").unwrap();
+        }
+        let last = format!("file-{:05}.txt", MAX_LIST + 999);
+        let has = |listing: &Listing| listing.entries.iter().any(|entry| entry.name == last);
+        // As before, for the clients that ask as before.
+        let cut = list_dir(&root, "big", false, false).unwrap();
+        assert!(cut.truncated && !has(&cut));
+        assert_eq!((cut.entries.len(), cut.total), (MAX_LIST, MAX_LIST + 1000));
+        let all = list_dir_with(&root, "big", false, false, Which { all: true, name: None }).unwrap();
+        assert!(!all.truncated && has(&all));
+        assert_eq!((all.entries.len(), all.total), (MAX_LIST + 1000, MAX_LIST + 1000));
+
+        let one = |name: &str, hidden: bool| list_dir_with(&root, "big", hidden, false, Which { all: true, name: Some(name) }).unwrap();
+        let found = one(&last, false);
+        assert_eq!(found.entries.iter().map(|entry| entry.path.clone()).collect::<Vec<_>>(), [format!("big/{last}")]);
+        assert!(!found.truncated);
+        for name in ["gone.txt", "", "..", "../sub", "file-0"] {
+            let none = one(name, true);
+            assert!(none.entries.is_empty() && !none.truncated, "{name}");
+        }
+        // Hidden files only when asked for, as in the whole listing.
+        fs::write(root.join("big/.env"), b"x").unwrap();
+        assert!(one(".env", false).entries.is_empty());
+        assert_eq!(one(".env", true).entries.len(), 1);
+        // é as one character or as two.
+        fs::write(root.join("big/caf\u{e9}.txt"), b"x").unwrap();
+        assert_eq!(one("cafe\u{301}.txt", false).entries.len(), 1);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

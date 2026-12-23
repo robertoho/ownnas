@@ -47,7 +47,7 @@ final class ItemIdsTests: XCTestCase {
             let paths = names.map { "New \(count)/\($0)" }
             var before = ids.saves
             let started = Date()
-            XCTAssertEqual(try ids.listed("New \(count)", names: names), [])
+            XCTAssertEqual(try ids.listed("New \(count)", names: names, complete: true), [])
             let marks = try ids.marks(paths)
             XCTAssertLessThan(Date().timeIntervalSince(started), 5)
             XCTAssertEqual(ids.saves - before, 1, "\(count) new files")
@@ -56,11 +56,11 @@ final class ItemIdsTests: XCTestCase {
             XCTAssertEqual(try open().marks(paths), marks)
 
             before = ids.saves
-            try ids.listed("New \(count)", names: names)
+            try ids.listed("New \(count)", names: names, complete: true)
             XCTAssertEqual(try ids.marks(paths), marks)
             XCTAssertEqual(ids.saves, before, "nothing new, nothing saved")
 
-            let gone = try ids.listed("New \(count)", names: Array(names.dropFirst(count / 2)))
+            let gone = try ids.listed("New \(count)", names: Array(names.dropFirst(count / 2)), complete: true)
             XCTAssertEqual(ids.saves - before, 1, "\(count / 2) files gone")
             XCTAssertEqual(Set(gone), Set(marks.prefix(count / 2).map(\.identifier)))
             XCTAssertNil(try open().path(marks[0].identifier))
@@ -71,8 +71,8 @@ final class ItemIdsTests: XCTestCase {
     func testListingForgetsWhatWasInsideAGoneFolderAndNothingElse() throws {
         let ids = open()
         let marks = try ids.marks(["a/gone", "a/gone/x", "a/gone/deep/y", "a/gone too", "a/stays/z", "b"])
-        try ids.listed("a/gone/deep", names: ["y"])
-        XCTAssertEqual(Set(try ids.listed("a", names: ["stays", "gone too"])), [marks[0].identifier])
+        try ids.listed("a/gone/deep", names: ["y"], complete: true)
+        XCTAssertEqual(Set(try ids.listed("a", names: ["stays", "gone too"], complete: true)), [marks[0].identifier])
         for index in 0..<3 { XCTAssertNil(try ids.path(marks[index].identifier)) }
         XCTAssertEqual(try ids.path(marks[3].identifier), "a/gone too")
         XCTAssertEqual(try ids.path(marks[4].identifier), "a/stays/z")
@@ -83,10 +83,10 @@ final class ItemIdsTests: XCTestCase {
     func testListingTheTop() throws {
         let ids = open()
         XCTAssertTrue(try ids.visited(""))
-        try ids.listed("", names: ["a", "b"])
+        try ids.listed("", names: ["a", "b"], complete: true)
         let mark = try ids.marks(["a"])[0]
         XCTAssertEqual(mark.parent, .rootContainer)
-        XCTAssertEqual(try ids.listed("", names: ["b"]), [mark.identifier])
+        XCTAssertEqual(try ids.listed("", names: ["b"], complete: true), [mark.identifier])
         XCTAssertEqual(try ids.path(.rootContainer), "")
         XCTAssertEqual(try ids.marks([""])[0].identifier, .rootContainer)
     }
@@ -127,7 +127,7 @@ final class ItemIdsTests: XCTestCase {
         let inside = DispatchSemaphore(value: 0), finish = DispatchSemaphore(value: 0), saved = expectation(description: "saved")
         Thread.detachNewThread {
             try? ids.write { records in
-                _ = try records.listed("big", names: (0..<20_000).map { "\($0)" })
+                _ = try records.listed("big", names: (0..<20_000).map { "\($0)" }, complete: true)
                 inside.signal()
                 finish.wait()
             }
@@ -152,7 +152,7 @@ final class ItemIdsTests: XCTestCase {
         let ids = open()
         let paths = ["a", "a/x", "a/deep", "a/deep/y", "a b/z", "c"]
         let made = try ids.marks(paths).map(\.identifier)
-        try ids.listed("a/deep", names: ["y"])
+        try ids.listed("a/deep", names: ["y"], complete: true)
         _ = try ids.choose("a/deep", keep: true)
 
         try ids.moved(from: "a", to: "renamed")
@@ -176,7 +176,7 @@ final class ItemIdsTests: XCTestCase {
         let old = try ids.marks(["old", "old/x"]).map(\.identifier)
         // The listing heard of the move first, and saw one file more.
         let new = try ids.marks(["new", "new/x", "new/more"]).map(\.identifier)
-        try ids.listed("new", names: ["x", "more"])
+        try ids.listed("new", names: ["x", "more"], complete: true)
         try ids.moved(from: "old", to: "new")
         XCTAssertEqual(try ids.marks(["new", "new/x", "new/more"]).map(\.identifier), [old[0], old[1], new[2]])
         XCTAssertNil(try ids.path(new[1]))
@@ -266,7 +266,7 @@ final class ItemIdsTests: XCTestCase {
         var copy: URL!
         try ids.write { records in
             try records.move(from: "a", to: "b")
-            _ = try records.listed("big", names: (0..<30_000).map { "A rather long file name \($0)" })
+            _ = try records.listed("big", names: (0..<30_000).map { "A rather long file name \($0)" }, complete: true)
             copy = try killed()
         }
         let after = ItemIds(domain: "test", folder: copy)

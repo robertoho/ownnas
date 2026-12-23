@@ -85,9 +85,52 @@ impl Api {
 
     /// Lists one folder, with hidden files (names starting with a dot) when `hidden`.
     pub fn list_with(&self, path: &str, hidden: bool) -> Result<Folder, ApiError> {
+        self.listing(path, hidden, &[])
+    }
+
+    /// Lists one folder whole, however much is in it. An older server still stops at
+    /// its limit: then `truncated` says that something missing here may well be there.
+    pub fn list_all(&self, path: &str, hidden: bool) -> Result<Folder, ApiError> {
+        self.listing(path, hidden, &[("all", "1")])
+    }
+
+    /// Looks for one file or folder: the listing of `folder` with `name` in it if it is there
+    /// (an older server lists the others too). Not in it means not there, unless
+    /// `truncated`: then the server could not tell.
+    pub fn list_one(&self, folder: &str, name: &str, hidden: bool) -> Result<Folder, ApiError> {
+        let mut listing = self.listing(folder, hidden, &[("all", "1"), ("name", name)])?;
+        if !listing.truncated || (!hidden && name.starts_with('.')) || listing.entries.iter().any(|entry| entry.name == name) {
+            return Ok(listing);
+        }
+        // Past where an older server stops listing. It does tell the version of one file, along
+        // with its contents, which are not read here. (Of a folder it does not.)
+        let path = if folder.is_empty() { name.to_string() } else { format!("{folder}/{name}") };
+        match self.download(&path) {
+            Ok((_, stamp)) => listing.entries.push(Entry {
+                name: name.to_string(),
+                path,
+                dir: false,
+                size: stamp.size,
+                modified: stamp.mtime / 1000,
+                mtime_ms: stamp.mtime,
+                kind: String::new(),
+                thumb: false,
+                protected: None,
+            }),
+            Err(ApiError::NotFound) => listing.truncated = false,
+            Err(ApiError::Unauthorized) => return Err(ApiError::Unauthorized),
+            Err(_) => {}
+        }
+        Ok(listing)
+    }
+
+    fn listing(&self, path: &str, hidden: bool, more: &[(&str, &str)]) -> Result<Folder, ApiError> {
         let mut request = self.asking("GET", "/api/list").query("path", path);
         if hidden {
             request = request.query("hidden", "1");
+        }
+        for (key, value) in more {
+            request = request.query(key, value);
         }
         let response = request.fetch()?;
         response.into_json().map_err(io_err)
@@ -208,5 +251,47 @@ mod tests {
         assert_eq!(folder.parent.as_deref(), Some(""));
         assert_eq!(folder.entries[0].kind, "image");
         assert!(folder.entries[0].thumb);
+    }
+
+    /// A server that lists only `a.txt` of a bigger folder, whatever it is asked, as those
+    /// before `all` and `name` do. It knows the version of `Big/z.txt`; `Big/sub` is a folder.
+    fn older_server() -> Api {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut lines = BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok);
+                let asked = lines.next().unwrap_or_default();
+                while lines.next().is_some_and(|line| !line.is_empty()) {}
+                let (status, more, body) = if asked.starts_with("GET /api/list?") {
+                    ("200 OK", "", r#"{"path":"Big","parent":"","rootName":"media","truncated":true,"total":6000,"entries":[{"name":"a.txt","path":"Big/a.txt","dir":false,"size":3,"modified":5,"mtimeMs":5001,"kind":"text","thumb":false}]}"#)
+                } else if asked.contains("z.txt") {
+                    ("200 OK", "x-ownnas-size: 4\r\nx-ownnas-mtime: 7008\r\n", "zzzz")
+                } else if asked.contains("sub") {
+                    ("400 Bad Request", "", r#"{"error":"That path is a folder"}"#)
+                } else {
+                    ("404 Not Found", "", "{}")
+                };
+                let _ = write!(stream, "HTTP/1.1 {status}\r\n{more}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        Api::new(&format!("http://{address}"), Some("token".into()), None).unwrap()
+    }
+
+    #[test]
+    fn one_item_of_a_listing_an_older_server_cut_short() {
+        let api = older_server();
+        assert!(api.list_all("Big", true).unwrap().truncated);
+        let find = |name: &str, hidden: bool| {
+            let listing = api.list_one("Big", name, hidden).unwrap();
+            (listing.entries.into_iter().find(|entry| entry.path == format!("Big/{name}")).map(|entry| (entry.size, entry.mtime_ms)), listing.truncated)
+        };
+        assert_eq!(find("a.txt", true), (Some((3, 5001)), true));
+        assert_eq!(find("z.txt", true), (Some((4, 7008)), true), "past the limit, asked for by itself");
+        assert_eq!(find("gone.txt", true), (None, false), "known not to be there");
+        assert_eq!(find("sub", true), (None, true), "a folder: it may be there");
+        assert_eq!(find(".z.txt", false), (None, true), "hidden files were not asked for");
     }
 }

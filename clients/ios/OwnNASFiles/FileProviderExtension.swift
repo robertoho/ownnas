@@ -109,14 +109,18 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
 
     /// What the server has in a folder, without what stays out of the system's sight. Everything
     /// that asks what is in a folder asks here (see `HiddenFiles`).
-    func entries(of folder: String) throws -> [Entry] {
-        try call { try server().listWithHidden(path: folder, hidden: HiddenFiles.synced) }.entries.filter { !HiddenFiles.leftOut($0.name) }
+    func contents(of folder: String) throws -> FolderContents<Entry> {
+        contents(try call { try server().listAll(path: folder, hidden: HiddenFiles.synced) })
     }
 
-    /// One file or folder, from its folder's listing.
+    private func contents(_ folder: Folder) -> FolderContents<Entry> {
+        FolderContents(items: folder.entries.filter { !HiddenFiles.leftOut($0.name) }, complete: !folder.truncated)
+    }
+
+    /// One file or folder, as its folder's listing has it.
     func lookUp(_ path: String) throws -> FileItem {
-        let parent = (path as NSString).deletingLastPathComponent
-        guard let entry = try entries(of: parent).first(where: { $0.path == path }) else { throw NSFileProviderError(.noSuchItem) }
+        let (parent, name) = Records.split(path)
+        let entry = try contents(try call { try server().listOne(folder: parent, name: name, hidden: HiddenFiles.synced) }).first { $0.path == path }
         return try FileItem.items([entry], writable: writable(), ids: ids)[0]
     }
 
@@ -475,9 +479,15 @@ final class FolderEnumerator: NSObject, NSFileProviderEnumerator {
                 // In pages: the system takes at most 20,000 items at a time, and a folder of
                 // photos can hold more. A page is how many of its items were told before it.
                 let start = String(data: page.rawValue, encoding: .utf8).flatMap { Int($0) } ?? 0
-                let entries = try provider.entries(of: path).sorted { $0.name < $1.name }
+                let contents = try provider.contents(of: path)
+                let entries = contents.items.sorted { $0.name < $1.name }
                 let writable = provider.writable()
-                if start == 0 { try provider.ids.listed(path, names: entries.map(\.name)) }
+                if start == 0 {
+                    // To the system this is everything in the folder. When it knows of more, the
+                    // rest would look deleted: it keeps what it has, and the change feed goes on.
+                    if !contents.complete, try provider.ids.knowsMore(in: path, than: entries.map(\.name)) { throw NSFileProviderError(.cannotSynchronize) }
+                    try provider.ids.listed(path, names: entries.map(\.name), complete: contents.complete)
+                }
                 let end = min(entries.count, start + ChangeFeed.batch)
                 if start < end { observer.didEnumerate(try FileItem.items(entries[start..<end], writable: writable, ids: provider.ids)) }
                 observer.finishEnumerating(upTo: end < entries.count ? NSFileProviderPage(Data("\(end)".utf8)) : nil)
@@ -747,12 +757,12 @@ enum ChangeFeed {
             let group = Array(folders[start..<min(start + listedTogether, folders.count)])
             start += group.count
             // Listed together; told in order, below.
-            var answers = [Result<[Entry], Error>?](repeating: nil, count: group.count)
+            var answers = [Result<FolderContents<Entry>, Error>?](repeating: nil, count: group.count)
             let answersLock = NSLock()
             DispatchQueue.concurrentPerform(iterations: group.count) { index in
                 // Inside a folder found gone a moment ago: not asked for.
                 guard (try? provider.ids.visited(group[index])) != false else { return }
-                let answer = Result { try provider.entries(of: group[index]).sorted { $0.name < $1.name } }
+                let answer = Result { try provider.contents(of: group[index]) }
                 answersLock.lock()
                 answers[index] = answer
                 answersLock.unlock()
@@ -765,9 +775,9 @@ enum ChangeFeed {
                     changeLog.notice("Listed \(listed) folders again in \(Date().timeIntervalSince(started), format: .fixed(precision: 1)) s, more to come")
                     return Place(folder: folder, told: skip)
                 }
-                let entries: [Entry]
+                let contents: FolderContents<Entry>
                 do {
-                    entries = try answer.get()
+                    contents = try answer.get()
                 } catch ClientError.NotFound where !folder.isEmpty {
                     let id = try provider.ids.known(folder)
                     try provider.ids.removed(folder)
@@ -775,8 +785,9 @@ enum ChangeFeed {
                     told += 1
                     continue
                 }
+                let entries = contents.items.sorted { $0.name < $1.name }
                 // What is gone is found once, with the folder's first batch.
-                let gone = skip == 0 ? try provider.ids.listed(folder, names: entries.map(\.name)) : []
+                let gone = skip == 0 ? try provider.ids.listed(folder, names: entries.map(\.name), complete: contents.complete) : []
                 let end = min(entries.count, skip + max(batch - told - gone.count, 0))
                 let items = skip < end ? try FileItem.items(entries[skip..<end], writable: writable, ids: provider.ids) : []
                 report(items, gone)
