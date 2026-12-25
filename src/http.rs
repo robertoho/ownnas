@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::sync::Mutex;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use std::future::Future;
+use std::future::{Future, IntoFuture};
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Multipart, Query, State};
@@ -740,7 +740,7 @@ pub async fn serve_https(
             _ = tokio::signal::ctrl_c() => {},
             _ = shutdown_state.restart_notify.notified() => {},
         }
-        shutdown_handle.graceful_shutdown(Some(std::time::Duration::from_secs(5)));
+        shutdown_handle.graceful_shutdown(Some(CLOSING_TIME));
     });
     let result = axum_server::from_tcp_rustls(listener, config)
         .map_err(|err| err.to_string())?
@@ -751,6 +751,9 @@ pub async fn serve_https(
     shutdown.abort();
     result
 }
+
+/// How long a server that is stopping waits for its open connections to finish.
+const CLOSING_TIME: Duration = Duration::from_secs(5);
 
 /// Start the HTTP server and optionally report the bound address before serving.
 ///
@@ -796,10 +799,26 @@ where
         open_url(&url);
     }
     let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
-        .await
-        .map_err(|_| "The server stopped because of a network error".to_string())
+    let (stopping, stopped) = tokio::sync::oneshot::channel::<()>();
+    let serving = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            shutdown.await;
+            let _ = stopping.send(());
+        })
+        .into_future();
+    // A graceful shutdown waits for every open connection, and some never end (an agent
+    // listening on /mcp, a stalled download): the server then no longer listened but never
+    // exited, and systemd did not start the updated binary.
+    let out_of_time = async move {
+        if stopped.await.is_err() {
+            std::future::pending::<()>().await;
+        }
+        tokio::time::sleep(CLOSING_TIME).await;
+    };
+    tokio::select! {
+        result = serving => result.map_err(|_| "The server stopped because of a network error".to_string()),
+        _ = out_of_time => Ok(()),
+    }
 }
 
 /// A path as people write it: Windows' long-path prefix (`\\?\`) left off.
@@ -13218,6 +13237,51 @@ mod tests {
         let files_key = listed["keys"].as_array().unwrap().iter().find(|key| key["id"] == files_id).unwrap().clone();
         assert_eq!(files_key["scopes"], json!({ "files": true, "journal": true, "organise": true, "write": true }), "writing comes with organising");
         assert_eq!(files_key["level"], "write");
+    }
+
+    #[tokio::test]
+    async fn stopping_does_not_wait_for_ever_for_an_open_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (root, data) = scratch();
+        let state = Arc::new(new_state(root.clone(), data, false, false, false, false, crate::update::UpdateConfig::default()).unwrap());
+        std::fs::create_dir_all(root.join("Bots")).unwrap();
+        let token = {
+            let mut conn = state.db.lock().unwrap();
+            db::create_user(&conn, "ada", "longenough").unwrap();
+            let ada: i64 = conn.query_row("SELECT id FROM users WHERE username = 'ada'", [], |row| row.get(0)).unwrap();
+            crate::agent_keys::create(&mut conn, &root, ada, "bot", "read", false, &["Bots".to_string()], None, chrono::Utc::now().timestamp()).unwrap().1
+        };
+        for held in [false, true] {
+            let (ready, bound) = std::sync::mpsc::channel();
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let serving = state.clone();
+            let server = tokio::spawn(async move {
+                serve_with_shutdown(serving, "127.0.0.1:0", false, Some(ready), async move {
+                    let _ = stopped.await;
+                }).await
+            });
+            let addr = tokio::task::spawn_blocking(move || bound.recv().unwrap().unwrap()).await.unwrap();
+            // An agent listening on /mcp, which stays open for as long as it likes.
+            let mut agent = None;
+            if held {
+                let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+                socket.write_all(format!("GET /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nAccept: text/event-stream\r\n\r\n").as_bytes()).await.unwrap();
+                let mut reply = [0u8; 1024];
+                let read = socket.read(&mut reply).await.unwrap();
+                assert!(String::from_utf8_lossy(&reply[..read]).starts_with("HTTP/1.1 200"), "the agent is listening");
+                agent = Some(socket);
+            }
+            let asked = Instant::now();
+            stop.send(()).unwrap();
+            let ended = tokio::time::timeout(CLOSING_TIME * 3, server).await;
+            assert!(ended.expect("the server never stopped").unwrap().is_ok());
+            if held {
+                assert!(asked.elapsed() >= CLOSING_TIME, "what is open gets time to finish");
+            } else {
+                assert!(asked.elapsed() < CLOSING_TIME, "nothing to wait for");
+            }
+            drop(agent);
+        }
     }
 
     #[tokio::test]

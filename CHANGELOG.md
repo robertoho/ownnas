@@ -2,6 +2,12 @@
 
 What changed in each version of the OwnNAS server. The apps say what is new in their own stores.
 
+## Unreleased
+
+### Fixed
+
+- **Updating from the web page restarts the server when something is still connected.** Over plain HTTP, the old server waited without limit for open connections, such as an AI assistant listening over MCP. It no longer answered, but never exited, so the new version did not start until the service was restarted by hand. Open connections now get 5 seconds. The update that brings this fix is still installed by the old version, so it can need `sudo systemctl restart ownnas` one last time.
+
 ## 0.9.45
 
 ### Fixed
