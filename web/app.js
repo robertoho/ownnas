@@ -2046,6 +2046,7 @@ function closePreview(force = false) {
   setupExif(null);
   // A note may have changed in the editor.
   if (notesOpen()) notesApi?.refresh();
+  if (wikiOpen()) wikiApi?.refresh();
   $("preview-body").innerHTML = "";
   $("preview-path").hidden = true;
   $("preview-path").textContent = "";
@@ -2999,6 +3000,45 @@ async function loadNotes() {
   return notesApi;
 }
 
+let wikiModule = null;
+let wikiApi = null;
+
+function wikiOpen() {
+  return document.body.classList.contains("is-wiki");
+}
+
+/// Loads the wiki on first use.
+async function wiki() {
+  wikiModule = wikiModule || await import("/assets/wiki.js");
+  wikiApi = wikiApi || wikiModule.mountWiki($("wiki-view"), {
+    api,
+    toast,
+    askText,
+    renderMarkdown,
+    canWrite: () => !!(state.me && !state.me.readonly),
+    showInFolder: (path) => openFileByPath(path).catch((err) => toast(err.message, true)),
+    openVersions: (path) => openVersions(path).catch((err) => toast(err.message, true)),
+    openPage: async (path, edit) => {
+      await openEntry({ path, name: path.split("/").pop(), dir: false, size: 0, modified: 0, kind: "text" });
+      if (edit) document.querySelector('#preview [data-editor="mode"][data-mode="edit"]')?.click();
+    },
+  });
+  return wikiApi;
+}
+
+/// The wiki page a [[link]] on `from` (a library path) leads to, or null when there is none.
+async function wikiPageNamed(name, from = "") {
+  try {
+    const list = await api("/api/wiki");
+    const inside = list.exists && from.startsWith(`${list.folder}/`) ? from.slice(list.folder.length + 1) : "";
+    const page = await api(`/api/wiki/page?topic=${encodeURIComponent(name)}&from=${encodeURIComponent(inside)}`);
+    return { topic: page.topic, inside: !!inside };
+  } catch (err) {
+    if (err.status === 404) return null;
+    throw err;
+  }
+}
+
 let remotesApi = null;
 
 function remotesOpen() {
@@ -3056,11 +3096,16 @@ async function showOAuthApproval(query) {
   dialog.showModal();
 }
 
-/// Shows what the address names: the Gallery (#gallery…), Notes (#notes…), or a folder (#/path).
+/// Shows what the address names: the Gallery (#gallery…), Notes (#notes…), the wiki (#wiki…), or a
+/// folder (#/path).
 async function route() {
   if (location.hash.startsWith("#oauth?")) {
     await showOAuthApproval(location.hash.slice("#oauth?".length));
     return;
+  }
+  if (wikiOpen() && !location.hash.startsWith("#wiki")) {
+    document.body.classList.remove("is-wiki");
+    wikiApi?.hide();
   }
   if (location.hash.startsWith("#remotes")) {
     if (galleryOpen()) {
@@ -3099,6 +3144,20 @@ async function route() {
   if (notesOpen()) {
     document.body.classList.remove("is-notes");
     notesApi?.hide();
+  }
+  if (location.hash.startsWith("#wiki")) {
+    if (galleryOpen()) {
+      document.body.classList.remove("is-gallery");
+      state.gallerySequence = null;
+      galleryApi?.hide();
+    }
+    const api = await wiki();
+    closeMenu();
+    state.selected = new Set();
+    document.body.classList.add("is-wiki");
+    $("crumbs").innerHTML = `<button type="button" data-go="">${esc(state.me.rootName || "Library")}</button><span class="muted">/</span><button type="button" aria-current="page">Wiki</button>`;
+    await api.show(location.hash);
+    return;
   }
   if (location.hash.startsWith("#gallery")) {
     const api = await gallery();
@@ -4624,6 +4683,7 @@ function renderMarkdown(source, base = "") {
     html = html.replace(/`([^`]+)`/g, "<code>$1</code>");
     html = html.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
     html = html.replace(/(^|[^*\w])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
+    html = html.replace(/(^|\s)_([^_\s](?:[^_\n]*[^_\s])?)_(?=$|[\s.,;:!?)])/g, "$1<em>$2</em>");
     // Pictures in the library, relative to the file (only the library's: the page loads nothing else).
     html = html.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (whole, alt, src) => {
       const target = markdownPath(base, unescapeHtml(src));
@@ -7370,6 +7430,10 @@ $("notes-btn").addEventListener("click", () => {
   location.hash = "#notes";
 });
 
+$("wiki-btn").addEventListener("click", () => {
+  location.hash = "#wiki";
+});
+
 $("remotes-btn").addEventListener("click", () => {
   location.hash = "#remotes";
 });
@@ -8491,9 +8555,15 @@ function findNoteNamed(notes, name) {
   return notes.find((note) => note.title.toLowerCase() === wanted) || notes.find((note) => noteStem(note.path).toLowerCase() === wanted);
 }
 
-/// Opens the note a [[link]] names, or offers to make it when there is none yet.
+/// Opens the note or wiki page a [[link]] names, or offers to make the note when there is
+/// neither. On a page of the wiki, the wiki's pages come first.
 async function openWikiLink(name) {
+  const page = await wikiPageNamed(name, state.current?.path);
+  const showPage = () => { if (closePreview()) location.hash = wikiModule.hashOf(page.topic); };
+  if (page) wikiModule = wikiModule || await import("/assets/wiki.js");
+  if (page?.inside) return showPage();
   let note = findNoteNamed(await notesByName(), name);
+  if (!note && page) return showPage();
   if (!note) {
     noteNames.at = 0;
     note = findNoteNamed(await notesByName(), name);

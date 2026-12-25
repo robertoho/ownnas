@@ -41,6 +41,7 @@ const PHOTO_UPLOAD_JS: &str = include_str!("../web/photo-upload.js");
 const THEME_JS: &str = include_str!("../web/theme.js");
 const GALLERY_JS: &str = include_str!("../web/gallery.js");
 const NOTES_JS: &str = include_str!("../web/notes.js");
+const WIKI_JS: &str = include_str!("../web/wiki.js");
 const REMOTES_JS: &str = include_str!("../web/remotes.js");
 const VIEWERS_JS: &str = include_str!("../web/viewers.js");
 const APP_JS: &str = include_str!("../web/app.js");
@@ -249,6 +250,8 @@ impl AttemptGate {
 mod ask_routes;
 #[path = "http_history.rs"]
 mod history_routes;
+#[path = "http_wiki.rs"]
+mod wiki_routes;
 pub(crate) use ask_routes::{answer_question, documents_by_meaning};
 
 pub fn new_state(
@@ -341,6 +344,7 @@ pub fn router(state: std::sync::Arc<AppState>) -> Router {
         .route("/assets/theme.js", get(theme_javascript))
         .route("/assets/gallery.js", get(gallery_javascript))
         .route("/assets/notes.js", get(notes_javascript))
+        .route("/assets/wiki.js", get(wiki_javascript))
         .route("/assets/remotes.js", get(remotes_javascript))
         .route("/assets/viewers.js", get(viewers_javascript))
         .route("/assets/vendor/three/addons/{*file}", get(three_addon))
@@ -620,6 +624,9 @@ pub fn router(state: std::sync::Arc<AppState>) -> Router {
         .route("/api/sort-folder", post(sort_folder).layer(DefaultBodyLimit::max(1024 * 1024)))
         .route("/api/rename-many", post(rename_many).layer(DefaultBodyLimit::max(16 * 1024 * 1024)))
         .route("/api/sort-folder/undo", post(sort_folder_undo).layer(DefaultBodyLimit::max(32 * 1024 * 1024)))
+        .route("/api/wiki", get(wiki_routes::pages).post(wiki_routes::create))
+        .route("/api/wiki/page", get(wiki_routes::page))
+        .route("/api/wiki/search", get(wiki_routes::search))
         .route("/api/notes", get(list_notes).post(create_note))
         .route("/api/notes/tick", post(tick_note))
         .route("/api/notes/meta", post(note_meta))
@@ -1350,6 +1357,10 @@ async fn gallery_javascript() -> impl IntoResponse {
 
 async fn notes_javascript() -> impl IntoResponse {
     app_module_javascript(NOTES_JS)
+}
+
+async fn wiki_javascript() -> impl IntoResponse {
+    app_module_javascript(WIKI_JS)
 }
 
 async fn remotes_javascript() -> impl IntoResponse {
@@ -13237,6 +13248,95 @@ mod tests {
         let files_key = listed["keys"].as_array().unwrap().iter().find(|key| key["id"] == files_id).unwrap().clone();
         assert_eq!(files_key["scopes"], json!({ "files": true, "journal": true, "organise": true, "write": true }), "writing comes with organising");
         assert_eq!(files_key["level"], "write");
+    }
+
+    #[tokio::test]
+    async fn the_wiki_shows_the_journal_to_those_who_may_see_it() {
+        let (root, data) = scratch();
+        let state = Arc::new(new_state(root.clone(), data, false, false, false, false, crate::update::UpdateConfig::default()).unwrap());
+        for folder in ["Journal/ABOX", "Journal/Private", "Journal/Log/2026", "Other"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        std::fs::write(root.join("Journal/ABOX/Kamery.md"), "---\nkind: project\nstatus: active\nlabels: [CCTV]\n---\n\n# Kamery\n\n## Summary\n\nCameras at the washes, see [[Panele]], [[Nowhere]] and [[Private/Keys]].\n").unwrap();
+        std::fs::write(root.join("Journal/ABOX/Panele.md"), "# Panele\n\nPanels, with [[ABOX/Kamery|cameras]].\n").unwrap();
+        std::fs::write(root.join("Journal/Private/Keys.md"), "# Keys\n\nHidden words about [[ABOX/Kamery]].\n").unwrap();
+        std::fs::write(root.join("Journal/Log/2026/2026-12-25.md"), "# Friday\n\n## 10:00 · bot\n\nLooked at them.\n\nTopics: [[ABOX/Kamery]]\n").unwrap();
+        std::fs::write(root.join("Other/outside.md"), "# Outside\n").unwrap();
+        {
+            let mut conn = state.db.lock().unwrap();
+            db::create_user(&conn, "ada", "longenough").unwrap();
+            db::create_user(&conn, "bo", "longenough").unwrap();
+            db::set_user_folders(&mut conn, "bo", Some(&[db::UserFolder { path: "Journal/ABOX".into(), read_only: true }])).unwrap();
+            db::log_event(&conn, None, "agent: Claude", "agent-journal", "Journal/ABOX/Panele.md").unwrap();
+        }
+        let app = router(state.clone());
+        let sign_in = |name: &'static str| {
+            let app = app.clone();
+            async move {
+                let login = Request::builder().method("POST").uri("/api/login").header("content-type", "application/json").header("x-ownnas", "1")
+                    .body(Body::from(json!({ "username": name, "password": "longenough" }).to_string())).unwrap();
+                let response = app.oneshot(login).await.unwrap();
+                response.headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string()
+            }
+        };
+        let (ada, bo) = (sign_in("ada").await, sign_in("bo").await);
+        let call = |cookie: &str, uri: &str, body: Option<serde_json::Value>| {
+            let request = Request::builder().method(if body.is_some() { "POST" } else { "GET" }).uri(uri).header("cookie", cookie).header("x-ownnas", "1").header("content-type", "application/json");
+            let answer = app.clone().oneshot(request.body(body.map_or_else(Body::empty, |body| Body::from(body.to_string()))).unwrap());
+            async move {
+                let response = answer.await.unwrap();
+                (response.status(), serde_json::from_slice::<serde_json::Value>(&body_bytes(response).await).unwrap_or_default())
+            }
+        };
+        let topics = |list: &serde_json::Value| {
+            let mut topics: Vec<String> = list["pages"].as_array().unwrap().iter().map(|page| page["topic"].as_str().unwrap().to_string()).collect();
+            topics.sort();
+            topics
+        };
+
+        let (_, all) = call(&ada, "/api/wiki", None).await;
+        assert_eq!(topics(&all), ["ABOX/Kamery", "ABOX/Panele", "Private/Keys"]);
+        assert_eq!(all["days"], json!(["2026-12-25"]));
+        let named = |topic: &str| all["pages"].as_array().unwrap().iter().find(|page| page["topic"] == topic).unwrap().clone();
+        assert_eq!((named("ABOX/Kamery")["linkedFrom"].clone(), named("ABOX/Kamery")["kind"].clone()), (json!(2), json!("project")), "the log is not counted");
+        assert_eq!(named("ABOX/Panele")["by"], "Claude");
+        assert!(named("ABOX/Kamery")["by"].is_null(), "nobody known");
+
+        let (_, page) = call(&ada, "/api/wiki/page?topic=ABOX%2FKamery", None).await;
+        assert_eq!(page["links"], json!({ "Panele": "ABOX/Panele", "Nowhere": null, "Private/Keys": "Private/Keys" }));
+        assert_eq!(page["linkedFrom"], json!([{ "title": "Keys", "topic": "Private/Keys" }, { "title": "Panele", "topic": "ABOX/Panele" }]));
+        assert_eq!(page["days"], json!(["2026-12-25"]));
+        assert_eq!(call(&ada, "/api/wiki/page?topic=2026-12-25", None).await.1["log"], true);
+        for outside in ["Nowhere", "..%2FOther%2Foutside", "%2Fetc%2Fpasswd", ""] {
+            assert_eq!(call(&ada, &format!("/api/wiki/page?topic={outside}"), None).await.0, StatusCode::NOT_FOUND, "{outside}");
+        }
+        let (_, found) = call(&ada, "/api/wiki/search?q=hidden", None).await;
+        assert_eq!(found["found"][0]["topic"], "Private/Keys");
+
+        // An account kept to one area sees nothing of the others, not even that they link to it.
+        let (_, list) = call(&bo, "/api/wiki", None).await;
+        assert_eq!((topics(&list), list["days"].clone()), (vec!["ABOX/Kamery".to_string(), "ABOX/Panele".to_string()], json!([])));
+        let (_, page) = call(&bo, "/api/wiki/page?topic=ABOX%2FKamery", None).await;
+        assert_eq!((page["linkedFrom"].as_array().unwrap().len(), page["days"].clone()), (1, json!([])));
+        assert!(page["links"]["Private/Keys"].is_null());
+        assert_eq!(call(&bo, "/api/wiki/page?topic=Private%2FKeys", None).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(call(&bo, "/api/wiki/search?q=hidden", None).await.1["found"], json!([]));
+        assert_eq!(call(&bo, "/api/wiki", Some(json!({ "topic": "ABOX/New" }))).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&bo, "/api/wiki", Some(json!({ "topic": "Private/New" }))).await.0, StatusCode::NOT_FOUND);
+        assert!(!root.join("Journal/ABOX/New.md").exists() && !root.join("Journal/Private/New.md").exists());
+
+        // Starting a page, in a new area too; never over one that is there, nor outside.
+        let (status, made) = call(&ada, "/api/wiki", Some(json!({ "topic": "Projects/Garden" }))).await;
+        assert_eq!((status, made["path"].as_str()), (StatusCode::OK, Some("Journal/Projects/Garden.md")));
+        assert!(std::fs::read_to_string(root.join("Journal/Projects/Garden.md")).unwrap().starts_with("---\nkind: project\nstatus: active\n"));
+        assert_eq!(call(&ada, "/api/wiki/page?topic=Garden", None).await.1["by"], "ada");
+        let before = std::fs::read(root.join("Journal/ABOX/Kamery.md")).unwrap();
+        assert_eq!(call(&ada, "/api/wiki", Some(json!({ "topic": "ABOX/Kamery" }))).await.0, StatusCode::CONFLICT);
+        assert_eq!(std::fs::read(root.join("Journal/ABOX/Kamery.md")).unwrap(), before);
+        for bad in ["", "../Other/x", "Log/2026/x", "a/b/c/d/e"] {
+            assert_eq!(call(&ada, "/api/wiki", Some(json!({ "topic": bad }))).await.0, StatusCode::BAD_REQUEST, "{bad}");
+        }
+        assert_eq!(app.clone().oneshot(Request::builder().uri("/api/wiki").body(Body::empty()).unwrap()).await.unwrap().status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

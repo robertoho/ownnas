@@ -2,6 +2,18 @@
 
 What changed in each version of the OwnNAS server. The apps say what is new in their own stores.
 
+## Unreleased
+
+### Added
+
+- **Wiki.** The book button at the top shows the journal your agents keep as pages to browse: a home with the areas, what changed lately and by whom, and the latest days of the log; each page with its links, what links to it, where the log mentions it and its contents; and a search over all of it that needs no accents. A link to a page not written yet is red, and starts it. The pages stay Markdown files in the Journal folder, with their history. An account limited to some folders sees only the pages in them.
+
+### Fixed
+
+- `[[Links]]` between journal pages open the page. Before, the web app looked for a note with that name and offered to make one.
+- `journal_topics` gives what a page says as its summary, not the line with who wrote it.
+- Text between underscores (`_like this_`) shows in italics.
+
 ## 0.9.46
 
 ### Fixed

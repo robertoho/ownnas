@@ -386,6 +386,11 @@ pub const ROUTES: &[(&str, &str, Fields)] = {
         ("GET", "/api/workspaces", &[]),
         ("POST", "/api/workspaces/membership", &[("b:paths[]", Read)]),
         ("POST", "/api/workspaces/folder-membership", &[("b:folders[]", Read)]),
+        // The wiki: the journal's pages, those the account may see (the handlers check).
+        ("GET", "/api/wiki", &[]),
+        ("POST", "/api/wiki", &[]),
+        ("GET", "/api/wiki/page", &[]),
+        ("GET", "/api/wiki/search", &[]),
         // Notes: in the notes folder, if the account may use it (the handlers check).
         ("GET", "/api/notes", &[]),
         ("POST", "/api/notes", &[]),

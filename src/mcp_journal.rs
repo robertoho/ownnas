@@ -26,7 +26,7 @@ use std::sync::Arc;
 pub const SETTING: &str = "journal_folder";
 pub const DEFAULT_FOLDER: &str = "Journal";
 /// The daily log's folder inside the journal.
-const LOG: &str = "Log";
+pub(crate) const LOG: &str = "Log";
 /// What is read of one page, and of the whole journal, for a search.
 const MOST_PAGE: u64 = 512 * 1024;
 const MOST_FILES: usize = 5000;
@@ -186,7 +186,7 @@ async fn place(state: &Arc<AppState>, key: &AgentKey) -> Result<agent_keys::Allo
 
 /// A topic as given ("Projects/OwnNAS", "projects/ownnas.md") as a path inside the journal, or
 /// why it cannot be one.
-fn topic_path(topic: &str) -> Result<String, Stop> {
+pub(crate) fn topic_path(topic: &str) -> Result<String, Stop> {
     let topic = topic.trim().trim_matches('/');
     let topic = topic.strip_suffix(".md").unwrap_or(topic);
     let parts: Vec<&str> = topic.split('/').map(str::trim).collect();
@@ -209,12 +209,12 @@ fn day_path(day: chrono::NaiveDate) -> String {
 
 /// A topic page's header (YAML front matter of a few plain fields) and the rest.
 #[derive(Default, Debug, PartialEq)]
-struct Header {
+pub(crate) struct Header {
     fields: Vec<(String, String)>,
 }
 
 impl Header {
-    fn get(&self, name: &str) -> Option<&str> {
+    pub(crate) fn get(&self, name: &str) -> Option<&str> {
         self.fields.iter().find(|(field, _)| field == name).map(|(_, value)| value.as_str())
     }
 
@@ -225,7 +225,7 @@ impl Header {
         }
     }
 
-    fn labels(&self) -> Vec<String> {
+    pub(crate) fn labels(&self) -> Vec<String> {
         self.get("labels").map(|value| value.trim().trim_start_matches('[').trim_end_matches(']').split(',').map(|label| label.trim().trim_matches(['"', '\'']).to_string()).filter(|label| !label.is_empty()).collect()).unwrap_or_default()
     }
 
@@ -242,7 +242,7 @@ impl Header {
     }
 }
 
-fn split_header(text: &str) -> (Header, &str) {
+pub(crate) fn split_header(text: &str) -> (Header, &str) {
     let Some(rest) = text.strip_prefix("---\n").or_else(|| text.strip_prefix("---\r\n")) else {
         return (Header::default(), text);
     };
@@ -261,7 +261,7 @@ fn split_header(text: &str) -> (Header, &str) {
 }
 
 /// The page's title: its first heading, or the topic's last name.
-fn title_of(body: &str, rel: &str) -> String {
+pub(crate) fn title_of(body: &str, rel: &str) -> String {
     body.lines()
         .find_map(|line| line.strip_prefix("# ").map(|title| title.trim().to_string()))
         .unwrap_or_else(|| rel.rsplit('/').next().unwrap_or(rel).trim_end_matches(".md").to_string())
@@ -348,7 +348,7 @@ fn remembered(existing: Option<&str>, rel: &str, section_name: &str, text: &str,
 }
 
 /// A top folder's name as a kind: "Projects" → "project", "Learning" → "learning".
-fn kind_of(top: &str) -> String {
+pub(crate) fn kind_of(top: &str) -> String {
     let lower = top.trim().to_lowercase();
     match lower.strip_suffix("ies") {
         Some(stem) if !stem.is_empty() => format!("{stem}y"),
@@ -356,14 +356,32 @@ fn kind_of(top: &str) -> String {
     }
 }
 
+/// What a page is about: its header's kind, or its top folder's.
+pub(crate) fn page_kind(header: &Header, rel: &str) -> String {
+    header.get("kind").map(str::to_string).or_else(|| rel.split_once('/').map(|(top, _)| kind_of(top))).unwrap_or_else(|| "topic".to_string())
+}
+
+/// The start of what a page says: its Summary, or its first words. The line that says who wrote
+/// an entry and when ("_2026-12-25, Gemini:_") is not part of it.
+pub(crate) fn summary_of(body: &str) -> String {
+    let stamp = |line: &str| line.starts_with('_') && line.ends_with(":_") && line.get(1..11).is_some_and(|day| chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").is_ok());
+    let said = |text: &str| text.lines().map(str::trim).find(|line| !line.is_empty() && !line.starts_with('#') && !stamp(line)).map(str::to_string);
+    section(body, "Summary").and_then(said).or_else(|| said(body)).map(|line| first_line(&line, 200)).unwrap_or_default()
+}
+
 // ---- Reading ----
 
-/// The Markdown pages in the journal (each with its path inside it), the key's exclusions left
-/// out. Links are not followed.
+/// The Markdown pages a key may read, its exclusions left out.
 fn pages(root: &Path, key: &AgentKey, journal: &agent_keys::Allowed, with_log: bool) -> Vec<(String, PathBuf)> {
     let scope = key.scope();
+    pages_in(&journal.full, with_log, &|rel| agent_keys::check(root, &scope, &format!("{}/{rel}", journal.rel)).is_some())
+}
+
+/// The Markdown pages in the journal (each with its path inside it) that `reaches` accepts.
+/// Links are not followed.
+pub(crate) fn pages_in(full: &Path, with_log: bool, reaches: &dyn Fn(&str) -> bool) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
-    let mut queue = vec![(String::new(), journal.full.clone())];
+    let mut queue = vec![(String::new(), full.to_path_buf())];
     while let Some((inside, dir)) = queue.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         for entry in entries.flatten() {
@@ -379,8 +397,7 @@ fn pages(root: &Path, key: &AgentKey, journal: &agent_keys::Allowed, with_log: b
                 }
                 queue.push((rel, entry.path()));
             } else if kind.is_file() && name.to_lowercase().ends_with(".md") {
-                let library = format!("{}/{rel}", journal.rel);
-                if agent_keys::check(root, &scope, &library).is_some() {
+                if reaches(&rel) {
                     out.push((rel, entry.path()));
                 }
             }
@@ -392,23 +409,23 @@ fn pages(root: &Path, key: &AgentKey, journal: &agent_keys::Allowed, with_log: b
     out
 }
 
-fn read_page(full: &Path) -> Option<String> {
+pub(crate) fn read_page(full: &Path) -> Option<String> {
     use std::io::Read;
     let mut text = String::new();
     std::fs::File::open(full).ok()?.take(MOST_PAGE).read_to_string(&mut text).ok()?;
     Some(text)
 }
 
-fn modified(full: &Path) -> i64 {
+pub(crate) fn modified(full: &Path) -> i64 {
     std::fs::metadata(full).and_then(|meta| meta.modified()).ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |since| since.as_secs() as i64)
 }
 
-fn is_log(rel: &str) -> bool {
+pub(crate) fn is_log(rel: &str) -> bool {
     rel.split('/').next().is_some_and(|top| top.eq_ignore_ascii_case(LOG))
 }
 
 /// A page's name to read it again: the topic ("Projects/OwnNAS"), or the day of a log file.
-fn handle(rel: &str) -> String {
+pub(crate) fn handle(rel: &str) -> String {
     let stem = rel.trim_end_matches(".md");
     if is_log(rel) {
         stem.rsplit('/').next().unwrap_or(stem).to_string()
@@ -438,14 +455,11 @@ async fn topics(state: &Arc<AppState>, key: &AgentKey, kind: &str) -> Result<Vec
             let Some(text) = read_page(&full) else { continue };
             let (header, body) = split_header(&text);
             let top = rel.split_once('/').map(|(top, _)| top.to_string());
-            let page_kind = header.get("kind").map(str::to_string).or_else(|| top.as_deref().map(kind_of)).unwrap_or_else(|| "topic".to_string());
+            let page_kind = page_kind(&header, &rel);
             if !kind.is_empty() && page_kind.to_lowercase() != kind && top.as_deref().is_none_or(|top| top.to_lowercase() != kind && kind_of(top) != kind) {
                 continue;
             }
-            let summary = section(body, "Summary")
-                .or_else(|| body.split("\n\n").map(str::trim).find(|part| !part.is_empty() && !part.starts_with('#')))
-                .map(|text| first_line(text, 200))
-                .unwrap_or_default();
+            let summary = summary_of(body);
             let when = modified(&full);
             found.push((when, json!({
                 "topic": handle(&rel),
@@ -482,10 +496,60 @@ async fn read(state: &Arc<AppState>, key: &AgentKey, topic: &str) -> Result<Vec<
     ])
 }
 
+/// The words of a search, as pages are searched for them: without accents and case.
+pub(crate) fn words_of(query: &str) -> Vec<String> {
+    crate::folder_notes::fold(query).split(|c: char| !c.is_alphanumeric()).filter(|word| word.chars().count() >= 2).map(str::to_string).collect()
+}
+
 /// Pages that have the words, best first: how many of the words each has, then how often, then
 /// the newest; with the passages (paragraphs) that have the most of them.
+pub(crate) fn find(pages: Vec<(String, PathBuf)>, words: &[String], limit: usize) -> Value {
+    let mut hits: Vec<(usize, usize, i64, Value)> = Vec::new();
+    for (rel, full) in pages {
+        let Some(text) = read_page(&full) else { continue };
+        let (header, body) = split_header(&text);
+        // Who wrote an entry, and when, is not what it is about.
+        let folded = crate::folder_notes::fold(&format!("{} {}", header.labels().join(" "), searchable(body)));
+        let has: Vec<&String> = words.iter().filter(|word| folded.contains(word.as_str())).collect();
+        if has.is_empty() {
+            continue;
+        }
+        let count: usize = has.iter().map(|word| folded.matches(word.as_str()).count()).sum();
+        let mut passages: Vec<(usize, &str)> = body
+            .split("\n\n")
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(|part| {
+                let folded = crate::folder_notes::fold(&searchable(part));
+                // Headings only when nothing else matches.
+                let score = words.iter().filter(|word| folded.contains(word.as_str())).count();
+                (if part.starts_with('#') { score.min(1) } else { score * 2 }, part)
+            })
+            .filter(|(score, _)| *score > 0)
+            .collect();
+        passages.sort_by(|a, b| b.0.cmp(&a.0));
+        let passages: Vec<String> = passages.into_iter().take(3).map(|(_, part)| {
+            let mut short: String = part.chars().take(400).collect();
+            if part.chars().count() > 400 {
+                short.push('…');
+            }
+            short
+        }).collect();
+        let log = is_log(&rel);
+        hits.push((has.len(), count, modified(&full), json!({
+            "topic": handle(&rel),
+            "kind": if log { "log" } else { header.get("kind").unwrap_or("topic") },
+            "title": if log { handle(&rel) } else { title_of(body, &rel) },
+            "passages": passages,
+        })));
+    }
+    hits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)));
+    let more = hits.len() > limit;
+    json!({ "more": more, "found": hits.into_iter().take(limit).map(|hit| hit.3).collect::<Vec<_>>() })
+}
+
 async fn recall(state: &Arc<AppState>, key: &AgentKey, query: &str, limit: u64, with_log: bool) -> Result<Vec<Value>, Stop> {
-    let words: Vec<String> = crate::folder_notes::fold(query).split(|c: char| !c.is_alphanumeric()).filter(|word| word.chars().count() >= 2).map(str::to_string).collect();
+    let words = words_of(query);
     if words.is_empty() {
         return failed("Give some words to look for.");
     }
@@ -493,48 +557,7 @@ async fn recall(state: &Arc<AppState>, key: &AgentKey, query: &str, limit: u64, 
     let journal = place(state, key).await?;
     let (root, key) = (state.root.clone(), key.clone());
     let answer = blocking(move || {
-        let mut hits: Vec<(usize, usize, i64, Value)> = Vec::new();
-        for (rel, full) in pages(&root, &key, &journal, with_log) {
-            let Some(text) = read_page(&full) else { continue };
-            let (header, body) = split_header(&text);
-            // Who wrote an entry, and when, is not what it is about.
-            let folded = crate::folder_notes::fold(&format!("{} {}", header.labels().join(" "), searchable(body)));
-            let has: Vec<&String> = words.iter().filter(|word| folded.contains(word.as_str())).collect();
-            if has.is_empty() {
-                continue;
-            }
-            let count: usize = has.iter().map(|word| folded.matches(word.as_str()).count()).sum();
-            let mut passages: Vec<(usize, &str)> = body
-                .split("\n\n")
-                .map(str::trim)
-                .filter(|part| !part.is_empty())
-                .map(|part| {
-                    let folded = crate::folder_notes::fold(&searchable(part));
-                    // Headings only when nothing else matches.
-                    let score = words.iter().filter(|word| folded.contains(word.as_str())).count();
-                    (if part.starts_with('#') { score.min(1) } else { score * 2 }, part)
-                })
-                .filter(|(score, _)| *score > 0)
-                .collect();
-            passages.sort_by(|a, b| b.0.cmp(&a.0));
-            let passages: Vec<String> = passages.into_iter().take(3).map(|(_, part)| {
-                let mut short: String = part.chars().take(400).collect();
-                if part.chars().count() > 400 {
-                    short.push('…');
-                }
-                short
-            }).collect();
-            let log = is_log(&rel);
-            hits.push((has.len(), count, modified(&full), json!({
-                "topic": handle(&rel),
-                "kind": if log { "log" } else { header.get("kind").unwrap_or("topic") },
-                "title": if log { handle(&rel) } else { title_of(body, &rel) },
-                "passages": passages,
-            })));
-        }
-        hits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)));
-        let more = hits.len() > limit;
-        Ok(json!({ "more": more, "found": hits.into_iter().take(limit).map(|hit| hit.3).collect::<Vec<_>>() }))
+        Ok(find(pages(&root, &key, &journal, with_log), &words, limit))
     })
     .await?;
     Ok(as_text(&answer))
@@ -649,6 +672,13 @@ mod tests {
         assert_eq!(handle("Projects/OwnNAS.md"), "Projects/OwnNAS");
         assert_eq!(handle("Log/2026/2026-11-28.md"), "2026-11-28");
         assert_eq!((kind_of("Projects"), kind_of("Analytics"), kind_of("Learning"), kind_of("Studies"), kind_of("Business")), ("project".into(), "analytic".into(), "learning".into(), "study".into(), "business".into()));
+    }
+
+    #[test]
+    fn a_summary_is_what_the_page_says() {
+        assert_eq!(summary_of("# Bridge\n\n## Progress\n\n_2026-12-25, Gemini:_\n\nThe camera streams.\n"), "The camera streams.", "not who wrote it");
+        assert_eq!(summary_of("# Bridge\n\nIntro.\n\n## Summary\n\nA camera bridge.\n\n## Notes\n\nMore.\n"), "A camera bridge.");
+        assert_eq!(summary_of("# Bridge\n\n## Summary\n\n"), "");
     }
 
     #[test]
