@@ -2,6 +2,17 @@
 
 What changed in each version of the OwnNAS server. The apps say what is new in their own stores.
 
+## Unreleased
+
+### Added
+
+- **Rename wiki pages.** A page of the wiki has a **Rename** button, which also moves it to another area. The links to it follow, on other pages and in the log, and each changed page keeps its earlier version. Agents have `journal_move` for it, which can also put a page merged into another one in the Trash; both can be undone in Settings → Agents.
+- **Worth tidying.** At the end of the wiki's home: links to pages not written yet, pages with the same name, and pages that are empty, long, not linked to any other, or active but not changed for 90 days. Agents see the same with `journal_check`.
+
+### Fixed
+
+- Renaming or moving a journal page, or a folder of them, in the file browser no longer breaks the `[[links]]` to it.
+
 ## 0.9.48
 
 ### Added

@@ -390,6 +390,7 @@ pub const ROUTES: &[(&str, &str, Fields)] = {
         ("GET", "/api/wiki", &[]),
         ("POST", "/api/wiki", &[]),
         ("GET", "/api/wiki/page", &[]),
+        ("POST", "/api/wiki/move", &[]),
         ("GET", "/api/wiki/search", &[]),
         // Notes: in the notes folder, if the account may use it (the handlers check).
         ("GET", "/api/notes", &[]),

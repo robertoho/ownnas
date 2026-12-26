@@ -4995,6 +4995,11 @@ body.is-wiki .fab-menu { display: none; }
 .wiki-main .wiki-card:hover, .wiki-main .wiki-card:focus-visible { border-color: var(--accent); }
 .wiki-card-text { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; font-size: 0.83rem; overflow-wrap: anywhere; }
 .wiki-status { justify-self: start; padding: 0 0.45rem; border: 1px solid var(--line); border-radius: 999px; font-size: 0.75rem; }
+.wiki-check summary { cursor: pointer; font-size: 1.05rem; font-weight: 700; }
+.wiki-check summary .muted { font-weight: normal; }
+.wiki-check h3 { margin: 0.9rem 0 0.25rem; font-size: 0.87rem; }
+.wiki-check ul { margin: 0; padding-left: 1.2rem; font-size: 0.87rem; }
+.wiki-check li { padding: 0.15rem 0; overflow-wrap: anywhere; }
 .wiki-days { display: grid; grid-template-columns: repeat(auto-fill, minmax(13rem, 1fr)); gap: 0.3rem 1rem; }
 .wiki-page { display: grid; grid-template-columns: minmax(0, 46rem) 14rem; gap: 1rem 2.5rem; align-items: start; }
 .wiki-page.is-alone { grid-template-columns: minmax(0, 46rem); }

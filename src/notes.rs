@@ -313,6 +313,12 @@ pub fn set_matter(text: &str, changes: &[(&str, Option<&str>)]) -> String {
 /// The text with `[[old]]` links (also `[[old|shown]]` and `[[old#part]]`, in any case) pointing
 /// to `new`; `None` when there are none.
 pub fn relink(text: &str, old: &str, new: &str) -> Option<String> {
+    relink_with(text, &|target| target.eq_ignore_ascii_case(old.trim()).then(|| new.to_string()))
+}
+
+/// Points each `[[link]]` to what `to` gives for its target (kept when `None`); its `|alias` and
+/// `#heading` stay. The new text, or `None` when no link changed.
+pub fn relink_with(text: &str, to: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     let mut changed = false;
@@ -325,8 +331,9 @@ pub fn relink(text: &str, old: &str, new: &str) -> Option<String> {
         };
         let inner = &after[..end];
         let cut = inner.find(['|', '#']).unwrap_or(inner.len());
-        if !inner.contains('\n') && inner[..cut].trim().eq_ignore_ascii_case(old.trim()) {
-            out.push_str(new);
+        let target = inner[..cut].trim();
+        if let Some(new) = (!inner.contains('\n') && !target.is_empty()).then(|| to(target)).flatten() {
+            out.push_str(&new);
             out.push_str(&inner[cut..]);
             changed = true;
         } else {

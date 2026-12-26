@@ -77,7 +77,7 @@ pub fn reaches(state: &AppState, key: &AgentKey) -> bool {
 pub fn instructions(state: &AppState, key: &AgentKey) -> String {
     let folder = folder(state);
     let writes = if key.can_journal() {
-        " Keep it up to date: when you start on something, call journal_recall (or journal_read for its topic) to see what is known; when you finish, or something worth keeping happens (a decision, progress, a result, a fact the user will want later), call journal_log with a few lines about it, and journal_remember to update the topic page (its Summary, Progress, Decisions or Next steps). Look for the page with journal_topics before you start a new one, link pages to each other as [[Projects/OwnNAS]], and tidy a page that has grown hard to read with journal_rewrite. Record what matters later, not chit-chat, and never secrets such as passwords or keys."
+        " Keep it up to date: when you start on something, call journal_recall (or journal_read for its topic) to see what is known; when you finish, or something worth keeping happens (a decision, progress, a result, a fact the user will want later), call journal_log with a few lines about it, and journal_remember to update the topic page (its Summary, Progress, Decisions or Next steps). Look for the page with journal_topics before you start a new one, link pages to each other as [[Projects/OwnNAS]], tidy a page that has grown hard to read with journal_rewrite, and rename one with journal_move, so the links to it follow. When the user asks you to tidy the journal, start with journal_check. Record what matters later, not chit-chat, and never secrets such as passwords or keys."
     } else {
         " This key can read it, not add to it."
     };
@@ -114,6 +114,13 @@ pub fn read_tools() -> Vec<Value> {
             "inputSchema": { "type": "object", "properties": {
                 "topic": { "type": "string", "description": "A topic such as \"Projects/OwnNAS\", or a day as YYYY-MM-DD." },
             }, "required": ["topic"] },
+            "annotations": read_only,
+        }),
+        json!({
+            "name": "journal_check",
+            "title": "Check the journal's pages",
+            "description": "Lists what in the journal's topic pages may need tidying: missing ([[links]] to pages that are not there, the pages they are on, and pages with a name like it), same (pages of one name, perhaps about one thing), alone (pages that link to no other and that none links to), empty (nothing written yet), long (hard to read as one page) and quiet (active, but not changed for 90 days). These are hints: look at the pages before changing any, and ask the user before merging pages or changing a status. Mend with journal_rewrite, journal_remember and journal_move.",
+            "inputSchema": { "type": "object", "properties": {} },
             "annotations": read_only,
         }),
     ]
@@ -161,15 +168,27 @@ pub fn write_tools() -> Vec<Value> {
             }, "required": ["topic", "text"] },
             "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false },
         }),
+        json!({
+            "name": "journal_move",
+            "title": "Rename or merge a journal page",
+            "description": "Gives a topic page of the user's journal another name or area; the [[links]] to it, in the pages and the log, follow. To merge two pages: first write what both say into the one that stays with journal_rewrite, then call this with the other as topic, the one that stays as new_topic, merged: true and the version journal_read returned for the other: it goes to the Trash, and the links to it lead to the one that stays.",
+            "inputSchema": { "type": "object", "properties": {
+                "topic": { "type": "string", "description": "The page's topic now, such as \"ABOX/DisplayLED\"." },
+                "new_topic": { "type": "string", "description": "The topic it is to have, or the page it was merged into." },
+                "merged": { "type": "boolean", "description": "new_topic is there already and says all this page did." },
+                "version": { "type": "string", "description": "With merged: the version journal_read returned for the page that goes." },
+            }, "required": ["topic", "new_topic"] },
+            "annotations": adds,
+        }),
     ]
 }
 
 pub fn is_write(name: &str) -> bool {
-    matches!(name, "journal_log" | "journal_remember" | "journal_rewrite")
+    matches!(name, "journal_log" | "journal_remember" | "journal_rewrite" | "journal_move")
 }
 
 pub fn is_read(name: &str) -> bool {
-    matches!(name, "journal_recall" | "journal_topics" | "journal_read")
+    matches!(name, "journal_recall" | "journal_topics" | "journal_read" | "journal_check")
 }
 
 /// One line about a change, for the person approving or undoing it.
@@ -177,8 +196,14 @@ pub(crate) fn summarize(name: &str, args: &Args<'_>) -> String {
     match name {
         "journal_log" => format!("Journal log: {}", first_line(&args.text("text"), 80)),
         "journal_rewrite" => format!("Journal: rewrite {}", args.text("topic").trim()),
+        "journal_move" if merged(args) => format!("Journal: merge {} into {}", args.text("topic").trim(), args.text("new_topic").trim()),
+        "journal_move" => format!("Journal: move {} to {}", args.text("topic").trim(), args.text("new_topic").trim()),
         _ => format!("Journal: {} › {}", args.text("topic").trim(), args.text("section").trim()),
     }
+}
+
+fn merged(args: &Args<'_>) -> bool {
+    args.raw().get("merged").and_then(Value::as_bool).unwrap_or(false)
 }
 
 fn first_line(text: &str, most: usize) -> String {
@@ -354,13 +379,29 @@ fn rewritten(existing: Option<&str>, rel: &str, text: &str, status: Option<&str>
     page
 }
 
+/// A page whose heading was its old name, with the new one; `None` when its heading says
+/// something else.
+pub(crate) fn retitled(text: &str, old: &str, new: &str) -> Option<String> {
+    let body = split_header(text).1;
+    let start = text.len() - body.len();
+    let mut at = start;
+    for line in body.split_inclusive('\n') {
+        if let Some(title) = line.strip_prefix("# ") {
+            let title = title.trim_end();
+            return (title.trim() == old && old != new).then(|| format!("{}# {new}{}", &text[..at], &text[at + 2 + title.len()..]));
+        }
+        at += line.len();
+    }
+    None
+}
+
 /// The names of a page's sections.
 fn sections(text: &str) -> Vec<String> {
     split_header(text).1.lines().filter_map(|line| line.strip_prefix("## ")).map(|name| name.trim().to_string()).collect()
 }
 
 /// A page's version, to tell whether it changed since it was read.
-fn version_of(bytes: &[u8]) -> String {
+pub(crate) fn version_of(bytes: &[u8]) -> String {
     crate::mcp_write::fingerprint(bytes)[..8].iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
@@ -502,6 +543,7 @@ pub(crate) async fn call(state: &Arc<AppState>, key: &AgentKey, name: &str, args
     let key = &key_for(state, key);
     Some(match name {
         "journal_recall" => recall(state, key, &args.text("query"), args.number("limit").unwrap_or(10), args.raw().get("log").and_then(Value::as_bool).unwrap_or(true)).await,
+        "journal_check" => check_pages(state, key).await,
         "journal_topics" => topics(state, key, &args.text("kind")).await,
         _ => read(state, key, &args.text("topic")).await,
     })
@@ -538,6 +580,19 @@ async fn topics(state: &Arc<AppState>, key: &AgentKey, kind: &str) -> Result<Vec
     })
     .await?;
     Ok(as_text(&list))
+}
+
+/// What in the pages this key reaches may need tidying.
+async fn check_pages(state: &Arc<AppState>, key: &AgentKey) -> Result<Vec<Value>, Stop> {
+    let journal = place(state, key).await?;
+    let (root, key) = (state.root.clone(), key.clone());
+    let found = blocking(move || {
+        let all: Vec<crate::wiki::Page> = pages(&root, &key, &journal, false).into_iter().filter_map(|(rel, full)| crate::wiki::read(rel, &full)).collect();
+        let names = crate::wiki::Names::new(&journal.rel, &all);
+        Ok(crate::wiki::check(&all, &names, chrono::Local::now().date_naive()))
+    })
+    .await?;
+    Ok(as_text(&found))
 }
 
 async fn read(state: &Arc<AppState>, key: &AgentKey, topic: &str) -> Result<Vec<Value>, Stop> {
@@ -732,7 +787,82 @@ struct Writing {
 /// Whether the change can be made as things are now, before it is left for a person to approve:
 /// the agent hears at once that the page changed, or is there under another topic.
 pub(crate) async fn check(state: &Arc<AppState>, key: &AgentKey, name: &str, args: &Args<'_>) -> Result<(), Stop> {
-    prepare(state, &key_for(state, key), name, args).await.map(|_| ())
+    let key = &key_for(state, key);
+    if name == "journal_move" {
+        return moving(state, key, args).await.map(|_| ());
+    }
+    prepare(state, key, name, args).await.map(|_| ())
+}
+
+/// A page about to move: from where and to where (inside the journal), or into which page.
+struct Moving {
+    journal: agent_keys::Allowed,
+    from: String,
+    to: String,
+    merge: bool,
+}
+
+async fn moving(state: &Arc<AppState>, key: &AgentKey, args: &Args<'_>) -> Result<Moving, Stop> {
+    let (from, to, merge, version) = (topic_path(&args.text("topic"))?, topic_path(&args.text("new_topic"))?, merged(args), args.text("version"));
+    let journal = place(state, key).await?;
+    let (worker, key) = (state.clone(), key.clone());
+    blocking(move || {
+        let here: Vec<String> = pages(&worker.root, &key, &journal, false).into_iter().map(|(rel, _)| rel).collect();
+        let find = |wanted: &str| here.iter().filter(|rel| rel.to_lowercase() == wanted.to_lowercase()).max_by_key(|rel| *rel == wanted).cloned();
+        let from = find(&from).ok_or_else(|| Stop::Failed(format!("There is no page \"{}\" in the journal. journal_topics lists them.", handle(&from))))?;
+        let library = format!("{}/{from}", journal.rel);
+        if let Some(there) = find(&to) {
+            if there == from {
+                return failed("That is the page's name already.");
+            }
+            if !merge {
+                return Err(Stop::Failed(format!("Nothing was moved: there is a page \"{}\" already. If both are about one thing, write what they say into it with journal_rewrite, then call this again with merged: true and the version of the page that goes.", handle(&there))));
+            }
+            let text = existing_page(&journal, &from)?.unwrap_or_default();
+            if version.trim() != version_of(text.as_bytes()) {
+                return failed("Give the version journal_read returned for the page that goes. If it is another one now, the page changed since: read it again, so nothing it says is lost.");
+            }
+            let conn = worker.db.lock().unwrap_or_else(|err| err.into_inner());
+            if crate::db::deletion_blocker(&conn, &library).map_err(Stop::Failed)?.is_some() {
+                return failed("That page is protected from deletion. Leave it where it is.");
+            }
+            return Ok(Moving { journal, from, to: there, merge });
+        }
+        if merge {
+            return Err(Stop::Failed(format!("There is no page \"{}\" to merge into. Write it with journal_rewrite first.", handle(&to))));
+        }
+        // The folder it goes to, or the closest one there, is one the key reaches: what is there
+        // and out of its reach is not told apart from what may not be.
+        let mut parent = to.as_str();
+        while let Some((above, _)) = parent.rsplit_once('/') {
+            parent = above;
+            if std::fs::symlink_metadata(journal.full.join(above)).is_ok() {
+                agent_keys::check(&worker.root, &key.scope(), &format!("{}/{above}", journal.rel)).filter(|found| found.full.is_dir()).ok_or(Stop::Refused)?;
+                break;
+            }
+        }
+        if std::fs::symlink_metadata(journal.full.join(&to)).is_ok() {
+            return failed("That name cannot be used. Give another one.");
+        }
+        Ok(Moving { journal, from, to, merge })
+    })
+    .await
+}
+
+async fn run_move(state: &Arc<AppState>, key: &AgentKey, args: &Args<'_>) -> Result<Done, Stop> {
+    let Moving { journal, from, to, merge } = moving(state, key, args).await?;
+    let (everywhere, by) = (crate::access::Access::whole(), format!("agent: {}", key.name));
+    let library = format!("{}/{from}", journal.rel);
+    if merge {
+        let (trashed, links) = crate::http::wiki_routes::merge_page(state, &everywhere, &by, &from, &handle(&to)).await.map_err(crate::mcp_organise::file_error)?;
+        crate::mcp_write::after_write(state, key, "agent-journal", &format!("{library} → {}/{to}", journal.rel));
+        let answer = json!({ "topic": handle(&to), "path": format!("{}/{to}", journal.rel), "linksChangedOn": links.len(), "note": "The other page is in the OwnNAS Trash, where the user can restore it." });
+        return done(answer, json!({ "kind": "journal_merged", "to": trashed, "links": links }));
+    }
+    let moved = crate::http::wiki_routes::move_page(state, &everywhere, &by, &from, &to, true).await.map_err(crate::mcp_organise::file_error)?;
+    crate::mcp_write::after_write(state, key, "agent-journal", &format!("{library} → {}", moved.path));
+    let answer = json!({ "topic": handle(&to), "path": moved.path, "linksChangedOn": moved.links.len() });
+    done(answer, json!({ "kind": "journal_moved", "from": from, "to": to, "retitled": moved.retitled }))
 }
 
 async fn prepare(state: &Arc<AppState>, key: &AgentKey, name: &str, args: &Args<'_>) -> Result<Writing, Stop> {
@@ -809,6 +939,9 @@ async fn prepare(state: &Arc<AppState>, key: &AgentKey, name: &str, args: &Args<
 
 pub(crate) async fn run(state: &Arc<AppState>, key: &AgentKey, name: &str, args: &Args<'_>) -> Result<Done, Stop> {
     let key = &key_for(state, key);
+    if name == "journal_move" {
+        return run_move(state, key, args).await;
+    }
     let Writing { journal, rel, existing, page, near } = prepare(state, key, name, args).await?;
     let library = format!("{}/{rel}", journal.rel);
     let full = journal.full.join(&rel);
@@ -916,6 +1049,14 @@ mod tests {
         // A page a person wrote by hand, without a header, gets one.
         let by_hand = remembered(Some("# Polish\n\nSome notes.\n"), "Learning/Polish.md", "Progress", "Learned the past tense", false, None, None, "Claude", "2026-11-29");
         assert!(by_hand.starts_with("---\nupdated: 2026-11-29\n---\n\n# Polish\n\nSome notes.\n\n## Progress\n"), "{by_hand}");
+    }
+
+    #[test]
+    fn a_heading_that_is_the_name_follows_it() {
+        let page = "---\nkind: project\n---\n\nIntro\n# LED \n\n# LED\n";
+        assert_eq!(retitled(page, "LED", "Panele").as_deref(), Some("---\nkind: project\n---\n\nIntro\n# Panele \n\n# LED\n"));
+        assert_eq!(retitled("# Other\n\n# LED\n", "LED", "Panele"), None, "a title of its own stays");
+        assert_eq!(retitled("Words", "LED", "Panele"), None);
     }
 
     #[test]

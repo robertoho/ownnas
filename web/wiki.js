@@ -125,6 +125,7 @@ export function mountWiki(host, ctx) {
           el("span", { class: "muted wiki-card-text" }, plain(page.summary) || "Nothing written yet")))))),
       list.days.length ? el("section", {}, el("h2", {}, "Log"),
         el("ul", { class: "wiki-days" }, list.days.slice(0, 14).map((day) => el("li", {}, el("a", { href: hashOf(day) }, dayText(day)))))) : "",
+      tidying(),
     );
   }
 
@@ -171,6 +172,7 @@ export function mountWiki(host, ctx) {
         el("h1", {}, title),
         el("div", { class: "wiki-page-tools" },
           ctx.canWrite() ? el("button", { type: "button", onclick: () => ctx.openPage(page.path, true).catch((err) => ctx.toast(err.message, true)) }, "Edit") : null,
+          ctx.canWrite() && !page.log ? el("button", { type: "button", onclick: () => renamePage(page) }, "Rename") : null,
           el("button", { type: "button", onclick: () => ctx.openVersions(page.path) }, "History"),
           el("button", { type: "button", onclick: () => ctx.showInFolder(page.path) }, "Show in folder")),
         el("p", { class: "muted wiki-page-about" },
@@ -197,6 +199,41 @@ export function mountWiki(host, ctx) {
     main.replaceChildren(el("div", { class: "wiki-empty" },
       el("p", {}, `There is no page “${name}” yet.`),
       ctx.canWrite() ? el("button", { type: "button", class: "primary", onclick: () => newPage(name) }, "Start it") : null));
+  }
+
+  /// Another name, or another area; the links to the page follow.
+  async function renamePage(page) {
+    const wanted = await ctx.askText("Rename or move the page", "Area and name. Links to the page follow.", page.topic, "Rename");
+    if (!wanted || !wanted.trim() || wanted.trim() === page.topic) return;
+    try {
+      const moved = await ctx.api("/api/wiki/move", { method: "POST", json: { topic: page.topic, to: wanted.trim() } });
+      ctx.toast(moved.links ? `Renamed. Links changed on ${moved.links} ${moved.links === 1 ? "page" : "pages"}.` : "Renamed.");
+      location.hash = hashOf(moved.topic);
+    } catch (err) {
+      ctx.toast(err.message, true);
+    }
+  }
+
+  /// What may need tidying: links to pages not written, pages of one name, and so on. Folded, as
+  /// these are hints.
+  function tidying() {
+    const { missing, same, alone, empty, long, quiet } = list.check;
+    const byTopic = new Map(list.pages.map((page) => [page.topic, page]));
+    const to = (topic) => el("a", { href: hashOf(topic), title: topic }, byTopic.get(topic)?.title || topic);
+    const listed = (topics, name = to) => topics.map((topic, at) => [at ? ", " : "", name(topic)]);
+    // Pages of one name are told apart by their areas.
+    const full = (topic) => el("a", { href: hashOf(topic) }, topic);
+    const kinds = [
+      [missing.length, "Links to pages not written yet", missing.map((item) => el("li", {}, el("strong", {}, item.link), " on ", listed(item.on), item.near.length ? [". Perhaps ", listed(item.near, full), "?"] : null))],
+      [same.length, "Pages with the same name", same.map((topics) => el("li", {}, listed(topics, full)))],
+      ...[[empty, "Nothing written yet"], [alone, "Not linked to any other page"], [long, "Long: may read better as several pages"], [quiet, "Active, but not changed for 90 days"]]
+        .map(([topics, label]) => [topics.length, label, el("li", {}, listed(topics))]),
+    ].filter(([count]) => count);
+    if (!kinds.length) return "";
+    const total = kinds.reduce((sum, [count]) => sum + count, 0);
+    return el("section", {}, el("details", { class: "wiki-check" },
+      el("summary", {}, "Worth tidying", el("span", { class: "muted" }, ` ${total}`)),
+      kinds.map(([, label, items]) => [el("h3", {}, label), el("ul", {}, items)])));
   }
 
   async function newPage(name = "") {

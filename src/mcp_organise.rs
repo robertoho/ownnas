@@ -338,7 +338,7 @@ fn summarize(name: &str, args: &Args<'_>) -> String {
         "add_paragraphs" => format!("Add {} paragraph(s) to {}", args.texts("paragraphs").len(), args.path()),
         "upload_file" => format!("Upload {} into {}", args.text("name"), args.path()),
         "import_url" => format!("Import {} into {}", args.text("url"), if args.path().is_empty() { "/".to_string() } else { args.path() }),
-        "journal_log" | "journal_remember" | "journal_rewrite" => crate::mcp_journal::summarize(name, args),
+        "journal_log" | "journal_remember" | "journal_rewrite" | "journal_move" => crate::mcp_journal::summarize(name, args),
         "create_note" => format!("Make the note “{}”", if args.text("title").trim().is_empty() { args.text("text").lines().next().unwrap_or_default().chars().take(60).collect::<String>() } else { args.text("title") }),
         "append_to_note" => format!("Add to the note {}", args.path()),
         "tick_item" => format!("{} “{}” in {}", if args.raw().get("done").and_then(Value::as_bool).unwrap_or(true) { "Tick" } else { "Untick" }, args.text("item"), args.path()),
@@ -513,6 +513,21 @@ pub(crate) async fn undo(state: &Arc<AppState>, id: i64, by_user: &str) -> Resul
             crate::http::relink_notes(state, &crate::access::Access::whole(), by_user, &to, &from).await;
             crate::http::invalidate_sizes(state, &from);
             crate::http::invalidate_sizes(state, &to);
+        }
+        "journal_moved" => {
+            // The page as it was called, and the links to it; what was written since stays.
+            let (from, to) = (text_of(&how, "from"), text_of(&how, "to"));
+            crate::http::wiki_routes::move_page(state, &crate::access::Access::whole(), by_user, &to, &from, how["retitled"].as_bool().unwrap_or(false)).await.map_err(message)?;
+        }
+        "journal_merged" => {
+            let to = text_of(&how, "to");
+            let in_trash = to.clone();
+            let back = tokio::task::spawn_blocking(move || files::restore_entry(&root, &in_trash)).await.map_err(|_| "Could not undo it".to_string())?.map_err(message)?;
+            crate::http::rewrite_meta(state, &to, &back);
+            crate::http::invalidate_sizes(state, &back);
+            let links: Vec<crate::http::wiki_routes::Relinked> = serde_json::from_value(how["links"].clone()).unwrap_or_default();
+            let (worker, by_user) = (state.clone(), by_user.to_string());
+            let _ = tokio::task::spawn_blocking(move || crate::http::wiki_routes::put_links_back(&worker, &links, &by_user)).await;
         }
         "trashed" => {
             let to = text_of(&how, "to");
@@ -722,6 +737,7 @@ async fn move_into(state: &Arc<AppState>, key: &AgentKey, path: &str, to: &str) 
     let (root, from, into) = (state.root.clone(), found.rel.clone(), dest.rel.clone());
     let moved = blocking(move || files::move_entry(&root, &from, &into).map_err(file_error)).await?;
     crate::http::rewrite_meta(state, &found.rel, &moved);
+    crate::http::relink_notes(state, &crate::access::Access::whole(), &by(key), &found.rel, &moved).await;
     crate::http::invalidate_sizes(state, &found.rel);
     crate::http::invalidate_sizes(state, &dest.rel);
     log(state, key, "move", &format!("{} → {}", found.rel, dest.rel));

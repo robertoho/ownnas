@@ -43,6 +43,157 @@ fn authors(conn: &rusqlite::Connection, files: &[(String, i64)]) -> HashMap<Stri
     known
 }
 
+/// A page whose links were changed to follow another one: the version kept of it, and what it
+/// was left holding, so the change can be undone where nobody wrote in it since.
+#[derive(serde::Serialize, Deserialize)]
+pub(crate) struct Relinked {
+    path: String,
+    version: Option<i64>,
+    now: String,
+}
+
+/// Points the links in the wiki (pages and log) where they led before `went` (each moved page's
+/// old topic and its new one). `before` are the pages as they were. Only pages `access` may
+/// change are changed, each keeping its earlier version. Blocking.
+fn follow(state: &AppState, access: &Access, by: &str, folder: &str, full: &std::path::Path, before: &[Page], went: &HashMap<String, String>) -> Vec<Relinked> {
+    let after = gather(folder, full, &Access::whole());
+    let (old, new) = (Names::new(folder, before), Names::new(folder, &after));
+    let was: HashMap<&str, &str> = went.iter().map(|(from, to)| (to.as_str(), from.as_str())).collect();
+    let stayed: std::collections::HashSet<&str> = before.iter().map(|page| page.topic.as_str()).collect();
+    let mut changed = Vec::new();
+    for page in &after {
+        let path = format!("{folder}/{}", page.rel);
+        let from = if stayed.contains(page.topic.as_str()) { page.topic.as_str() } else { was.get(page.topic.as_str()).copied().unwrap_or(&page.topic) };
+        let place = full.join(&page.rel);
+        let Ok(text) = std::fs::read_to_string(&place) else { continue };
+        let Some(relinked) = wiki::relink(&text, &old, from, &new, &page.topic, went) else { continue };
+        if access.check(&state.root, &path, Need::Write).is_err() {
+            continue;
+        }
+        let kept = {
+            let conn = state.db.lock().unwrap_or_else(|err| err.into_inner());
+            crate::versions::keep_for_agent(&conn, &state.versions, &place, &path, by)
+        };
+        let Ok(version) = kept else { continue };
+        let seen = Some(crate::mcp_write::fingerprint(text.as_bytes()));
+        if crate::mcp_write::replace_file(&place, relinked.as_bytes(), seen).is_ok() {
+            changed.push(Relinked { path, version, now: journal::version_of(relinked.as_bytes()) });
+        }
+    }
+    changed
+}
+
+/// After something was renamed or moved in the library (`from` and `to` are library paths, of a
+/// file or a folder): the links to the wiki's pages in it follow. Nothing to do outside it.
+pub(crate) async fn follow_moved(state: &Arc<AppState>, access: &Access, by: &str, from: &str, to: &str) {
+    let Some((folder, full)) = place(state) else { return };
+    let (from, to) = (from.trim_matches('/').to_string(), to.trim_matches('/').to_string());
+    if !to.starts_with(&format!("{folder}/")) {
+        return;
+    }
+    let (state, access, by) = (state.clone(), access.clone(), by.to_string());
+    let _ = tokio::task::spawn_blocking(move || {
+        let (mut before, mut went) = (Vec::new(), HashMap::new());
+        for mut page in gather(&folder, &full, &Access::whole()) {
+            let path = format!("{folder}/{}", page.rel);
+            let moved = path.strip_prefix(&to).filter(|rest| rest.is_empty() || rest.starts_with('/'));
+            if let Some(rest) = moved {
+                // A page brought in from elsewhere had no links here to follow.
+                let Some(rel) = format!("{from}{rest}").strip_prefix(&format!("{folder}/")).map(str::to_string) else { continue };
+                let topic = journal::handle(&rel);
+                if page.title == wiki::leaf(&page.topic) {
+                    page.title = wiki::leaf(&topic).to_string();
+                }
+                went.insert(topic.clone(), std::mem::replace(&mut page.topic, topic));
+                page.rel = rel;
+            }
+            before.push(page);
+        }
+        follow(&state, &access, &by, &folder, &full, &before, &went)
+    })
+    .await;
+}
+
+/// What moving a page did.
+pub(crate) struct Moved {
+    /// Where it is now (a library path).
+    pub(crate) path: String,
+    /// Whether its heading was its old name and is now the new one.
+    pub(crate) retitled: bool,
+    pub(crate) links: Vec<Relinked>,
+}
+
+/// Moves or renames a page (both are paths inside the journal, with `.md`), making the folders on
+/// the way. The links to it follow, and so does its heading when `retitle` and it is the page's
+/// name. Never over something there.
+pub(crate) async fn move_page(state: &Arc<AppState>, access: &Access, by: &str, from: &str, to: &str, retitle: bool) -> Result<Moved, files::FileError> {
+    let (folder, full) = place(state).ok_or(files::FileError::NotFound)?;
+    let (worker, access, by, from, to) = (state.clone(), access.clone(), by.to_string(), from.to_string(), to.to_string());
+    let (source, moved) = tokio::task::spawn_blocking(move || {
+        let state = worker;
+        let before = gather(&folder, &full, &Access::whole());
+        let mut at = folder.clone();
+        for part in to.split('/').rev().skip(1).collect::<Vec<_>>().into_iter().rev() {
+            match files::make_dir(&state.root, &at, part) {
+                Ok(()) | Err(files::FileError::AlreadyExists) => at = format!("{at}/{part}"),
+                Err(err) => return Err(err),
+            }
+        }
+        let source = format!("{folder}/{from}");
+        let path = files::move_exact(&state.root, &source, &format!("{folder}/{to}")).map_err(|err| match err {
+            files::FileError::Rejected(_) => files::FileError::AlreadyExists,
+            err => err,
+        })?;
+        rewrite_meta(&state, &source, &path);
+        let (old, new) = (journal::handle(&from), journal::handle(&to));
+        let place = full.join(&to);
+        let heading = std::fs::read_to_string(&place).ok().filter(|_| retitle).and_then(|text| {
+            let retitled = journal::retitled(&text, wiki::leaf(&old), wiki::leaf(&new))?;
+            let conn = state.db.lock().unwrap_or_else(|err| err.into_inner());
+            crate::versions::keep_for_agent(&conn, &state.versions, &place, &path, &by).ok()?;
+            crate::mcp_write::replace_file(&place, retitled.as_bytes(), Some(crate::mcp_write::fingerprint(text.as_bytes()))).ok()
+        });
+        let links = follow(&state, &access, &by, &folder, &full, &before, &HashMap::from([(old, new)]));
+        Ok((source, Moved { path, retitled: heading.is_some(), links }))
+    })
+    .await
+    .map_err(|_| files::FileError::Io("Could not move the page"))??;
+    invalidate_sizes(state, &parent_rel_path(&source));
+    invalidate_sizes(state, &parent_rel_path(&moved.path));
+    Ok(moved)
+}
+
+/// Puts a page whose text is in another one now in the Trash; the links to it lead to that one
+/// (`into`, its topic). Where it is in the Trash, and the pages whose links changed.
+pub(crate) async fn merge_page(state: &Arc<AppState>, access: &Access, by: &str, from: &str, into: &str) -> Result<(String, Vec<Relinked>), files::FileError> {
+    let (folder, full) = place(state).ok_or(files::FileError::NotFound)?;
+    let (worker, access, by, from, into) = (state.clone(), access.clone(), by.to_string(), from.to_string(), into.to_string());
+    let (source, trashed, links) = tokio::task::spawn_blocking(move || {
+        let state = worker;
+        let before = gather(&folder, &full, &Access::whole());
+        let source = format!("{folder}/{from}");
+        let trashed = files::trash_entry(&state.root, &source)?;
+        rewrite_meta(&state, &source, &trashed);
+        let links = follow(&state, &access, &by, &folder, &full, &before, &HashMap::from([(journal::handle(&from), into)]));
+        Ok::<_, files::FileError>((source, trashed, links))
+    })
+    .await
+    .map_err(|_| files::FileError::Io("Could not merge the page"))??;
+    invalidate_sizes(state, &parent_rel_path(&source));
+    Ok((trashed, links))
+}
+
+/// Puts back the links `merge_page` changed, in the pages nobody wrote in since. Blocking.
+pub(crate) fn put_links_back(state: &AppState, links: &[Relinked], by: &str) {
+    for link in links {
+        let same = files::resolve(&state.root, &link.path).ok().and_then(|found| std::fs::read(found.full).ok()).is_some_and(|bytes| journal::version_of(&bytes) == link.now);
+        if let (true, Some(version)) = (same, link.version) {
+            let conn = state.db.lock().unwrap_or_else(|err| err.into_inner());
+            let _ = crate::versions::restore(&conn, &state.versions, &state.root, version, by);
+        }
+    }
+}
+
 fn unreadable<T>(_: T) -> ApiError {
     ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "Could not read the journal")
 }
@@ -97,7 +248,8 @@ pub(super) async fn pages(State(state): State<Arc<AppState>>, headers: HeaderMap
                 })
             })
             .collect();
-        json!({ "folder": folder, "exists": true, "pages": pages, "days": days })
+        let check = wiki::check(&all, &names, chrono::Local::now().date_naive());
+        json!({ "folder": folder, "exists": true, "pages": pages, "days": days, "check": check })
     })
     .await
     .map_err(unreadable)?;
@@ -217,4 +369,33 @@ pub(super) async fn create(State(state): State<Arc<AppState>>, headers: HeaderMa
     invalidate_sizes(&state, &parent_rel_path(&rel));
     record(&state, &user, "wiki-create", &rel);
     Ok(Json(json!({ "path": rel, "topic": inside.trim_end_matches(".md") })))
+}
+
+#[derive(Deserialize)]
+pub(super) struct MovePageBody {
+    /// The page's topic, and the one it is to have.
+    topic: String,
+    to: String,
+}
+
+/// Renames a page or moves it to another area; the links to it follow.
+pub(super) async fn move_to(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(body): Json<MovePageBody>) -> Result<impl IntoResponse, ApiError> {
+    check_csrf(&headers)?;
+    let (user, access) = require_access(&state, &headers)?;
+    require_write(&state)?;
+    let refused = |_| ApiError::new(StatusCode::BAD_REQUEST, "Give the page a name, or an area and a name with / between them, such as “Projects/Garden”");
+    let (from, to) = (journal::topic_path(&body.topic).map_err(refused)?, journal::topic_path(&body.to).map_err(refused)?);
+    let folder = journal::folder(&state);
+    // Moving a page takes it from where it was, as deleting it would.
+    check_access(&state, &access, &format!("{folder}/{from}"), Need::Remove)?;
+    check_access(&state, &access, &format!("{folder}/{to}"), Need::Write)?;
+    if !state.root.join(&folder).join(&from).is_file() {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "That page is no longer there"));
+    }
+    let moved = move_page(&state, &access, &user.username, &from, &to, true).await.map_err(|err| match err {
+        files::FileError::AlreadyExists => ApiError::new(StatusCode::CONFLICT, "There is a page with that name already"),
+        err => ApiError::from(err),
+    })?;
+    record(&state, &user, "rename", &format!("{folder}/{from} → {}", moved.path));
+    Ok(Json(json!({ "path": moved.path, "topic": journal::handle(&to), "links": moved.links.len() })))
 }

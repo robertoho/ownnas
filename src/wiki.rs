@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 pub(crate) const MOST_DAYS: usize = 30;
 
 /// A page, or a day of the log, as the wiki needs it.
+#[derive(Clone)]
 pub(crate) struct Page {
     pub(crate) rel: String,
     pub(crate) topic: String,
@@ -23,6 +24,8 @@ pub(crate) struct Page {
     pub(crate) log: bool,
     /// The names its `[[links]]` give.
     pub(crate) links: Vec<String>,
+    /// How long its text is, in characters.
+    pub(crate) length: usize,
 }
 
 pub(crate) fn read(rel: String, full: &std::path::Path) -> Option<Page> {
@@ -39,6 +42,7 @@ pub(crate) fn read(rel: String, full: &std::path::Path) -> Option<Page> {
         modified: journal::modified(full),
         summary: journal::summary_of(body),
         links: crate::notes::links(body),
+        length: body.chars().count(),
         log,
         topic,
         rel,
@@ -117,6 +121,15 @@ pub(crate) fn around<'a>(all: &'a [Page], names: &'a Names, page: &'a Page) -> A
     Around { links, linked, days }
 }
 
+/// A name as its words, without case, accents and punctuation.
+fn words(name: &str) -> Vec<String> {
+    crate::folder_notes::fold(name).split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).map(str::to_string).collect()
+}
+
+pub(crate) fn leaf(topic: &str) -> &str {
+    topic.rsplit('/').next().unwrap_or(topic)
+}
+
 /// Pages already there that a new one may repeat.
 #[derive(Default, Debug, PartialEq)]
 pub(crate) struct Alike {
@@ -127,16 +140,14 @@ pub(crate) struct Alike {
 }
 
 pub(crate) fn alike(all: &[Page], topic: &str) -> Alike {
-    let words = |name: &str| -> Vec<String> { crate::folder_notes::fold(name).split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).map(str::to_string).collect() };
-    let leaf = |topic: &str| topic.rsplit('/').next().unwrap_or(topic).to_string();
-    let wanted = words(&leaf(topic));
+    let wanted = words(leaf(topic));
     let joined = wanted.concat();
     let mut out = Alike::default();
     if joined.is_empty() {
         return out;
     }
     for page in all.iter().filter(|page| !page.log && page.topic != topic) {
-        let names = [words(&leaf(&page.topic)), words(&page.title)];
+        let names = [words(leaf(&page.topic)), words(&page.title)];
         if names.iter().any(|name| name.concat() == joined) {
             out.same.push(page.topic.clone());
         } else if names.iter().filter(|name| !name.is_empty()).any(|name| {
@@ -153,12 +164,130 @@ pub(crate) fn alike(all: &[Page], topic: &str) -> Alike {
     out
 }
 
+/// A page with more text than this is hard to read as one, and for an agent to work on.
+const LONG: usize = 20_000;
+/// A page said to be active that nobody changed for this many days.
+const QUIET_DAYS: i64 = 90;
+/// What is named of each kind of problem.
+const MOST_NAMED: usize = 50;
+
+/// What in the wiki may need tidying. The log is a record of what happened, so it is not judged.
+pub(crate) fn check(all: &[Page], names: &Names, today: chrono::NaiveDate) -> serde_json::Value {
+    use serde_json::json;
+    let mut pages: Vec<&Page> = all.iter().filter(|page| !page.log).collect();
+    pages.sort_by(|a, b| a.topic.cmp(&b.topic));
+    let mut missing: BTreeMap<String, (&str, Vec<&str>)> = BTreeMap::new();
+    let mut joined: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut named: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for page in &pages {
+        for link in &page.links {
+            match names.find(link, &page.topic) {
+                Some(topic) if topic != page.topic => {
+                    joined.insert(topic);
+                    joined.insert(&page.topic);
+                }
+                Some(_) => {}
+                None => missing.entry(link.to_lowercase()).or_insert_with(|| (link, Vec::new())).1.push(&page.topic),
+            }
+        }
+        for name in [leaf(&page.topic), page.title.as_str()] {
+            let name = words(name).concat();
+            let group = named.entry(name.clone()).or_default();
+            if !name.is_empty() && !group.contains(&page.topic.as_str()) {
+                group.push(&page.topic);
+            }
+        }
+    }
+    let mut same: Vec<Vec<&str>> = named.into_values().filter(|group| group.len() > 1).collect();
+    same.sort();
+    same.dedup();
+    let changed = |page: &Page| {
+        let said = page.updated.as_deref().and_then(|day| chrono::NaiveDate::parse_from_str(day.trim(), "%Y-%m-%d").ok());
+        said.or_else(|| chrono::DateTime::from_timestamp(page.modified, 0).map(|time| time.date_naive()))
+    };
+    let missing: Vec<_> = missing
+        .into_values()
+        .take(MOST_NAMED)
+        .map(|(link, on)| {
+            let like = alike(all, link);
+            json!({ "link": link, "on": on, "near": like.same.into_iter().chain(like.near).collect::<Vec<_>>() })
+        })
+        .collect();
+    let that = |fits: &dyn Fn(&Page) -> bool| pages.iter().filter(|page| fits(page)).take(MOST_NAMED).map(|page| page.topic.as_str()).collect::<Vec<_>>();
+    // A page beside the areas, such as a README, is about the wiki itself.
+    let alone = if pages.len() < 2 { Vec::new() } else { that(&|page| !area(&page.topic).is_empty() && !joined.contains(page.topic.as_str())) };
+    json!({
+        "missing": missing,
+        "same": same.into_iter().take(MOST_NAMED).collect::<Vec<_>>(),
+        "alone": alone,
+        "empty": that(&|page| page.summary.is_empty()),
+        "long": that(&|page| page.length > LONG),
+        "quiet": that(&|page| page.status.as_deref().is_some_and(|status| status.eq_ignore_ascii_case("active")) && changed(page).is_some_and(|day| (today - day).num_days() > QUIET_DAYS)),
+    })
+}
+
+/// Points the links in a page's text where they led before some pages moved. `before` are the
+/// names as they were and `now` as they are; `went` gives where each page went. A link that still
+/// leads to the same page, by its name or title, is left as it was written.
+pub(crate) fn relink(text: &str, before: &Names, was: &str, now: &Names, is: &str, went: &HashMap<String, String>) -> Option<String> {
+    crate::notes::relink_with(text, &|link| {
+        let old = before.find(link, was)?;
+        let page = went.get(old).map_or(old, String::as_str);
+        (now.find(link, is) != Some(page) && now.topics.contains_key(&page.to_lowercase())).then(|| page.to_string())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn links_follow_a_page_that_moved() {
+        let old = [page("ABOX/DisplayLED", "DisplayLED"), page("Projects/DisplayLED", "DisplayLED"), page("ABOX/Panele", "Panele sterujące")];
+        let new = [page("ABOX/Ekrany", "Ekrany"), page("Projects/DisplayLED", "DisplayLED"), page("Learning/Panels", "Panele sterujące")];
+        let went = HashMap::from([("ABOX/DisplayLED".to_string(), "ABOX/Ekrany".to_string()), ("ABOX/Panele".to_string(), "Learning/Panels".to_string())]);
+        let (before, now) = (Names::new("Journal", &old), Names::new("Journal", &new));
+        let text = "[[ABOX/DisplayLED|LED]] [[displayled#Wiring]] [[Projects/DisplayLED]] [[Panele sterujące]] [[Panele]] [[Nowhere]]";
+        assert_eq!(
+            relink(text, &before, "ABOX/X", &now, "ABOX/X", &went).as_deref(),
+            Some("[[ABOX/Ekrany|LED]] [[ABOX/Ekrany#Wiring]] [[Projects/DisplayLED]] [[Panele sterujące]] [[Learning/Panels]] [[Nowhere]]"),
+            "a name that would now mean the other page is spelled out; a title that still leads there stays"
+        );
+        assert_eq!(relink("[[Projects/DisplayLED]] [[Nowhere]]", &before, "", &now, "", &went), None);
+        // Merged into the other one.
+        let left = [page("Projects/DisplayLED", "DisplayLED")];
+        let went = HashMap::from([("ABOX/DisplayLED".to_string(), "Projects/DisplayLED".to_string())]);
+        assert_eq!(relink("[[ABOX/DisplayLED]] [[DisplayLED]]", &before, "ABOX/X", &Names::new("Journal", &left), "ABOX/X", &went).as_deref(), Some("[[Projects/DisplayLED]] [[DisplayLED]]"));
+    }
+
+    #[test]
+    fn a_check_names_what_needs_tidying() {
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 26).unwrap();
+        let with = |topic: &str, change: &dyn Fn(&mut Page)| {
+            let mut made = Page { summary: "Said.".into(), updated: Some("2026-12-20".into()), ..page(topic, leaf(topic)) };
+            change(&mut made);
+            made
+        };
+        let pages = [
+            with("ABOX/DisplayLED", &|page| page.links = vec!["Panel".into(), "ABOX/Kamery".into()]),
+            with("Projects/display-led", &|page| page.length = LONG + 1),
+            with("ABOX/Kamery", &|page| (page.status, page.updated) = (Some("active".into()), Some("2026-01-02".into()))),
+            with("ABOX/Panele", &|page| page.summary.clear()),
+            with("README", &|page| page.links = vec!["README".into()]),
+            with("2026-12-25", &|page| (page.log, page.links) = (true, vec!["Never written".into(), "ABOX/Panele".into()])),
+        ];
+        assert_eq!(check(&pages, &Names::new("Journal", &pages), today), serde_json::json!({
+            "missing": [{ "link": "Panel", "on": ["ABOX/DisplayLED"], "near": ["ABOX/Panele"] }],
+            "same": [["ABOX/DisplayLED", "Projects/display-led"]],
+            "alone": ["ABOX/Panele", "Projects/display-led"],
+            "empty": ["ABOX/Panele"],
+            "long": ["Projects/display-led"],
+            "quiet": ["ABOX/Kamery"],
+        }));
+    }
+
     fn page(topic: &str, title: &str) -> Page {
-        Page { rel: format!("{topic}.md"), topic: topic.into(), title: title.into(), kind: "topic".into(), status: None, labels: vec![], updated: None, modified: 0, summary: String::new(), log: false, links: vec![] }
+        Page { rel: format!("{topic}.md"), topic: topic.into(), title: title.into(), kind: "topic".into(), status: None, labels: vec![], updated: None, modified: 0, summary: String::new(), log: false, links: vec![], length: 0 }
     }
 
     #[test]

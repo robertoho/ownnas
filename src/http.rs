@@ -251,7 +251,7 @@ mod ask_routes;
 #[path = "http_history.rs"]
 mod history_routes;
 #[path = "http_wiki.rs"]
-mod wiki_routes;
+pub(crate) mod wiki_routes;
 pub(crate) use ask_routes::{answer_question, documents_by_meaning};
 
 pub fn new_state(
@@ -626,6 +626,7 @@ pub fn router(state: std::sync::Arc<AppState>) -> Router {
         .route("/api/sort-folder/undo", post(sort_folder_undo).layer(DefaultBodyLimit::max(32 * 1024 * 1024)))
         .route("/api/wiki", get(wiki_routes::pages).post(wiki_routes::create))
         .route("/api/wiki/page", get(wiki_routes::page))
+        .route("/api/wiki/move", post(wiki_routes::move_to))
         .route("/api/wiki/search", get(wiki_routes::search))
         .route("/api/notes", get(list_notes).post(create_note))
         .route("/api/notes/tick", post(tick_note))
@@ -4428,10 +4429,11 @@ pub(crate) fn notes_folder(state: &AppState) -> String {
     db::get_setting(&conn, crate::notes::SETTING).ok().flatten().filter(|folder| !folder.trim().is_empty()).unwrap_or_else(|| crate::notes::DEFAULT_FOLDER.to_string())
 }
 
-/// After a note was renamed, the [[links]] to it in the other notes follow (each changed note
-/// keeps its earlier version).
+/// After a note or a page of the wiki was renamed or moved, the [[links]] to it in the others
+/// follow (each changed note keeps its earlier version).
 /// Only notes `access` may change are changed (an account limited to some folders).
-pub(crate) async fn relink_notes(state: &AppState, access: &Access, by: &str, from: &str, to: &str) {
+pub(crate) async fn relink_notes(state: &std::sync::Arc<AppState>, access: &Access, by: &str, from: &str, to: &str) {
+    wiki_routes::follow_moved(state, access, by, from, to).await;
     let stem = |path: &str| -> Option<String> {
         let name = path.rsplit('/').next()?;
         let (stem, extension) = name.rsplit_once('.')?;
@@ -11008,6 +11010,7 @@ async fn undo_move_item(
         .await.map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "Could not undo the move"))?
         .map_err(ApiError::from)?;
     rewrite_meta(&state, &from, &to);
+    relink_notes(&state, &Access::of(&user), &user.username, &from, &to).await;
     record(&state, &user, "undo", &from);
     Ok(Json(json!({"path": to})))
 }
@@ -11031,6 +11034,7 @@ async fn move_item(
         .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "Could not move the item"))?
         .map_err(ApiError::from)?;
     rewrite_meta(&state, &from, &path);
+    relink_notes(&state, &Access::of(&user), &user.username, &from, &path).await;
     record(&state, &user, "move", &label);
     Ok(Json(json!({ "path": path })))
 }
@@ -13422,6 +13426,115 @@ mod tests {
         let (error, found, _) = tool(&token, "journal_recall", json!({ "query": "roses" })).await;
         assert!(!error, "{found}");
         assert_eq!((found["found"].as_array().unwrap().len(), found["found"][0]["topic"].as_str()), (1, Some("Projects/Garden")));
+    }
+
+    #[tokio::test]
+    async fn links_in_the_wiki_follow_pages_that_move() {
+        let (root, data) = scratch();
+        let state = Arc::new(new_state(root.clone(), data, false, false, false, false, crate::update::UpdateConfig::default()).unwrap());
+        for folder in ["Journal/ABOX", "Journal/Projects", "Journal/Private", "Journal/Log/2026"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        let write = |path: &str, text: &str| std::fs::write(root.join("Journal").join(path), text).unwrap();
+        let read = |path: &str| std::fs::read_to_string(root.join("Journal").join(path)).unwrap();
+        write("ABOX/DisplayLED.md", "---\nkind: project\n---\n\n# DisplayLED\n\nPanels, with [[Kamery]].\n");
+        write("ABOX/Kamery.md", "---\nsite: \"[[ABOX/DisplayLED]]\"\n---\n\n# Kamery\n\nSee [[DisplayLED|the panels]] and [[ABOX/DisplayLED#Wiring]].\n");
+        write("Projects/DisplayLED.md", "# DisplayLED\n\nThe app, for [[ABOX/DisplayLED]].\n");
+        write("Private/Keys.md", "# Keys\n\nOf [[ABOX/DisplayLED]].\n");
+        let day = "# Friday\n\n## 10:00 \u{b7} bot\n\nLooked.\n\nTopics: [[ABOX/DisplayLED]]\n";
+        write("Log/2026/2026-12-25.md", day);
+        let (token, asking) = {
+            let mut conn = state.db.lock().unwrap();
+            db::create_user(&conn, "ada", "longenough").unwrap();
+            db::create_user(&conn, "bo", "longenough").unwrap();
+            db::set_user_folders(&mut conn, "bo", Some(&[db::UserFolder { path: "Journal/ABOX".into(), read_only: false }])).unwrap();
+            let ada: i64 = conn.query_row("SELECT id FROM users WHERE username = 'ada'", [], |row| row.get(0)).unwrap();
+            let mut make = |name: &str, asks: bool| crate::agent_keys::create(&mut conn, &root, ada, name, "journal", asks, &["Journal".to_string()], None, chrono::Utc::now().timestamp()).unwrap().1;
+            (make("bot", false), make("careful", true))
+        };
+        let app = router(state.clone());
+        let send = |cookie: String, uri: &str, body: serde_json::Value| {
+            let request = Request::builder().method("POST").uri(uri).header("cookie", cookie).header("x-ownnas", "1").header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
+            let answer = app.clone().oneshot(request);
+            async move {
+                let response = answer.await.unwrap();
+                let cookie = response.headers().get(header::SET_COOKIE).map(|value| value.to_str().unwrap().split(';').next().unwrap().to_string()).unwrap_or_default();
+                (response.status(), serde_json::from_slice::<serde_json::Value>(&body_bytes(response).await).unwrap_or_default(), cookie)
+            }
+        };
+        let ada = send(String::new(), "/api/login", json!({ "username": "ada", "password": "longenough" })).await.2;
+        let bo = send(String::new(), "/api/login", json!({ "username": "bo", "password": "longenough" })).await.2;
+        let tool = |token: &str, name: &str, arguments: serde_json::Value| {
+            let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": arguments } });
+            let request = Request::builder().method("POST").uri("/mcp").header("authorization", format!("Bearer {token}")).header("content-type", "application/json").header("accept", "application/json, text/event-stream").body(Body::from(body.to_string())).unwrap();
+            let answer = app.clone().oneshot(request);
+            async move {
+                let reply: serde_json::Value = serde_json::from_slice(&body_bytes(answer.await.unwrap()).await).unwrap();
+                let text = reply["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string();
+                (reply["result"]["isError"] == true, serde_json::from_str::<serde_json::Value>(&text).unwrap_or(json!(text)))
+            }
+        };
+        let last = || state.db.lock().unwrap().query_row("SELECT max(id) FROM agent_changes", [], |row| row.get::<_, i64>(0)).unwrap();
+
+        // In the web app: the heading and every link follow, the log's too, in a new area.
+        let (status, moved, _) = send(ada.clone(), "/api/wiki/move", json!({ "topic": "ABOX/DisplayLED", "to": "Screens/Panele LED" })).await;
+        assert_eq!((status, moved["topic"].as_str(), moved["links"].as_i64()), (StatusCode::OK, Some("Screens/Panele LED"), Some(4)), "{moved}");
+        assert!(!root.join("Journal/ABOX/DisplayLED.md").exists());
+        assert_eq!(read("Screens/Panele LED.md"), "---\nkind: project\n---\n\n# Panele LED\n\nPanels, with [[Kamery]].\n");
+        assert_eq!(read("ABOX/Kamery.md"), "---\nsite: \"[[Screens/Panele LED]]\"\n---\n\n# Kamery\n\nSee [[Screens/Panele LED|the panels]] and [[Screens/Panele LED#Wiring]].\n");
+        assert_eq!(read("Log/2026/2026-12-25.md"), day.replace("ABOX/DisplayLED", "Screens/Panele LED"));
+        // Never over another page, nor outside the wiki.
+        assert_eq!(send(ada.clone(), "/api/wiki/move", json!({ "topic": "Screens/Panele LED", "to": "Projects/DisplayLED" })).await.0, StatusCode::CONFLICT);
+        assert_eq!(send(ada.clone(), "/api/wiki/move", json!({ "topic": "Screens/Panele LED", "to": "../x" })).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(send(ada.clone(), "/api/wiki/move", json!({ "topic": "Nowhere", "to": "Projects/x" })).await.0, StatusCode::NOT_FOUND);
+        // Renaming the folder in the file browser counts as well.
+        let (status, _, _) = send(ada.clone(), "/api/rename", json!({ "path": "Journal/Screens", "name": "ABOX2" })).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(read("Private/Keys.md"), "# Keys\n\nOf [[ABOX2/Panele LED]].\n");
+        let (status, _, _) = send(ada.clone(), "/api/move", json!({ "path": "Journal/ABOX2/Panele LED.md", "dest": "Journal/ABOX" })).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(read("Projects/DisplayLED.md"), "# DisplayLED\n\nThe app, for [[ABOX/Panele LED]].\n");
+
+        // An account kept to one area moves pages there, and changes nothing outside it.
+        assert_eq!(send(bo.clone(), "/api/wiki/move", json!({ "topic": "Private/Keys", "to": "ABOX/Keys" })).await.0, StatusCode::NOT_FOUND);
+        assert_ne!(send(bo.clone(), "/api/wiki/move", json!({ "topic": "ABOX/Kamery", "to": "Private/Kamery" })).await.0, StatusCode::OK);
+        let (status, moved, _) = send(bo.clone(), "/api/wiki/move", json!({ "topic": "ABOX/Panele LED", "to": "ABOX/DisplayLED" })).await;
+        assert_eq!((status, moved["links"].as_i64()), (StatusCode::OK, Some(1)));
+        assert_eq!(read("Private/Keys.md"), "# Keys\n\nOf [[ABOX/Panele LED]].\n");
+        let (_, found) = tool(&token, "journal_check", json!({})).await;
+        assert_eq!(found["same"], json!([["ABOX/DisplayLED", "Projects/DisplayLED"]]));
+        assert_eq!(found["missing"][0]["link"], "ABOX/Panele LED");
+        assert_eq!(found["missing"][0]["on"], json!(["Private/Keys", "Projects/DisplayLED"]));
+
+        // An agent renames a page; undone, its name, heading and links are as they were.
+        let before = read("ABOX/Kamery.md");
+        let (error, made) = tool(&token, "journal_move", json!({ "topic": "abox/displayled", "new_topic": "ABOX/Screens" })).await;
+        assert!(!error && made["linksChangedOn"] == 1, "{made}");
+        assert!(read("ABOX/Screens.md").contains("# Screens\n") && read("ABOX/Kamery.md").contains("[[ABOX/Screens|the panels]]"));
+        crate::mcp_organise::undo(&state, last(), "ada").await.unwrap();
+        assert_eq!(read("ABOX/Kamery.md"), before);
+        assert!(read("ABOX/DisplayLED.md").contains("# DisplayLED\n"));
+
+        // Merging: only a page read as it is now goes, and only into one that is there.
+        let (error, why) = tool(&token, "journal_move", json!({ "topic": "ABOX/DisplayLED", "new_topic": "Projects/DisplayLED" })).await;
+        assert!(error && why.as_str().unwrap().contains("merged: true"), "{why}");
+        for token in [&token, &asking] {
+            let (error, why) = tool(token, "journal_move", json!({ "topic": "ABOX/DisplayLED", "new_topic": "Projects/DisplayLED", "merged": true, "version": "old" })).await;
+            assert!(error && why.as_str().unwrap().contains("journal_read"), "{why}");
+        }
+        assert!(tool(&token, "journal_move", json!({ "topic": "ABOX/DisplayLED", "new_topic": "Projects/None", "merged": true })).await.0);
+        assert!(tool(&token, "journal_move", json!({ "topic": "ABOX/DisplayLED", "new_topic": "Log/x" })).await.0);
+        let (_, about) = tool(&token, "journal_read", json!({ "topic": "ABOX/DisplayLED" })).await;
+        let merge = json!({ "topic": "ABOX/DisplayLED", "new_topic": "Projects/DisplayLED", "merged": true, "version": about["version"] });
+        let (error, made) = tool(&asking, "journal_move", merge.clone()).await;
+        assert!(!error && made["status"] == "pending" && root.join("Journal/ABOX/DisplayLED.md").exists(), "{made}");
+        let (error, made) = tool(&token, "journal_move", merge).await;
+        assert!(!error, "{made}");
+        assert!(!root.join("Journal/ABOX/DisplayLED.md").exists());
+        assert!(read("ABOX/Kamery.md").contains("[[Projects/DisplayLED#Wiring]]"), "{}", read("ABOX/Kamery.md"));
+        crate::mcp_organise::undo(&state, last(), "ada").await.unwrap();
+        assert!(read("ABOX/DisplayLED.md").contains("Panels, with"));
+        assert_eq!(read("ABOX/Kamery.md"), before);
     }
 
     #[tokio::test]
