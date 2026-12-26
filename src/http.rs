@@ -13340,6 +13340,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agents_keep_the_wiki_without_losing_or_repeating_anything() {
+        let (root, data) = scratch();
+        let state = Arc::new(new_state(root.clone(), data, false, false, false, false, crate::update::UpdateConfig::default()).unwrap());
+        for folder in ["Journal/ABOX", "Journal/Private", "Journal/Log/2026"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        let old = "---\nkind: project\nstatus: paused\nlabels: [cctv]\n---\n\n# Kamery\n\n## Summary\n\nCameras, see [[Panele]] and [[Nowhere]].\n\n## Progress\n\n- a\n- b\n";
+        std::fs::write(root.join("Journal/ABOX/Kamery.md"), old).unwrap();
+        std::fs::write(root.join("Journal/ABOX/Panele.md"), "# Panele sterujące\n\nPanels for [[ABOX/Kamery]].\n").unwrap();
+        std::fs::write(root.join("Journal/Private/Keys.md"), "# Keys\n\nOf [[ABOX/Kamery]].\n").unwrap();
+        std::fs::write(root.join("Journal/Log/2026/2026-12-25.md"), "# Friday\n\n## 10:00 · bot\n\nLooked.\n\nTopics: [[ABOX/Kamery]]\n").unwrap();
+        let (token, asking) = {
+            let mut conn = state.db.lock().unwrap();
+            db::create_user(&conn, "ada", "longenough").unwrap();
+            let ada: i64 = conn.query_row("SELECT id FROM users WHERE username = 'ada'", [], |row| row.get(0)).unwrap();
+            let mut make = |name: &str, asks: bool| crate::agent_keys::create(&mut conn, &root, ada, name, "journal", asks, &["Journal".to_string()], None, chrono::Utc::now().timestamp()).unwrap().1;
+            (make("bot", false), make("careful", true))
+        };
+        let app = router(state.clone());
+        let tool = |token: &str, name: &str, arguments: serde_json::Value| {
+            let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": arguments } });
+            let request = Request::builder().method("POST").uri("/mcp").header("authorization", format!("Bearer {token}")).header("content-type", "application/json").header("accept", "application/json, text/event-stream").body(Body::from(body.to_string())).unwrap();
+            let answer = app.clone().oneshot(request);
+            async move {
+                let reply: serde_json::Value = serde_json::from_slice(&body_bytes(answer.await.unwrap()).await).unwrap();
+                let result = &reply["result"];
+                let text = result["content"][0]["text"].as_str().unwrap_or_default().to_string();
+                let about = serde_json::from_str::<serde_json::Value>(&text).unwrap_or(json!(text));
+                (result["isError"] == true, about, result["content"][1]["text"].as_str().unwrap_or_default().to_string())
+            }
+        };
+        let kamery = || std::fs::read_to_string(root.join("Journal/ABOX/Kamery.md")).unwrap();
+
+        // A page comes with what it is connected to, by its topic or only its name.
+        let (error, about, text) = tool(&token, "journal_read", json!({ "topic": "kamery" })).await;
+        assert!(!error, "{about}");
+        assert_eq!((about["topic"].as_str(), text.as_str()), (Some("ABOX/Kamery"), old));
+        assert_eq!(about["links"], json!({ "Panele": "ABOX/Panele", "Nowhere": null }));
+        assert_eq!((about["linkedFrom"].clone(), about["days"].clone()), (json!(["Private/Keys", "ABOX/Panele"]), json!(["2026-12-25"])));
+        let version = about["version"].as_str().unwrap().to_string();
+        let (error, day, _) = tool(&token, "journal_read", json!({ "topic": "2026-12-25" })).await;
+        assert!(!error && day["version"].is_null(), "{day}");
+        assert!(tool(&token, "journal_read", json!({ "topic": "../secret" })).await.0);
+
+        // Rewriting needs the version read, and refuses one the page has moved on from.
+        let new = "# Kamery\n\n## Summary\n\nCameras at the washes, see [[Panele]].\n";
+        let (error, why, _) = tool(&token, "journal_rewrite", json!({ "topic": "ABOX/Kamery", "text": new })).await;
+        assert!(error && why.as_str().unwrap().contains("journal_read"), "{why}");
+        let (_, added, _) = tool(&token, "journal_remember", json!({ "topic": "abox/kamery", "section": "Progress", "text": "c" })).await;
+        assert_eq!(added["topic"], "ABOX/Kamery", "other letters, the same page");
+        for token in [&token, &asking] {
+            let (error, why, _) = tool(token, "journal_rewrite", json!({ "topic": "ABOX/Kamery", "text": new, "version": version })).await;
+            assert!(error && why.as_str().unwrap().contains("changed since"), "{why}");
+        }
+        let before = kamery();
+        assert!(before.contains("- b\n") && before.contains("): c\n"), "{before}");
+        // With the version the last change gave, it is written, and says what is gone.
+        let (error, made, _) = tool(&token, "journal_rewrite", json!({ "topic": "ABOX/Kamery", "text": new, "version": added["version"] })).await;
+        assert!(!error, "{made}");
+        assert_eq!(made["sectionsGone"], json!(["Progress"]));
+        let after = kamery();
+        assert!(after.starts_with("---\nkind: project\nstatus: paused\nlabels: [cctv]\nupdated: ") && after.ends_with(new), "{after}");
+        let change: i64 = state.db.lock().unwrap().query_row("SELECT max(id) FROM agent_changes WHERE tool = 'journal_rewrite'", [], |row| row.get(0)).unwrap();
+        crate::mcp_organise::undo(&state, change, "ada").await.unwrap();
+        assert_eq!(kamery(), before, "undone, it says all it said");
+
+        // A second page of the same name is refused, for a key that asks first too, unless meant.
+        for (token, name) in [(&token, "journal_remember"), (&token, "journal_rewrite"), (&asking, "journal_remember")] {
+            let (error, why, _) = tool(token, name, json!({ "topic": "Projects/Panele sterujace", "section": "Summary", "text": "Again" })).await;
+            assert!(error && why.as_str().unwrap().contains("\"ABOX/Panele\""), "{why}");
+        }
+        assert!(!root.join("Journal/Projects").exists());
+        assert_eq!(state.db.lock().unwrap().query_row("SELECT count(*) FROM agent_changes WHERE status = 'pending'", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+        let (error, made, _) = tool(&token, "journal_remember", json!({ "topic": "Projects/Panele", "section": "Summary", "text": "Solar", "new": true })).await;
+        assert!(!error && made["created"] == true && made["similar"] == json!(["ABOX/Panele"]), "{made}");
+        let (_, made, _) = tool(&token, "journal_rewrite", json!({ "topic": "Projects/Garden", "text": "Roses." })).await;
+        assert!(made["created"] == true && made["similar"].is_null(), "{made}");
+
+        // Searching by words works as ever where nothing is read by meaning.
+        let (error, found, _) = tool(&token, "journal_recall", json!({ "query": "roses" })).await;
+        assert!(!error, "{found}");
+        assert_eq!((found["found"].as_array().unwrap().len(), found["found"][0]["topic"].as_str()), (1, Some("Projects/Garden")));
+    }
+
+    #[tokio::test]
     async fn stopping_does_not_wait_for_ever_for_an_open_connection() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (root, data) = scratch();

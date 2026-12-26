@@ -202,7 +202,7 @@ impl std::ops::Deref for Read {
     }
 }
 
-fn fingerprint(bytes: &[u8]) -> [u8; 32] {
+pub(crate) fn fingerprint(bytes: &[u8]) -> [u8; 32] {
     use sha2::Digest;
     sha2::Sha256::digest(bytes).into()
 }

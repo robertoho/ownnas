@@ -4,95 +4,13 @@
 //!
 //! Nothing is kept anywhere but the files: the links are read from the pages each time.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::*;
 use crate::mcp_journal as journal;
-
-/// Days of the log that are named as linking to a page.
-const MOST_DAYS: usize = 30;
-
-/// A page, or a day of the log, as the wiki needs it.
-struct Page {
-    rel: String,
-    topic: String,
-    title: String,
-    kind: String,
-    status: Option<String>,
-    labels: Vec<String>,
-    updated: Option<String>,
-    modified: i64,
-    summary: String,
-    log: bool,
-    /// The names its `[[links]]` give.
-    links: Vec<String>,
-}
-
-fn read(rel: String, full: &std::path::Path) -> Option<Page> {
-    let text = journal::read_page(full)?;
-    let (header, body) = journal::split_header(&text);
-    let log = journal::is_log(&rel);
-    let topic = journal::handle(&rel);
-    Some(Page {
-        title: if log { topic.clone() } else { journal::title_of(body, &rel) },
-        kind: if log { "log".to_string() } else { journal::page_kind(&header, &rel) },
-        status: header.get("status").map(str::to_string),
-        labels: header.labels(),
-        updated: header.get("updated").map(str::to_string),
-        modified: journal::modified(full),
-        summary: journal::summary_of(body),
-        links: crate::notes::links(body),
-        log,
-        topic,
-        rel,
-    })
-}
-
-/// Which page a `[[link]]` means. It may give the whole topic ("ABOX/Kamery"), with the
-/// journal's folder before it or not, or only the page's name or title. Of several pages with
-/// that name, the one beside the page the link is on.
-struct Names {
-    folder: String,
-    topics: HashMap<String, String>,
-    names: HashMap<String, Vec<String>>,
-}
-
-impl Names {
-    fn new(folder: &str, pages: &[Page]) -> Names {
-        let mut names: HashMap<String, Vec<String>> = HashMap::new();
-        for page in pages.iter().filter(|page| !page.log) {
-            let stem = page.topic.rsplit('/').next().unwrap_or(&page.topic).to_lowercase();
-            let title = page.title.to_lowercase();
-            if title != stem {
-                names.entry(title).or_default().push(page.topic.clone());
-            }
-            names.entry(stem).or_default().push(page.topic.clone());
-        }
-        for found in names.values_mut() {
-            found.sort();
-        }
-        Names { folder: format!("{}/", folder.to_lowercase()), topics: pages.iter().map(|page| (page.topic.to_lowercase(), page.topic.clone())).collect(), names }
-    }
-
-    fn find(&self, link: &str, from: &str) -> Option<&str> {
-        let wanted = link.trim().trim_matches('/').to_lowercase();
-        let wanted = wanted.strip_suffix(".md").unwrap_or(&wanted);
-        let inside = wanted.strip_prefix(&self.folder).unwrap_or(wanted);
-        if let Some(topic) = self.topics.get(inside) {
-            return Some(topic);
-        }
-        let found = self.names.get(inside)?;
-        let beside = |topic: &&String| area(topic) == area(from);
-        found.iter().find(beside).or_else(|| found.first()).map(String::as_str)
-    }
-}
-
-/// The top folder a topic is in, or "" for a page beside them.
-fn area(topic: &str) -> &str {
-    topic.split_once('/').map_or("", |(top, _)| top)
-}
+use crate::wiki::{self, area, Names, Page};
 
 /// The journal's folder in the library and on disk, when it is there.
 fn place(state: &AppState) -> Option<(String, PathBuf)> {
@@ -100,7 +18,7 @@ fn place(state: &AppState) -> Option<(String, PathBuf)> {
 }
 
 fn gather(folder: &str, full: &std::path::Path, access: &Access) -> Vec<Page> {
-    journal::pages_in(full, true, &|rel| access.holds(&format!("{folder}/{rel}"))).into_iter().filter_map(|(rel, full)| read(rel, &full)).collect()
+    journal::pages_in(full, true, &|rel| access.holds(&format!("{folder}/{rel}"))).into_iter().filter_map(|(rel, full)| wiki::read(rel, &full)).collect()
 }
 
 /// Who changed each of these files last, when OwnNAS saw it done: from the versions kept before
@@ -157,7 +75,7 @@ pub(super) async fn pages(State(state): State<Arc<AppState>>, headers: HeaderMap
         };
         let mut days: Vec<&str> = all.iter().filter(|page| page.log).map(|page| page.topic.as_str()).collect();
         days.sort_unstable_by(|a, b| b.cmp(a));
-        days.truncate(MOST_DAYS);
+        days.truncate(wiki::MOST_DAYS);
         let pages: Vec<serde_json::Value> = all
             .iter()
             .filter(|page| !page.log)
@@ -211,20 +129,7 @@ pub(super) async fn page(State(state): State<Arc<AppState>>, headers: HeaderMap,
             let conn = worker.db.lock().unwrap_or_else(|err| err.into_inner());
             authors(&conn, &[(path.clone(), page.modified)]).remove(&path)
         };
-        let links: BTreeMap<&str, Option<&str>> = page.links.iter().map(|link| (link.as_str(), names.find(link, &page.topic))).collect();
-        let (mut linked, mut days) = (Vec::new(), Vec::new());
-        for other in all.iter().filter(|other| other.topic != page.topic) {
-            if other.links.iter().any(|link| names.find(link, &other.topic) == Some(page.topic.as_str())) {
-                if other.log {
-                    days.push(other.topic.as_str());
-                } else {
-                    linked.push((other.title.as_str(), other.topic.as_str()));
-                }
-            }
-        }
-        linked.sort_unstable();
-        days.sort_unstable_by(|a, b| b.cmp(a));
-        days.truncate(MOST_DAYS);
+        let around = wiki::around(&all, &names, page);
         Some(json!({
             "path": path,
             "topic": page.topic,
@@ -238,9 +143,9 @@ pub(super) async fn page(State(state): State<Arc<AppState>>, headers: HeaderMap,
             "by": by,
             "log": page.log,
             "text": text,
-            "links": links,
-            "linkedFrom": linked.iter().map(|(title, topic)| json!({ "title": title, "topic": topic })).collect::<Vec<_>>(),
-            "days": days,
+            "links": around.links,
+            "linkedFrom": around.linked.iter().map(|(title, topic)| json!({ "title": title, "topic": topic })).collect::<Vec<_>>(),
+            "days": around.days,
         }))
     })
     .await
@@ -312,26 +217,4 @@ pub(super) async fn create(State(state): State<Arc<AppState>>, headers: HeaderMa
     invalidate_sizes(&state, &parent_rel_path(&rel));
     record(&state, &user, "wiki-create", &rel);
     Ok(Json(json!({ "path": rel, "topic": inside.trim_end_matches(".md") })))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn page(topic: &str, title: &str) -> Page {
-        Page { rel: format!("{topic}.md"), topic: topic.into(), title: title.into(), kind: "topic".into(), status: None, labels: vec![], updated: None, modified: 0, summary: String::new(), log: false, links: vec![] }
-    }
-
-    #[test]
-    fn links_lead_to_the_page_they_mean() {
-        let pages = [page("ABOX/DisplayLED", "DisplayLED"), page("Projects/DisplayLED", "DisplayLED"), page("ABOX/Panele", "Panele sterujące"), page("README", "Journal")];
-        let names = Names::new("Journal", &pages);
-        assert_eq!(names.find("ABOX/DisplayLED", ""), Some("ABOX/DisplayLED"));
-        assert_eq!(names.find("journal/abox/displayled.md", ""), Some("ABOX/DisplayLED"), "from the library's top, in any case");
-        assert_eq!(names.find("DisplayLED", "Projects/OwnNAS"), Some("Projects/DisplayLED"), "the one beside it");
-        assert_eq!(names.find("DisplayLED", "Learning/Rust"), Some("ABOX/DisplayLED"));
-        assert_eq!(names.find("PANELE STERUJĄCE", ""), Some("ABOX/Panele"), "by its title");
-        assert_eq!(names.find("Panele", ""), Some("ABOX/Panele"), "by its file's name");
-        assert_eq!(names.find("Learning/Panele", ""), None, "another area's page is not taken for it");
-    }
 }

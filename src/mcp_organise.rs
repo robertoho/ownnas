@@ -338,7 +338,7 @@ fn summarize(name: &str, args: &Args<'_>) -> String {
         "add_paragraphs" => format!("Add {} paragraph(s) to {}", args.texts("paragraphs").len(), args.path()),
         "upload_file" => format!("Upload {} into {}", args.text("name"), args.path()),
         "import_url" => format!("Import {} into {}", args.text("url"), if args.path().is_empty() { "/".to_string() } else { args.path() }),
-        "journal_log" | "journal_remember" => crate::mcp_journal::summarize(name, args),
+        "journal_log" | "journal_remember" | "journal_rewrite" => crate::mcp_journal::summarize(name, args),
         "create_note" => format!("Make the note “{}”", if args.text("title").trim().is_empty() { args.text("text").lines().next().unwrap_or_default().chars().take(60).collect::<String>() } else { args.text("title") }),
         "append_to_note" => format!("Add to the note {}", args.path()),
         "tick_item" => format!("{} “{}” in {}", if args.raw().get("done").and_then(Value::as_bool).unwrap_or(true) { "Tick" } else { "Untick" }, args.text("item"), args.path()),
@@ -388,6 +388,9 @@ async fn ask(state: &Arc<AppState>, key: &AgentKey, name: &str, args: &Args<'_>,
     })
     .await?;
     writable(state, key, name, args).await?;
+    if crate::mcp_journal::is_write(name) {
+        crate::mcp_journal::check(state, key, name, args).await?;
+    }
     let conn = state.db.lock().unwrap_or_else(|err| err.into_inner());
     let id = agent_keys::add_change(&conn, key, name, args.raw(), summary, "pending", None, "", now()).map_err(Stop::Failed)?;
     let mut answer = json!({

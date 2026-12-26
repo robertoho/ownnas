@@ -57,6 +57,7 @@ pub mod mcp_place;
 pub mod mcp_records;
 pub mod mcp_write;
 pub mod mcp_journal;
+mod wiki;
 pub mod mcp_notes;
 pub mod mcp_ask;
 pub mod mcp_links;

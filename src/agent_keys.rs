@@ -295,7 +295,7 @@ pub struct LogEntry {
 }
 
 /// A path a key may use: where it really is, once links are followed.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Allowed {
     pub rel: String,
     pub full: PathBuf,

@@ -2,6 +2,18 @@
 
 What changed in each version of the OwnNAS server. The apps say what is new in their own stores.
 
+## Unreleased
+
+### Added
+
+- **Better wiki tools for agents (MCP).** `journal_read` finds a page by its name alone, and says where its links lead, what links to it and which days of the log are about it. The new `journal_rewrite` writes a whole page anew, to tidy one that has grown or to merge two; it refuses when the page changed since the agent read it, and what the page held stays in its history. A new page with the name of one already there is refused unless the agent says it is about something else, and one with a similar name is pointed out. `journal_recall` also finds pages by meaning, where documents are read by meaning (Settings → Indexing → Ask).
+
+### Fixed
+
+- When two agents write to one journal page at the same moment, the second is told to try again instead of writing over the first.
+- Documents are read by meaning as soon as Ask's model is downloaded, not up to two minutes later.
+- A journal page's header keeps lists written over several lines when an agent adds to the page.
+
 ## 0.9.47
 
 ### Added

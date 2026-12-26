@@ -427,10 +427,11 @@ pub(super) async fn set_settings(State(state): State<Arc<AppState>>, headers: He
         use crate::ml::Feature;
         let feature = Feature::for_text_model(model);
         let other = if feature == Feature::AskEnglish { Feature::AskMultilingual } else { Feature::AskEnglish };
-        let (ask, models) = (state.ask.clone(), state.models.clone());
+        let (ask, documents, models) = (state.ask.clone(), state.doc_meaning.clone(), state.models.clone());
         let switched = move || {
             models.remove(other);
             ask.wake();
+            documents.wake();
         };
         if state.models.ready(feature) {
             switched();
