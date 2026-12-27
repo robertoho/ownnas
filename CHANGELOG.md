@@ -2,6 +2,12 @@
 
 What changed in each version of the OwnNAS server. The apps say what is new in their own stores.
 
+## Unreleased
+
+### Fixed
+
+- Agents whose app reads only the structured part of an answer (Claude's desktop app does) get the text of files, earlier versions, notes and journal pages, not just their details.
+
 ## 0.9.49
 
 ### Added

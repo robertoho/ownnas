@@ -424,7 +424,9 @@ fn output_schema(name: &str) -> Option<Value> {
         "search" => object(json!({ "more": boolean, "hits": list_of(json!({ "path": string })) })),
         "ask_folders" => object(json!({ "byMeaning": boolean, "folders": list_of(json!({ "path": string, "description": string, "files": list_of(json!({ "path": string })) })) })),
         "folder_descriptions" => object(json!({ "more": boolean, "folders": list_of(json!({ "path": string, "description": string })) })),
-        "read_text" | "read_version" => object(json!({ "path": string, "offset": integer, "nextOffset": { "type": ["integer", "null"] }, "totalBytes": integer })),
+        // `note` is a remark about the text, such as that it was read from a picture.
+        "read_text" => object(json!({ "path": string, "offset": integer, "nextOffset": integer, "totalBytes": integer, "text": string, "note": string })),
+        "read_version" => object(json!({ "path": string, "version": integer, "offset": integer, "nextOffset": integer, "totalBytes": integer, "text": string })),
         "get_info" => object(json!({ "name": string, "path": string, "dir": boolean, "kind": string, "size": { "type": ["integer", "null"] }, "modified": { "type": ["integer", "null"] }, "tags": strings, "protected": boolean })),
         "read_table" => object(json!({ "path": string, "sheet": string, "firstRow": integer, "more": boolean, "rows": { "type": "array", "items": strings }, "sheets": list_of(json!({ "name": string, "rows": integer, "columns": integer })) })),
         "list_versions" => object(json!({ "path": string, "versions": list_of(json!({ "version": integer, "replaced": string, "size": integer, "by": string, "reason": string })) })),
@@ -435,7 +437,7 @@ fn output_schema(name: &str) -> Option<Value> {
         "folder_usage" => object(json!({ "path": string, "bytes": integer, "files": integer, "folders": list_of(json!({ "path": string, "bytes": integer, "files": integer })), "largestFiles": list_of(json!({ "path": string, "bytes": integer })) })),
         "find_duplicates" => object(json!({ "path": string, "wastedBytes": integer, "more": boolean, "groups": list_of(json!({ "size": integer, "copies": list_of(json!({ "path": string, "modified": string })) })) })),
         "list_notes" => object(json!({ "notes": list_of(json!({ "path": string, "title": string, "start": string, "labels": strings, "pinned": boolean, "archived": boolean })) })),
-        "read_note" => object(json!({ "path": string, "title": string, "links": strings, "linkedFrom": list_of(json!({ "path": string, "title": string })) })),
+        "read_note" => object(json!({ "path": string, "title": string, "text": string, "links": strings, "linkedFrom": list_of(json!({ "path": string, "title": string })) })),
         _ => return None,
     })
 }
@@ -667,9 +669,7 @@ async fn call_tool(state: &Arc<AppState>, key: &AgentKey, params: &Value) -> Res
     }
     Ok(match outcome {
         Ok(content) => {
-            // The same answer as data, for clients that read it so (MCP 2025-06-18).
-            let structured = content.first().and_then(|first| first["text"].as_str()).and_then(|text| serde_json::from_str::<Value>(text).ok()).filter(Value::is_object);
-            match structured {
+            match structured(&content) {
                 Some(structured) => json!({ "content": content, "structuredContent": structured, "isError": false }),
                 None => json!({ "content": content, "isError": false }),
             }
@@ -682,6 +682,19 @@ async fn call_tool(state: &Arc<AppState>, key: &AgentKey, params: &Value) -> Res
             json!({ "content": [{ "type": "text", "text": message }], "isError": true })
         }
     })
+}
+
+/// The same answer as data, for clients that read only that (MCP 2025-06-18): the object of the
+/// first block, with the text of the blocks after it as `text` and, for a remark about that text,
+/// `note`. A field the object already has is kept, and pictures stay in `content` alone.
+fn structured(content: &[Value]) -> Option<Value> {
+    let (first, rest) = content.split_first()?;
+    let mut answer = serde_json::from_str::<Value>(first["text"].as_str()?).ok()?;
+    let fields = answer.as_object_mut()?;
+    for (name, text) in ["text", "note"].into_iter().zip(rest.iter().filter_map(|block| block["text"].as_str())) {
+        fields.entry(name).or_insert_with(|| json!(text));
+    }
+    Some(answer)
 }
 
 pub(crate) fn as_text(value: &Value) -> Vec<Value> {
@@ -1313,6 +1326,21 @@ pub(crate) fn base64(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_answer_as_data_holds_the_text_but_no_picture() {
+        let text = |text: &str| json!({ "type": "text", "text": text });
+        let about = text(r#"{"path":"a.txt"}"#);
+        let picture = json!({ "type": "image", "data": "AAAA", "mimeType": "image/jpeg" });
+        assert_eq!(structured(std::slice::from_ref(&about)), Some(json!({ "path": "a.txt" })));
+        assert_eq!(structured(&[about.clone(), text("Hello"), text("By OCR")]), Some(json!({ "path": "a.txt", "text": "Hello", "note": "By OCR" })));
+        assert_eq!(structured(&[about.clone(), text("")]), Some(json!({ "path": "a.txt", "text": "" })), "an empty file is said to be empty");
+        assert_eq!(structured(&[about, picture.clone(), text("Hello")]), Some(json!({ "path": "a.txt", "text": "Hello" })));
+        assert_eq!(structured(&[text(r#"{"text":"mine"}"#), text("other")]), Some(json!({ "text": "mine" })), "a field already there is kept");
+        assert_eq!(structured(&[picture]), None);
+        assert_eq!(structured(&[text("Only words")]), None);
+        assert_eq!(structured(&[]), None);
+    }
 
     #[test]
     fn resource_addresses_round_trip() {

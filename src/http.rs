@@ -14499,6 +14499,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agents_that_read_only_structured_answers_get_the_text() {
+        let (root, data) = scratch();
+        let state = Arc::new(new_state(root.clone(), data, false, false, false, false, crate::update::UpdateConfig::default()).unwrap());
+        let notes = notes_folder(&state);
+        for folder in ["Docs", "Journal/Projects", notes.as_str()] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        let page = "# Garden\n\n## Summary\n\nBeds and paths.\n";
+        std::fs::write(root.join("Docs/plan.txt"), "First plan").unwrap();
+        std::fs::write(root.join("Docs/receipt.jpg"), b"a picture").unwrap();
+        std::fs::write(root.join("Journal/Projects/Garden.md"), page).unwrap();
+        std::fs::write(root.join(&notes).join("Shopping.md"), "# Shopping\n\n- [ ] Milk\n").unwrap();
+        let (token, version) = {
+            let mut conn = state.db.lock().unwrap();
+            let version = crate::versions::keep_for_agent(&conn, &state.versions, &root.join("Docs/plan.txt"), "Docs/plan.txt", "ada").unwrap().unwrap();
+            conn.execute("INSERT INTO idx.content_text (path, size, mtime, body, indexed_at) VALUES ('Docs/receipt.jpg', 9, 0, 'Total 12.50', 0)", []).unwrap();
+            db::create_user(&conn, "ada", "longenough").unwrap();
+            let ada: i64 = conn.query_row("SELECT id FROM users WHERE username = 'ada'", [], |row| row.get(0)).unwrap();
+            (crate::agent_keys::create(&mut conn, &root, ada, "bot", "read", false, &["/".to_string()], None, chrono::Utc::now().timestamp()).unwrap().1, version)
+        };
+        std::fs::write(root.join("Docs/plan.txt"), "Second plan").unwrap();
+        let app = router(state.clone());
+        let ask = |method: &str, params: serde_json::Value| {
+            let request = Request::builder().method("POST").uri("/mcp").header("authorization", format!("Bearer {token}")).header("content-type", "application/json")
+                .body(Body::from(json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string())).unwrap();
+            let response = app.clone().oneshot(request);
+            async move { serde_json::from_slice::<serde_json::Value>(&body_bytes(response.await.unwrap()).await).unwrap()["result"].clone() }
+        };
+        let listed = ask("tools/list", json!({})).await;
+        let note = format!("{notes}/Shopping.md");
+        for (name, arguments, text) in [
+            ("read_text", json!({ "path": "Docs/plan.txt" }), "Second plan"),
+            ("read_text", json!({ "path": "Docs/receipt.jpg" }), "Total 12.50"),
+            ("read_version", json!({ "path": "Docs/plan.txt", "version": version }), "First plan"),
+            ("read_note", json!({ "path": note }), "# Shopping\n\n- [ ] Milk\n"),
+            ("journal_read", json!({ "topic": "Projects/Garden" }), page),
+        ] {
+            let result = ask("tools/call", json!({ "name": name, "arguments": arguments })).await;
+            assert_eq!(result["isError"], false, "{name}: {result}");
+            assert_eq!(result["structuredContent"]["text"], text, "{name}: {result}");
+            assert!(result["structuredContent"]["path"].is_string(), "{name}: {result}");
+            // Clients that read the blocks get them as before.
+            assert_eq!(result["content"][1]["text"], text, "{name}: {result}");
+            let about: serde_json::Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert!(about["text"].is_null(), "{name}: {result}");
+            let ocr = arguments["path"] == "Docs/receipt.jpg";
+            assert_eq!(result["structuredContent"]["note"].as_str().is_some_and(|note| note.contains("OCR")), ocr, "{name}: {result}");
+            let tool = listed["tools"].as_array().unwrap().iter().find(|tool| tool["name"] == name).unwrap();
+            assert!(tool["outputSchema"].is_null() || tool["outputSchema"]["properties"]["text"]["type"] == "string", "{tool}");
+        }
+    }
+
+    #[tokio::test]
     async fn agents_read_and_change_text_in_its_own_character_set() {
         let (root, data) = scratch();
         let state = Arc::new(new_state(root.clone(), data, false, false, false, false, crate::update::UpdateConfig::default()).unwrap());
