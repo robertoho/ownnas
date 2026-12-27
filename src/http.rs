@@ -12468,6 +12468,9 @@ mod tests {
     async fn an_account_limited_to_folders_reaches_nothing_else() {
         let (root, data) = scratch();
         let state = Arc::new(new_state(root.clone(), data, false, false, false, false, crate::update::UpdateConfig::default()).unwrap());
+        // The feed is to hold only what this test records: the watcher reports the files made
+        // here whenever the system gets to it, also after the cursor was taken.
+        state.changes.stop_watching();
         {
             let conn = state.db.lock().unwrap();
             db::create_user(&conn, "ada", "longenough").unwrap();
