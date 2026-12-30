@@ -11860,16 +11860,34 @@ async fn agent_key_usage(
     Ok(Json(usage))
 }
 
-/// What needs an administrator: changes waiting for approval, and keys refused again and again
-/// in the last hour (looking for a way out of their folders, or lost).
-async fn agent_key_attention(State(state): State<std::sync::Arc<AppState>>, headers: HeaderMap) -> Result<impl IntoResponse, ApiError> {
+#[derive(Deserialize)]
+struct AgentAttentionQuery {
+    /// Only the changes waiting, without looking through the log for refused keys (the web app
+    /// asks every few seconds).
+    #[serde(default)]
+    changes: bool,
+}
+
+/// What needs an administrator: changes waiting for approval (how many, and the newest of them),
+/// and keys refused again and again in the last hour (looking for a way out of their folders, or
+/// lost).
+async fn agent_key_attention(
+    State(state): State<std::sync::Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<AgentAttentionQuery>,
+) -> Result<impl IntoResponse, ApiError> {
     let (user, _) = require_user(&state, &headers)?;
     require_admin(&user)?;
+    let failed = |err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err);
     let conn = state.db.lock().unwrap_or_else(|err| err.into_inner());
-    let pending: i64 = conn.query_row("SELECT count(*) FROM agent_changes WHERE status = 'pending'", [], |row| row.get(0)).unwrap_or(0);
-    let probing = crate::agent_keys::refused_since(&conn, chrono::Utc::now().timestamp() - 3600, AGENT_REFUSALS_ALERT).map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err))?;
+    let (pending, waiting) = crate::agent_keys::waiting(&conn, 20).map_err(failed)?;
+    let probing = if query.changes {
+        Vec::new()
+    } else {
+        crate::agent_keys::refused_since(&conn, chrono::Utc::now().timestamp() - 3600, AGENT_REFUSALS_ALERT).map_err(failed)?
+    };
     let probing: Vec<serde_json::Value> = probing.into_iter().map(|(id, name, refused)| json!({ "id": id, "name": name, "refused": refused })).collect();
-    Ok(Json(json!({ "pending": pending, "probing": probing })))
+    Ok(Json(json!({ "pending": pending, "waiting": waiting, "probing": probing })))
 }
 
 /// Every tool by the level that brings it, to choose a key's tools.
@@ -14192,12 +14210,32 @@ mod tests {
         assert!(!root.join("Docs/contract.pdf").exists());
         assert_eq!(std::fs::read(offers_dir.join(first.to_string())).unwrap(), b"%PDF-");
         assert_eq!(status_of(first).await, "pending");
+        // What the web app's notification asks for: in short, without the file, and only for
+        // an administrator.
+        let login = Request::builder().method("POST").uri("/api/login").header("content-type", "application/json").header("x-ownnas", "1")
+            .body(Body::from(json!({ "username": "ada", "password": "longenough" }).to_string())).unwrap();
+        let cookie = app.clone().oneshot(login).await.unwrap().headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string();
+        let attention = |cookie: Option<String>| {
+            let mut request = Request::builder().uri("/api/agent-keys/attention?changes=true");
+            if let Some(cookie) = cookie {
+                request = request.header("cookie", cookie);
+            }
+            app.clone().oneshot(request.body(Body::empty()).unwrap())
+        };
+        assert_eq!(attention(None).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        let seen: serde_json::Value = serde_json::from_slice(&body_bytes(attention(Some(cookie.clone())).await.unwrap()).await).unwrap();
+        assert_eq!(seen["pending"], 1);
+        let waiting = &seen["waiting"][0];
+        assert_eq!((&waiting["id"], &waiting["keyName"], &waiting["offer"]), (&json!(first), &json!("offerer"), &json!(true)));
+        assert!(waiting["summary"].as_str().unwrap().contains("contract.pdf") && waiting.get("arguments").is_none(), "{waiting}");
         // Accepted: put in the folder, and the agent is told so.
         let accepted = crate::mcp_organise::decide(&state, first, true, "ada").await.unwrap();
         assert_eq!(accepted.status, "done");
         assert_eq!(std::fs::read(root.join("Docs/contract.pdf")).unwrap(), b"%PDF-");
         assert!(!offers_dir.join(first.to_string()).exists());
         assert_eq!(status_of(first).await, "accepted");
+        let seen: serde_json::Value = serde_json::from_slice(&body_bytes(attention(Some(cookie)).await.unwrap()).await).unwrap();
+        assert_eq!((&seen["pending"], &seen["waiting"]), (&json!(0), &json!([])));
         let (_, accepted) = tool("pending_changes", json!({ "status": "accepted" })).await;
         assert_eq!(accepted["changes"].as_array().unwrap().len(), 1);
 

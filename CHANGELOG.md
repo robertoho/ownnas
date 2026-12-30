@@ -2,6 +2,18 @@
 
 What changed in each version of the OwnNAS server. The apps say what is new in their own stores.
 
+## Unreleased
+
+### Added
+
+- **Changes agents ask for show as a notification.** When an agent whose key asks first wants to change something, a card appears within seconds, wherever you are in the web app, with what it wants to do and **Approve** and **Decline**. It stays until you answer or hide it, and the browser tab's title counts what is waiting. Over HTTPS, OwnNAS can also show a system notification while its tab is open behind other windows.
+- Settings → AI agents lists the changes waiting for you first, from every key, with the buttons to answer them.
+
+### Fixed
+
+- **Changes (1 waiting)** on a key opens the list. It had opened by itself, out of sight further down, so pressing the button closed it.
+- Approving a change that could not be carried out says why.
+
 ## 0.9.50
 
 ### Fixed

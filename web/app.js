@@ -326,6 +326,7 @@ function showLogin(message) {
     ? "An app is asking to connect to this library. Sign in as an administrator to choose what it may use."
     : "Sign in to browse this library.";
   state.me = null;
+  clearAgentChanges();
 }
 
 function showApp() {
@@ -2708,7 +2709,7 @@ function agentMark(entry) {
 async function agentKeysModule() {
   if (!agentKeys) {
     agentKeys = await import("/assets/agent-keys.js");
-    agentKeys.init({ api, toast, askConfirm, pickFolder, onAgentAccessChange: () => refreshAgentMarks().catch(() => {}) });
+    agentKeys.init({ api, toast, askConfirm, pickFolder, onAgentAccessChange: () => refreshAgentMarks().catch(() => {}), onAgentChangesDecided: () => pollAgentChanges(), openSettings: () => openSettings("agents") });
   }
   return agentKeys;
 }
@@ -2768,12 +2769,22 @@ async function terminalPanel() {
       setBadge: (count) => {
         $("terminals-badge").hidden = !count;
         $("terminals-badge").textContent = count > 9 ? "9+" : String(count);
-        document.title = count ? `(${count}) OwnNAS` : "OwnNAS";
+        terminalsWaiting = count;
+        syncTitle();
       },
     });
     terminalModule = module;
   }
   return terminalModule;
+}
+
+let terminalsWaiting = 0;
+let agentChangesWaiting = 0;
+
+/// The tab's title counts what waits for the person: terminals, and changes agents ask for.
+function syncTitle() {
+  const count = terminalsWaiting + agentChangesWaiting;
+  document.title = count ? `(${count}) OwnNAS` : "OwnNAS";
 }
 
 function syncTerminalButton() {
@@ -2783,7 +2794,8 @@ function syncTerminalButton() {
     terminalPanel().then((module) => module.background()).catch(() => {});
   } else {
     $("terminals-badge").hidden = true;
-    document.title = "OwnNAS";
+    terminalsWaiting = 0;
+    syncTitle();
   }
 }
 
@@ -6737,7 +6749,7 @@ async function boot() {
   if (!reminderTimer) reminderTimer = setInterval(pollReminders, 60_000);
   if (state.me.admin) {
     pollAgentChanges();
-    if (!agentChangesTimer) agentChangesTimer = setInterval(pollAgentChanges, 60_000);
+    if (!agentChangesTimer) agentChangesTimer = setInterval(pollAgentChanges, 10_000);
   }
   syncControls();
   // Music from before a reload comes back paused, where it was.
@@ -7061,23 +7073,48 @@ async function pollReminders() {
   } catch { /* tried again in a minute */ }
 }
 
+let agentPolls = 0;
+let agentPollLast = 0;
+let agentsProbing = [];
+
+/// What agents ask for, every few seconds: a card to approve or decline it (agent-keys.js), the
+/// count in the tab's title, and a line in the status bar. Keys refused often are looked for
+/// once a minute.
 async function pollAgentChanges() {
   if (!state.me?.admin) return;
+  const poll = ++agentPollLast;
+  const full = agentPolls++ % 6 === 0;
   try {
-    const { pending, probing } = await api("/api/agent-keys/attention");
+    const answer = await api(`/api/agent-keys/attention${full ? "" : "?changes=true"}`);
+    // A later look, or a sign-out, has overtaken this one.
+    if (poll !== agentPollLast || !state.me?.admin) return;
+    if (full) agentsProbing = answer.probing;
+    const { pending } = answer;
     const notes = [];
     if (pending) notes.push(pending === 1 ? "1 agent change waiting" : `${pending} agent changes waiting`);
-    if (probing.length === 1) notes.push(`Agent key “${probing[0].name}” refused ${probing[0].refused} times`);
-    else if (probing.length) notes.push(`${probing.length} agent keys refused often`);
+    if (agentsProbing.length === 1) notes.push(`Agent key “${agentsProbing[0].name}” refused ${agentsProbing[0].refused} times`);
+    else if (agentsProbing.length) notes.push(`${agentsProbing.length} agent keys refused often`);
     $("agent-pill").hidden = !notes.length;
     $("agent-pill-text").textContent = notes.join(" · ");
-  } catch {}
+    agentChangesWaiting = pending;
+    syncTitle();
+    if (pending || agentKeys) (await agentKeysModule()).updateWaiting(answer);
+  } catch { /* tried again in a moment */ }
+}
+
+/// Signed out: nothing of the last person's stays on the page.
+function clearAgentChanges() {
+  agentPollLast += 1;
+  agentPolls = 0;
+  agentsProbing = [];
+  agentChangesWaiting = 0;
+  syncTitle();
+  $("agent-pill").hidden = true;
+  if (agentKeys) agentKeys.updateWaiting({ pending: 0, waiting: [] });
 }
 
 $("agent-pill-open").addEventListener("click", () => {
-  openSettings("agents");
-  // Seen: it comes back with the next check while changes are still waiting.
-  $("agent-pill").hidden = true;
+  agentKeysModule().then((module) => module.openWaiting()).catch((err) => toast(err.message, true));
 });
 
 // ---- Deadlines in records (records.rs): what has passed or is coming up ----

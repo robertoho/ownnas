@@ -280,6 +280,157 @@ export function connectForm(dialog, client, params) {
   paint();
 }
 
+// ---- Changes waiting for an administrator, whichever key asked ----
+
+let waitingHost = null;
+let waitingShown = "";
+let jumpToWaiting = false;
+let notice = null;
+const DISMISSED_KEY = "ownnas-agent-notice-dismissed";
+const NOTIFIED_KEY = "ownnas-agent-notified";
+const NOTICE_ROWS = 3;
+
+function storedNumber(storage, key) {
+  try { return Number(storage().getItem(key)) || 0; } catch { return 0; }
+}
+function storeNumber(storage, key, value) {
+  try { storage().setItem(key, String(value)); } catch { /* shown again next time */ }
+}
+const perTab = () => sessionStorage;
+const perBrowser = () => localStorage;
+
+/// Approves or declines changes, one after another, and says what became of them.
+async function decide(changes, approve) {
+  let done = 0;
+  let wrong = "";
+  for (const { id } of changes) {
+    try {
+      const { change } = await ctx.api("/api/agent-keys/changes/decide", { method: "POST", json: { id, approve } });
+      // Approved, but it could not be carried out (the file is gone, say).
+      if (approve && change.status !== "done") wrong = change.result || "The change could not be made";
+      else done += 1;
+    } catch (err) {
+      wrong = err.message;
+    }
+  }
+  if (wrong) ctx.toast(changes.length > 1 ? `${done} of ${changes.length} done. ${wrong}` : wrong, true);
+  else ctx.toast(changes.length > 1 ? `${approve ? "Approved" : "Declined"} ${done} changes` : approve ? "Approved: the change is made" : "Declined: nothing was changed");
+  if (ctx.onAgentChangesDecided) await ctx.onAgentChangesDecided();
+}
+
+/// One waiting change: who asks, for what, and the buttons to answer.
+function waitingRow(change, after) {
+  const answer = (approve) => async (event) => {
+    const row = event.currentTarget.closest("li");
+    for (const button of row.querySelectorAll("button")) button.disabled = true;
+    await decide([change], approve);
+    if (after) await after();
+  };
+  return el("li", { class: "agent-waiting-row" },
+    el("p", { class: "agent-waiting-what" }, el("strong", {}, change.keyName), change.offer ? " offers a file: " : " asks: ", change.summary),
+    el("div", { class: "agent-actions" },
+      el("button", { type: "button", class: "primary", onclick: answer(true) }, change.offer ? "Accept" : "Approve"),
+      el("button", { type: "button", onclick: answer(false) }, "Decline"),
+      change.offer ? el("a", { href: `/api/agent-keys/changes/offer?id=${change.id}`, target: "_blank", rel: "noopener" }, "Look") : null,
+      el("span", { class: "muted" }, dateTime(change.at))));
+}
+
+/// System notifications, for when OwnNAS is not the window in front. Browsers allow them only
+/// over HTTPS (or on this computer), and only after the person says yes.
+const canNotify = () => window.isSecureContext && "Notification" in window;
+
+function notifyButton() {
+  if (!canNotify() || Notification.permission !== "default") return null;
+  const button = el("button", { type: "button", class: "link-button", onclick: async () => {
+    let answer = "default";
+    try { answer = await Notification.requestPermission(); } catch { /* not offered here */ }
+    if (answer === "granted") ctx.toast("You will be notified while OwnNAS is open in this browser");
+    if (answer !== "default") button.remove();
+  } }, "Notify me when I'm in another window");
+  return button;
+}
+
+function notifySystem(waiting) {
+  const last = storedNumber(perBrowser, NOTIFIED_KEY);
+  const fresh = waiting.filter((change) => change.id > last);
+  if (!fresh.length) return;
+  storeNumber(perBrowser, NOTIFIED_KEY, fresh[0].id);
+  if (!canNotify() || Notification.permission !== "granted" || (!document.hidden && document.hasFocus())) return;
+  try {
+    const one = fresh.length === 1;
+    const shown = new Notification(one ? `${fresh[0].keyName} asks to make a change` : `${fresh.length} agent changes are waiting for you`, {
+      body: one ? fresh[0].summary : fresh.slice(0, NOTICE_ROWS).map((change) => change.summary).join("\n"),
+      tag: `ownnas-agent-change-${fresh[0].id}`,
+    });
+    shown.onclick = () => { window.focus(); openWaiting(); };
+  } catch { /* phones refuse these from a page: the card still shows */ }
+}
+
+/// Settings → AI agents, at the changes waiting.
+export function openWaiting() {
+  jumpToWaiting = true;
+  ctx.openSettings();
+  hideNotice();
+}
+
+function hideNotice() {
+  if (notice) notice.remove();
+  notice = null;
+}
+
+/// The card over the page. It stays until each change is answered or it is dismissed, and comes
+/// back when an agent asks for something else.
+function paintNotice(pending, waiting) {
+  const dismissed = storedNumber(perTab, DISMISSED_KEY);
+  const fresh = waiting.filter((change) => change.id > dismissed);
+  // Settings shows the same list.
+  if (!fresh.length || sectionShown()) return hideNotice();
+  const shown = `${pending}:${fresh.map((change) => change.id).join()}`;
+  if (notice && notice.dataset.shown === shown) return;
+  hideNotice();
+  const rest = pending - Math.min(fresh.length, NOTICE_ROWS);
+  notice = el("section", { class: "agent-notice", role: "status", "aria-label": "Changes agents ask for", "data-shown": shown },
+    el("div", { class: "agent-notice-head" },
+      el("strong", {}, pending === 1 ? "An agent change needs your approval" : `${pending} agent changes need your approval`),
+      el("button", { type: "button", class: "agent-notice-close", "aria-label": "Hide until an agent asks again", title: "Hide until an agent asks again", onclick: () => {
+        storeNumber(perTab, DISMISSED_KEY, waiting[0].id);
+        hideNotice();
+      } }, "✕")),
+    el("ul", {}, fresh.slice(0, NOTICE_ROWS).map((change) => waitingRow(change))),
+    el("div", { class: "agent-notice-foot" },
+      el("button", { type: "button", class: "link-button", onclick: openWaiting }, rest > 0 ? `See all ${pending}` : "Open in Settings"),
+      notifyButton()));
+  document.body.append(notice);
+}
+
+const sectionShown = () => !!section && section.isConnected && section.getClientRects().length > 0;
+
+function paintWaiting(pending, waiting) {
+  if (!waitingHost) return;
+  waitingShown = `${pending}:${waiting.map((change) => change.id).join()}`;
+  waitingHost.hidden = !waiting.length;
+  waitingHost.replaceChildren(...(!waiting.length ? [] : [
+    el("p", { class: "backup-headline" }, `${pending} change${pending === 1 ? "" : "s"} waiting for your approval`),
+    el("ul", { class: "agent-waiting-list" }, waiting.map((change) => waitingRow(change, () => render()))),
+    pending > waiting.length ? el("p", { class: "muted" }, `These are the newest ${waiting.length}. The others follow as you answer.`) : null,
+    el("div", { class: "agent-actions" },
+      waiting.length > 1 ? el("button", { type: "button", onclick: async (event) => {
+        event.currentTarget.disabled = true;
+        // In the order they were asked for: a later one may need an earlier one.
+        await decide(waiting.slice().reverse(), true);
+        await render();
+      } }, pending > waiting.length ? `Approve these ${waiting.length}` : `Approve all ${waiting.length}`) : null,
+      notifyButton()),
+  ].filter(Boolean)));
+}
+
+/// Told by app.js every few seconds what is waiting: `{ pending, waiting }`.
+export function updateWaiting({ pending, waiting }) {
+  notifySystem(waiting);
+  if (sectionShown() && waitingShown !== `${pending}:${waiting.map((change) => change.id).join()}`) paintWaiting(pending, waiting);
+  paintNotice(pending, waiting);
+}
+
 function keyStatus(key, now) {
   if (key.revokedAt) return `Revoked ${date(key.revokedAt)}`;
   if (key.expiresAt && key.expiresAt <= now) return `Expired ${date(key.expiresAt)}`;
@@ -291,7 +442,9 @@ async function paintChanges(key, host) {
   const { changes } = await ctx.api(`/api/agent-keys/changes?id=${key.id}&limit=200`);
   const act = async (url, json) => {
     try {
-      await ctx.api(url, { method: "POST", json });
+      const { change } = await ctx.api(url, { method: "POST", json });
+      if (change && change.status === "failed") ctx.toast(change.result || "The change could not be made", true);
+      if (ctx.onAgentChangesDecided) ctx.onAgentChangesDecided();
       await render({ open: key.id });
     } catch (err) {
       ctx.toast(err.message, true);
@@ -305,9 +458,7 @@ async function paintChanges(key, host) {
   const pending = changes.filter((change) => change.status === "pending");
   const bulk = el("div", { class: "agent-actions" },
     pending.length > 1 ? el("button", { type: "button", onclick: async () => {
-      for (const change of pending) {
-        try { await ctx.api("/api/agent-keys/changes/decide", { method: "POST", json: { id: change.id, approve: true } }); } catch (err) { ctx.toast(err.message, true); }
-      }
+      await decide(pending.slice().sort((a, b) => a.id - b.id), true);
       await render({ open: key.id });
     } }, `Approve all ${pending.length}`) : null,
     undoableToday ? el("button", { type: "button", onclick: async () => {
@@ -593,21 +744,28 @@ function keyCard(key, now, waiting, open, probing) {
     }
   } }, "Usage");
   const changesHost = el("div", { class: "agent-log", hidden: true });
-  const showChanges = organises && el("button", { type: "button" }, waiting ? `Changes (${waiting} waiting)` : "Changes");
+  const showChanges = (organises || waiting > 0) && el("button", { type: "button", "aria-expanded": "false" }, waiting ? `Changes (${waiting} waiting)` : "Changes");
   const toggleChanges = async () => {
     if (!changesHost.hidden) {
       changesHost.hidden = true;
+      showChanges.setAttribute("aria-expanded", "false");
       return;
     }
     try {
       await paintChanges(key, changesHost);
       changesHost.hidden = false;
+      showChanges.setAttribute("aria-expanded", "true");
     } catch (err) {
       ctx.toast(err.message, true);
     }
   };
-  if (showChanges) showChanges.addEventListener("click", toggleChanges);
-  if (organises && open) toggleChanges();
+  if (showChanges) {
+    showChanges.addEventListener("click", async () => {
+      await toggleChanges();
+      if (!changesHost.hidden) changesHost.scrollIntoView({ block: "nearest" });
+    });
+    if (open) toggleChanges();
+  }
   const approval = organises && active && el("button", { type: "button", onclick: async () => {
     try {
       await ctx.api("/api/agent-keys/approval", { method: "POST", json: { id: key.id, approve: !key.approve } });
@@ -655,14 +813,15 @@ async function unexclude(path, keys) {
 
 async function render({ open } = {}) {
   if (!section || !section.isConnected) return;
-  const [{ keys, pending = {}, excludedForEveryKey = [] }, attention] = await Promise.all([ctx.api("/api/agent-keys"), ctx.api("/api/agent-keys/attention").catch(() => ({ probing: [] }))]);
-  const waiting = Object.values(pending).reduce((sum, count) => sum + count, 0);
+  const [{ keys, pending = {}, excludedForEveryKey = [] }, attention] = await Promise.all([ctx.api("/api/agent-keys"), ctx.api("/api/agent-keys/attention").catch(() => ({ pending: 0, waiting: [], probing: [] }))]);
+  waitingHost = el("div", { class: "backup-card agent-waiting", role: "status" });
+  paintWaiting(attention.pending, attention.waiting);
   const now = Math.floor(Date.now() / 1000);
   // replaceChildren would show a null as the text "null".
   section.replaceChildren(...[
     el("h3", {}, "AI agents"),
+    waitingHost,
     el("p", { class: "muted" }, "A key lets an AI agent search and read the library over MCP, and, if you allow it, organise it. You choose what each key can reach. Agents never delete anything for good, and never see hidden files or the Trash."),
-    waiting ? el("p", { class: "backup-card agent-waiting", role: "status" }, `${waiting} change${waiting === 1 ? "" : "s"} waiting for your approval: open Changes on the key below.`) : null,
     el("p", {}, "Address for agents: ", el("code", {}, endpoint()), " ", el("button", { type: "button", class: "agent-copy", onclick: () => copy(endpoint(), "Address copied") }, "Copy")),
     el("div", { "data-agent-secret": true }),
     el("h3", {}, "New key"),
@@ -673,7 +832,12 @@ async function render({ open } = {}) {
       el("p", { class: "muted" }, "No key reaches these, even inside its folders, including keys made later. Set from the file explorer: right-click → AI agent access…"),
       el("div", { class: "agent-folders" }, excludedForEveryKey.map((path) => el("span", { class: "tag-chip mini agent-chip agent-chip-excluded" }, folderLabel(path),
         el("button", { type: "button", class: "agent-chip-remove", "aria-label": `Stop excluding ${path}`, title: "Stop excluding", onclick: () => unexclude(path, null) }, "×"))))) : null,
-    ...(keys.length ? keys.map((key) => keyCard(key, now, pending[key.id] || 0, open === key.id || (pending[key.id] || 0) > 0, attention.probing.find((entry) => entry.id === key.id))) : [el("p", { class: "muted" }, "No keys yet, so no agent can connect.")])].filter(Boolean));
+    ...(keys.length ? keys.map((key) => keyCard(key, now, pending[key.id] || 0, open === key.id, attention.probing.find((entry) => entry.id === key.id))) : [el("p", { class: "muted" }, "No keys yet, so no agent can connect.")])].filter(Boolean));
+  if (jumpToWaiting) {
+    jumpToWaiting = false;
+    // The section scrolls inside itself: its first line, not the section.
+    section.firstElementChild.scrollIntoView({ block: "start" });
+  }
 }
 
 export async function renderSettings(host) {

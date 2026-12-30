@@ -1105,6 +1105,28 @@ pub fn usage(conn: &Connection, key_id: i64, since: i64) -> Result<serde_json::V
     Ok(serde_json::json!({ "since": since, "tools": tools, "days": days, "changes": changes }))
 }
 
+/// How many changes wait for approval, and the newest of them in short: without what the change
+/// holds, which can be a whole file.
+pub fn waiting(conn: &Connection, limit: i64) -> Result<(i64, Vec<serde_json::Value>), String> {
+    let fail = |_| "Could not read the changes".to_string();
+    let count = conn.query_row("SELECT count(*) FROM agent_changes WHERE status = 'pending'", [], |row| row.get(0)).map_err(fail)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, key_id, key_name, at, summary, coalesce(json_extract(arguments, '$.offer'), 0) = 1
+             FROM agent_changes WHERE status = 'pending' ORDER BY id DESC LIMIT ?1",
+        )
+        .map_err(fail)?;
+    let rows = stmt
+        .query_map([limit], |row| {
+            Ok(serde_json::json!({
+                "id": row.get::<_, i64>(0)?, "keyId": row.get::<_, i64>(1)?, "keyName": row.get::<_, String>(2)?,
+                "at": row.get::<_, i64>(3)?, "summary": row.get::<_, String>(4)?, "offer": row.get::<_, bool>(5)?,
+            }))
+        })
+        .map_err(fail)?;
+    Ok((count, rows.collect::<Result<_, _>>().map_err(fail)?))
+}
+
 /// Keys refused at least `least` times since a time (a sign of one looking for a way out of its
 /// folders, or lost): id, name, and how many times.
 pub fn refused_since(conn: &Connection, since: i64, least: i64) -> Result<Vec<(i64, String, i64)>, String> {
